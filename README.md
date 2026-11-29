@@ -1,8 +1,6 @@
 # mr1
 
-A fork of [pypulseq](https://github.com/imr-framework/pypulseq): `import mr1.seq as pp`.
-Example sequences from [mrseq](https://github.com/PTB-MR/mrseq), simulation with
-[MRzero](https://github.com/MRsources/MRzero-Core), reconstruction with [mr2](https://github.com/fzimmermann89/mr2).
+Pulseq sequences on PyTorch tensors: `import mr1.seq as pp`.
 
 ```bash
 uv pip install -e '.[dev]'
@@ -10,5 +8,5 @@ uv pip install -e '.[dev]'
 
 ## License
 
-MIT, see [LICENSE](LICENSE). The example sequences are Apache-2.0, see
-[LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt).
+BSD-3-Clause, see [LICENSE](LICENSE). Parts follow pypulseq ([LICENSES/MIT.txt](LICENSES/MIT.txt))
+and mrseq ([LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt)).

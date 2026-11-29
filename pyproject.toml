@@ -5,12 +5,12 @@ build-backend = "hatchling.build"
 [project]
 name = "mr1"
 version = "0.1.0"
-description = "Pulseq sequences in Python, with MRzero simulation and mr2 reconstruction."
+description = "Differentiable Pulseq sequences in PyTorch, with MRzero simulation and mr2 reconstruction."
 readme = "README.md"
-license = "MIT"
+license = "BSD-3-Clause"
 license-files = ["LICENSE", "LICENSES/*"]
 requires-python = ">=3.10,<3.16"
-keywords = ["MRI", "Pulseq", "pulse sequence", "simulation"]
+keywords = ["MRI", "Pulseq", "pulse sequence", "simulation", "PyTorch"]
 authors = [{ name = "Felix Zimmermann" }]
 classifiers = [
     "Programming Language :: Python",
@@ -18,8 +18,6 @@ classifiers = [
 ]
 dependencies = [
     "numpy>=1.23, <3.0",
-    "scipy>=1.8.1",
-    "matplotlib>=3.5.2",  # Sequence.plot
     "torch>=2.3.1",
     "torchvision",  # from the CUDA index together with torch; mr2 imports it
     "mrtwo",
@@ -27,8 +25,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-examples = ["raw2ismrmrd"]  # ISMRMRD headers written by examples/sequences
-tests = ["mr1[examples]", "pytest", "pytest-cov", "pre-commit"]
+pypulseq = ["pypulseq>=1.5"]  # Sequence.from_pypulseq
+tests = ["pytest", "pytest-cov", "pre-commit", "pypulseq>=1.5", "scipy"]  # pypulseq as a reference
 dev = ["mr1[tests]", "mypy", "ruff"]
 
 [tool.hatch.build.targets.wheel]
@@ -46,28 +44,24 @@ explicit = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["."]  # examples/
 filterwarnings = [
     "error",
-    'ignore:WARNING! The sequence in memory uses "soft delay" extension, which is incompatible with the file format v1.4.1',
-    "ignore:Due to '_pack_'.*:DeprecationWarning",
+    "ignore:TensorFloat32 tensor cores for float32 matrix multiplication available but not enabled:UserWarning",
+    "ignore:.*dead time:UserWarning",  # constructors raise delays to the dead time, as pypulseq
+    "ignore:calculate_kspace.*deprecated",  # pypulseq as a reference
 ]
+markers = ["cuda : Tests only to be run when cuda device is available"]
 
 [tool.mypy]
-files = ["src"]  # examples/ are the mrseq sequences, written against untyped pypulseq
+files = ["src", "examples"]
 check_untyped_defs = true
 warn_no_return = true
 warn_unreachable = true
 enable_error_code = ["ignore-without-code"]
 warn_unused_ignores = true
 
-# mr1.seq is the pypulseq code, which is not typed; it is replaced by a typed implementation later.
 [[tool.mypy.overrides]]
-module = ["mr1.seq", "mr1.seq.*"]
-ignore_errors = true
-
-[[tool.mypy.overrides]]
-module = ["MRzeroCore", "MRzeroCore.*"]
+module = ["ismrmrd", "ismrmrd.*", "pypulseq", "pypulseq.*", "MRzeroCore", "MRzeroCore.*"]
 ignore_missing_imports = true
 
 [tool.ruff]
@@ -83,15 +77,8 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["E731", "D100", "D103", "D104"]
-# The pypulseq code and its tests follow upstream's lint rules: no docstring, annotation or pycodestyle rules.
-"src/mr1/seq/**" = ["D", "E", "ANN", "T20", "B028", "PTH123", "SIM115"]
-"src/mr1/seq/__init__.py" = ["F401", "I001"]
-"tests/pulseq/**" = ["D", "E", "ANN", "T20", "B028", "PTH123", "SIM115", "ARG001"]
-"tests/example_sequences/*" = ["ANN", "T20"]  # mrseq tests
-"examples/**" = ["D", "T20", "ANN", "NPY002"]
-
-[tool.ruff.lint.isort]
-known-first-party = ["mr1", "examples"]
+"examples/**" = ["D", "T20", "ANN"]
+"validation/**" = ["D103", "T20", "N813"]  # command-line scripts
 
 [tool.ruff.lint.flake8-quotes]
 docstring-quotes = "double"

@@ -1,19 +1,11 @@
+# Local checkouts
+/reference/
+
 # Build and environment
 /.venv/
 __pycache__/
-*.py[cod]
 *.egg-info/
-build/
-dist/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
-.coverage
-htmlcov/
-
-# Sequence files written by scripts (the test references in tests/pulseq/expected_output are committed)
-*.seq
-!tests/pulseq/expected_output/*.seq
-
-# Written by the example sequences
-output/
+/.tools/

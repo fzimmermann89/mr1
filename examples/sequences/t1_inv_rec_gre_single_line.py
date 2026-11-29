@@ -1,343 +1,102 @@
-# From mrseq (https://github.com/PTB-MR/mrseq), Apache-2.0, modified.
-"""Gold standard GRE-based inversion recovery sequence with one inversion pulse before every readout."""
-
-from pathlib import Path
+# Follows mrseq (https://github.com/PTB-MR/mrseq), Apache-2.0, modified.
+"""Gold-standard GRE inversion recovery for T1 mapping: one inversion before every phase encoding line."""
 
 import numpy as np
 
 import mr1.seq as pp
 
-from ..components.sequence_helper import round_to_raster, write_sequence
-from ..components.system_defaults import sys_defaults
-from ..components.t1_inv_prep import add_t1_inv_prep
+from ..components.preparations import inversion_prep
+from ..components.pulses import slice_selective_pulse
+from ..components.readouts import line_readout
+from ..components.system import SYSTEM
+from ..components.timing import fill_delay, round_to_raster
 
 
-def t1_inv_rec_gre_single_line_kernel(
-    system: pp.Opts,
-    inversion_times: np.ndarray,
-    te: float | None,
-    tr: float,
-    fov_xy: float,
-    n_readout: int,
-    n_phase_encoding: int,
-    slice_thickness: float,
-    rf_inv_duration: float,
-    rf_inv_spoil_risetime: float,
-    rf_inv_spoil_flattime: float,
-    rf_inv_mu: float,
-    gx_pre_duration: float,
-    gx_flat_time: float,
-    rf_duration: float,
-    rf_flip_angle: float,
-    rf_bwt: float,
-    rf_apodization: float,
-) -> tuple[pp.Sequence, float, float]:
-    """Generate a GRE-based inversion recovery sequence with one inversion pulse before every readout.
-
-    Parameters
-    ----------
-    system
-        PyPulseq system limits object.
-    inversion_times
-        Array of inversion times (in seconds).
-    te
-        Desired echo time (TE) (in seconds). Minimum echo time is used if set to None.
-    tr
-        Desired repetition time (TR) (in seconds).
-    fov_xy
-        Field of view in x and y direction (in meters).
-    n_readout
-        Number of frequency encoding steps.
-    n_phase_encoding
-        Number of phase encoding steps.
-    slice_thickness
-        Slice thickness of the 2D slice (in meters).
-    rf_inv_duration
-        Duration of adiabatic inversion pulse (in seconds)
-    rf_inv_spoil_risetime
-        Rise time of spoiler after inversion pulse (in seconds)
-    rf_inv_spoil_flattime
-        Flat time of spoiler after inversion pulse (in seconds)
-    rf_inv_mu
-        Constant determining amplitude of frequency sweep of adiabatic inversion pulse
-    gx_pre_duration
-        Duration of readout pre-winder gradient (in seconds)
-    gx_flat_time
-        Flat time of readout gradient (in seconds)
-    rf_duration
-        Duration of the rf excitation pulse (in seconds)
-    rf_flip_angle
-        Flip angle of rf excitation pulse (in degrees)
-    rf_bwt
-        Bandwidth-time product of rf excitation pulse (Hz * seconds)
-    rf_apodization
-        Apodization factor of rf excitation pulse
-
-    Returns
-    -------
-    seq
-        PyPulseq Sequence object
-    time_to_first_tr_block
-        End point of first TR block.
-    min_te
-        Shortest possible echo time.
-
-    """
-    # create PyPulseq Sequence object and set system limits
-    seq = pp.Sequence(system=system)
-
-    # create slice selective excitation pulse and gradients
-    rf, gz, gzr = pp.make_sinc_pulse(
-        flip_angle=rf_flip_angle / 180 * np.pi,
-        duration=rf_duration,
-        slice_thickness=slice_thickness,
-        apodization=rf_apodization,
-        time_bw_product=rf_bwt,
-        delay=system.rf_dead_time,
-        system=system,
-        return_gz=True,
-        use='excitation',
-    )
-
-    # create readout gradient and ADC
-    delta_k = 1 / fov_xy
-    gx = pp.make_trapezoid(channel='x', flat_area=n_readout * delta_k, flat_time=gx_flat_time, system=system)
-    adc = pp.make_adc(num_samples=n_readout, duration=gx.flat_time, delay=gx.rise_time, system=system)
-
-    # create frequency encoding pre- and re-winder gradient
-    gx_pre = pp.make_trapezoid(channel='x', area=-gx.area / 2 - delta_k / 2, duration=gx_pre_duration, system=system)
-    gx_post = pp.make_trapezoid(channel='x', area=-gx.area / 2 + delta_k / 2, duration=gx_pre_duration, system=system)
-
-    # calculate gradient areas for (linear) phase encoding direction
-    phase_areas = (np.arange(n_phase_encoding) - n_phase_encoding / 2) * delta_k
-    k0_center_id = np.where((np.arange(n_readout) - n_readout / 2) * delta_k == 0)[0][0]
-
-    # create spoiler gradients
-    gz_spoil = pp.make_trapezoid(channel='z', area=4 / slice_thickness, system=system)
-
-    # calculate minimum echo time
-    min_te = (
-        rf.shape_dur / 2  # time from center to end of RF pulse
-        + max(rf.ringdown_time, gz.fall_time)  # RF ringdown time or gradient fall time
-        + pp.calc_duration(gzr)  # slice selection rewinder gradient
-        + pp.calc_duration(gx_pre)  # readout pre-winder gradient
-        + gx.delay  # potential delay of readout gradient
-        + gx.rise_time  # rise time of readout gradient
-        + (k0_center_id + 0.5) * adc.dwell  # time from beginning of ADC to time point of k-space center sample
-    ).item()
-
-    # calculate delay to achieve desired echo time
-    if te is None:
-        te_delay = 0.0
-    else:
-        te_delay = round_to_raster(te - min_te, system.block_duration_raster)
-        if te_delay < 0:
-            raise ValueError(f'TE must be larger than {min_te * 1000:.3f} ms. Current value is {te * 1000:.3f} ms.')
-
-    print(f'\nMinimum TE: {min_te * 1000:.3f} ms')
-
-    # loop over inversion times
-    for ti_idx, ti in enumerate(inversion_times):
-        # set contrast ('ECO') label for current inversion time
-        contrast_label = pp.make_label(type='SET', label='ECO', value=int(ti_idx))
-
-        # loop over phase encoding steps
-        for pe_idx in np.arange(n_phase_encoding):
-            # set phase encoding ('LIN') label
-            pe_label = pp.make_label(type='SET', label='LIN', value=int(pe_idx))
-
-            # save start time of current TR block
-            _start_time_tr_block = sum(seq.block_durations.values())
-
-            # add T1 preparation block
-            seq, _, time_since_inversion = add_t1_inv_prep(
-                seq=seq,
-                system=system,
-                rf_duration=rf_inv_duration,
-                spoiler_ramp_time=rf_inv_spoil_risetime,
-                spoiler_flat_time=rf_inv_spoil_flattime,
-                rf_mu=rf_inv_mu,
-            )
-
-            # calculate and add inversion time (TI) delay.
-            # TI is defined as time from middle of inversion pulse to middle of excitation pulse.
-            ti_delay = ti - time_since_inversion - rf.delay - rf_duration / 2
-            ti_delay = round_to_raster(ti_delay, system.block_duration_raster)
-            if ti_delay < 0:
-                raise ValueError(
-                    'Inversion time too short for given RF inversion and post inversion spoiler durations.'
-                )
-            seq.add_block(pp.make_delay(ti_delay))
-
-            # add rf pulse followed by rewinder gradient
-            seq.add_block(rf, gz)
-            seq.add_block(gzr)
-
-            # add echo time delay
-            seq.add_block(pp.make_delay(te_delay))
-
-            # calculate phase encoding gradient for current phase encoding step
-            gy_pre = pp.make_trapezoid(channel='y', area=phase_areas[pe_idx], duration=gx_pre_duration, system=system)
-
-            # add pre-winder gradients and labels
-            seq.add_block(gx_pre, gy_pre, pe_label, contrast_label)
-
-            # add readout gradient and ADC
-            seq.add_block(gx, adc)
-
-            # add x and y re-winder and spoiler gradient in z-direction
-            gy_pre.amplitude = -gy_pre.amplitude
-            seq.add_block(gx_post, gy_pre, gz_spoil)
-
-            # calculate TR delay
-            duration_tr_block = sum(seq.block_durations.values()) - _start_time_tr_block
-            tr_delay = round_to_raster(tr - duration_tr_block, system.block_duration_raster)
-
-            # save time for sequence plot
-            if ti_idx == 0 and pe_idx == 0:
-                time_to_first_tr_block = duration_tr_block
-
-            if tr_delay < 0:
-                raise ValueError('Desired TR too short for given sequence parameters.')
-
-            seq.add_block(pp.make_delay(tr_delay))
-
-    # write all required parameters in the seq-file header/definitions
-    seq.set_definition('FOV', [fov_xy, fov_xy, slice_thickness])
-    seq.set_definition('ReconMatrix', (n_readout, n_phase_encoding, 1))
-    seq.set_definition('SliceThickness', slice_thickness)
-    seq.set_definition('TE', te or min_te)
-    seq.set_definition('TR', tr)
-    seq.set_definition('TI', inversion_times.tolist())
-
-    return seq, time_to_first_tr_block, min_te
-
-
-def main(
-    system: pp.Opts | None = None,
-    inversion_times: np.ndarray | None = None,
+def t1_inv_rec_gre_single_line(
+    system: pp.Opts = SYSTEM,
+    inversion_times: tuple[float, ...] = (0.025, 0.050, 0.3, 0.6, 1.2, 2.4, 4.8),
     te: float | None = None,
     tr: float = 8,
-    fov_xy: float = 128e-3,
+    fov: float = 128e-3,
     n_readout: int = 128,
     n_phase_encoding: int = 128,
     slice_thickness: float = 8e-3,
-    show_plots: bool = True,
-    test_report: bool = True,
-    timing_check: bool = True,
-    v141_compatibility: bool = True,
-) -> tuple[pp.Sequence, Path]:
-    """Generate a GRE-based inversion recovery sequence with one inversion pulse before every readout.
+) -> pp.Sequence:
+    """Create a gradient-echo inversion recovery, the gold standard for T1 mapping.
+
+    Every repetition is an adiabatic inversion, the inversion time and one phase encoding line.
 
     Parameters
     ----------
     system
-        PyPulseq system limits object.
+        System limits.
     inversion_times
-        Array of inversion times (in seconds).
-        Default values [0.025, 0.050, 0.3, 0.6, 1.2, 2.4, 4.8] s are used if set to None.
+        Inversion times, from the center of the inversion pulse to the center of the excitation [s]; one image each.
     te
-        Desired echo time (TE) (in seconds). Minimum echo time is used if set to None.
+        Echo time [s]; None: the shortest.
     tr
-        Desired repetition time (TR) (in seconds).
-    fov_xy
-        Field of view in x and y direction (in meters).
+        Repetition time [s]: one phase encoding line per repetition.
+    fov
+        Field of view in the slice plane [m].
     n_readout
-        Number of frequency encoding steps.
+        Number of readout samples.
     n_phase_encoding
-        Number of phase encoding steps.
+        Number of phase encoding lines.
     slice_thickness
-        Slice thickness of the 2D slice (in meters).
-    show_plots
-        Toggles sequence plot.
-    test_report
-        Toggles advanced test report.
-    timing_check
-        Toggles timing check of the sequence.
-    v141_compatibility
-        Save the sequence in pulseq v1.4.1 for backwards compatibility.
+        Slice thickness [m].
 
     Returns
     -------
-    seq
-        Sequence object of GRE-based T1 inversion recovery sequence.
-    file_path
-        Path to the sequence file.
+        The sequence, with the ``FOV``, ``TE`` and ``TR`` definitions.
     """
-    if system is None:
-        system = sys_defaults
+    inversion, time_since_inversion = inversion_prep(system)
 
-    if inversion_times is None:
-        inversion_times = np.array([0.025, 0.050, 0.3, 0.6, 1.2, 2.4, 4.8])
-
-    # define T1prep settings
-    rf_inv_duration = 10.24e-3  # duration of adiabatic inversion pulse [s]
-    rf_inv_spoil_risetime = 0.6e-3  # rise time of spoiler after inversion pulse [s]
-    rf_inv_spoil_flattime = 8.4e-3  # flat time of spoiler after inversion pulse [s]
-    rf_inv_mu = 4.9  # constant determining amplitude of frequency sweep of adiabatic inversion pulse
-
-    # define ADC and gradient timing
-    adc_dwell = system.grad_raster_time
-    gx_pre_duration = 1.0e-3  # duration of readout pre-winder gradient [s]
-    gx_flat_time = n_readout * adc_dwell  # flat time of readout gradient [s]
-
-    # define settings of rf excitation pulse
-    rf_duration = 1.28e-3  # duration of the rf excitation pulse [s]
-    rf_flip_angle = 12  # flip angle of rf excitation pulse [°]
-    rf_bwt = 4  # bandwidth-time product of rf excitation pulse [Hz*s]
-    rf_apodization = 0.5  # apodization factor of rf excitation pulse
-
-    seq, time_to_first_tr_block, _min_te = t1_inv_rec_gre_single_line_kernel(
-        system=system,
-        inversion_times=inversion_times,
-        te=te,
-        tr=tr,
-        fov_xy=fov_xy,
-        n_readout=n_readout,
-        n_phase_encoding=n_phase_encoding,
-        slice_thickness=slice_thickness,
-        rf_inv_duration=rf_inv_duration,
-        rf_inv_spoil_risetime=rf_inv_spoil_risetime,
-        rf_inv_spoil_flattime=rf_inv_spoil_flattime,
-        rf_inv_mu=rf_inv_mu,
-        gx_pre_duration=gx_pre_duration,
-        gx_flat_time=gx_flat_time,
-        rf_duration=rf_duration,
-        rf_flip_angle=rf_flip_angle,
-        rf_bwt=rf_bwt,
-        rf_apodization=rf_apodization,
+    rf, gz, gzr = slice_selective_pulse(system, 12 * np.pi / 180, slice_thickness)
+    gx, adc, gx_pre, gx_post = readout = line_readout(
+        system, fov=fov, n_readout=n_readout, flat_time=n_readout * system.grad_raster_time
     )
+    gz_spoil = pp.make_trapezoid('z', area=4 / slice_thickness, system=system)
 
-    # check timing of the sequence
-    if timing_check and not test_report:
-        ok, error_report = seq.check_timing()
-        if ok:
-            print('\nTiming check passed successfully')
-        else:
-            print('\nTiming check failed! Error listing follows\n')
-            print(error_report)
-
-    # show advanced rest report
-    if test_report:
-        print('\nCreating advanced test report...')
-        print(seq.test_report())
-
-    # define sequence filename
-    filename = (
-        f'{Path(__file__).stem}_{int(fov_xy * 1000)}fov_{n_readout}nx_{n_phase_encoding}ny_{len(inversion_times)}TIs'
+    min_te = float(
+        rf.duration / 2 + max(rf.ringdown_time, gz.fall_time) + gzr.end + gx_pre.end + readout.time_to_center
     )
+    te_delay = fill_delay(te, min_te, system, 'TE')
 
-    # save seq-file to disk
-    output_path = Path.cwd() / 'output'
-    output_path.mkdir(parents=True, exist_ok=True)
-    print(f"\nSaving sequence file '{filename}.seq' into folder '{output_path}'.")
-    write_sequence(seq, str(output_path / filename), create_signature=True, v141_compatibility=v141_compatibility)
+    def line(index: int, contrast: int) -> pp.Sequence:
+        """Excite, encode and read one phase encoding line, then spoil."""
+        gy_pre = pp.make_trapezoid('y', area=(index - n_phase_encoding / 2) / fov, duration=1e-3, system=system)
+        part = pp.Sequence(system=system)
+        part.add_block(rf, gz)
+        part.add_block(gzr)
+        part.add_block(pp.make_delay(te_delay))
+        part.add_block(gx_pre, gy_pre, pp.make_label('LIN', index), pp.make_label('ECO', contrast))
+        part.add_block(gx, adc)
+        part.add_block(gx_post, pp.scale_grad(gy_pre, -1), gz_spoil)
+        return part
 
-    if show_plots:
-        seq.plot(time_range=(0, time_to_first_tr_block))
+    seq = pp.Sequence(system=system)
+    for contrast, ti in enumerate(inversion_times):
+        # TI: from the center of the inversion to the center of the excitation
+        ti_delay = round_to_raster(ti - time_since_inversion - rf.delay - rf.duration / 2, system.block_duration_raster)
+        if ti_delay < 0:
+            raise ValueError(f'TI {ti * 1000:.1f} ms is shorter than the inversion with its spoiler.')
+        for index in range(n_phase_encoding):
+            first = len(seq)
+            seq += inversion
+            seq.add_block(pp.make_delay(ti_delay))
+            seq += line(index, contrast)
+            seq.add_block(pp.make_delay(fill_delay(tr, float(seq[first:].duration), system, 'TR')))
 
-    return seq, output_path / filename
+    seq.definitions['FOV'] = [fov, fov, slice_thickness]
+    seq.definitions['ReconMatrix'] = (n_readout, n_phase_encoding, 1)
+    seq.definitions['SliceThickness'] = slice_thickness
+    seq.definitions['TE'] = min_te + te_delay
+    seq.definitions['TR'] = tr
+    seq.definitions['TI'] = list(inversion_times)
+    return seq
 
 
 if __name__ == '__main__':
-    main()
+    sequence = t1_inv_rec_gre_single_line()
+    print(sequence, 'timing issues:', sequence.check_timing())
+    sequence.write('t1_inv_rec_gre_single_line.seq')

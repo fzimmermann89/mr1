@@ -1,4 +1,4 @@
-"""mr1: Pulseq sequences in Python, forked from pypulseq."""
+"""mr1: differentiable Pulseq sequences in PyTorch."""
 
 from mr1 import seq
 

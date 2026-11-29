@@ -5,17 +5,18 @@ from tempfile import TemporaryDirectory
 
 import MRzeroCore as mr0  # noqa: N813
 import torch
-from mr2.data import KData, KTrajectory, SpatialDimension
-from mr2.data.traj_calculators import KTrajectoryIsmrmrd
+from mr2.data import KData, KTrajectory
 
-import mr1.seq as pp
+from mr1.seq import Sequence
+from mr1.seq.layout import encoding_matrix
+from mr1.seq.trajectory import readout_layout
 
 
-def simulate(seq: pp.Sequence, phantom: mr0.VoxelGridPhantom, accuracy: float = 1e-3) -> KData:
+def simulate(seq: Sequence, phantom: mr0.VoxelGridPhantom, accuracy: float = 1e-3) -> KData:
     """Simulate a sequence with the phase distribution graph simulation of MRzero.
 
-    The sequence is written to a temporary .seq file and imported by MRzero. The simulated signal is written
-    to an ISMRMRD file with the k-space trajectory and the labels of the sequence and read as `KData`.
+    The sequence is written to a temporary .seq file and imported by MRzero. The simulated samples are
+    sorted into k-space by the labels of the sequence; samples before the first RF pulse are left out.
 
     Parameters
     ----------
@@ -28,29 +29,30 @@ def simulate(seq: pp.Sequence, phantom: mr0.VoxelGridPhantom, accuracy: float = 
 
     Returns
     -------
-        The simulated k-space data, with the trajectory in units of the field of view.
+        The simulated k-space data, with the nominal trajectory in units of the field of view.
     """
     with TemporaryDirectory() as tmp_dir:
         tmp = Path(tmp_dir)
-        seq.write(str(tmp / 'sequence.seq'))
+        seq.write(tmp / 'sequence.seq')
         mr0_seq = mr0.Sequence.import_file(str(tmp / 'sequence.seq'))
-        # The graph is computed on the CPU, where the imported sequence is; the simulation runs on the GPU if available.
-        data = phantom.build().cpu()
-        graph = mr0.compute_graph(mr0_seq, data, max_state_count=200, min_state_mag=1e-4)
-        if torch.cuda.is_available():
-            mr0_seq, data = mr0_seq.cuda(), data.cuda()
-        signal = mr0.execute_graph(graph, mr0_seq, data, accuracy, accuracy, print_progress=False).cpu()
-        mr0.sig_to_mrd(str(tmp / 'signal.mrd'), signal, seq)
-        kdata = KData.from_file(tmp / 'signal.mrd', KTrajectoryIsmrmrd())
+    # The graph is computed on the CPU, where the imported sequence is; the simulation runs on the GPU if available.
+    data = phantom.build().cpu()
+    graph = mr0.compute_graph(mr0_seq, data, max_state_count=200, min_state_mag=1e-4)
+    if torch.cuda.is_available():
+        mr0_seq, data = mr0_seq.cuda(), data.cuda()
+    signal = mr0.execute_graph(graph, mr0_seq, data, accuracy, accuracy, print_progress=False).cpu()
 
-    # Pulseq k-space positions are in 1/m, mr2 uses cycles per field of view. Rounding removes the floating point
-    # noise of calculate_kspace, so that repeated positions, e.g. the centers of radial spokes, are detected as such.
-    fov = kdata.header.encoding_fov
-    kz, ky, kx = (
-        (k * f).round(decimals=6) for k, f in ((kdata.traj.kz, fov.z), (kdata.traj.ky, fov.y), (kdata.traj.kx, fov.x))
-    )
-    traj = KTrajectory(kz, ky, kx)
-    matrix = SpatialDimension(*(max(1, 2 * int(float(k.abs().max()) + 0.5)) for k in (traj.kz, traj.ky, traj.kx)))
-    kdata.header.encoding_matrix = matrix
-    kdata.header.recon_matrix = matrix
-    return KData(header=kdata.header, data=kdata.data, traj=traj)
+    # MRzero leaves out the ADC samples before the first RF pulse.
+    first_rf = next((i for i, block in enumerate(seq.blocks) if block.rf is not None), len(seq))
+    layout = readout_layout(seq, first_block=first_rf)
+    n = sum(layout.sizes)
+    if len(signal) < n:
+        raise ValueError(f'MRzero returned {len(signal)} samples, but the sequence has {n} after its first RF pulse')
+    signal = signal[len(signal) - n :]
+    nominal = layout.as_trajectory(seq.calculate_kspace().k_adc.detach()[:, -n:].T.flip(-1))  # (z, y, x)
+    # Rounding removes the floating point noise of the k-space calculation, so that repeated positions, e.g. the
+    # centers of radial spokes, are detected as such.
+    kz, ky, kx = (k.round(decimals=6).to(signal.real.dtype) for k in (nominal.kz, nominal.ky, nominal.kx))
+    trajectory = KTrajectory(kz, ky, kx)
+    layout.header.encoding_matrix = layout.header.recon_matrix = encoding_matrix(trajectory)
+    return KData(layout.header, layout.reshape(signal), trajectory)
