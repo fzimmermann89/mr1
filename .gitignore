@@ -14,3 +14,6 @@ htmlcov/
 # Sequence files written by scripts (the test references in tests/pulseq/expected_output are committed)
 *.seq
 !tests/pulseq/expected_output/*.seq
+
+# Written by the example sequences
+output/

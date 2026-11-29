@@ -5,12 +5,12 @@ build-backend = "hatchling.build"
 [project]
 name = "mr1"
 version = "0.1.0"
-description = "Pulseq sequences in Python, forked from pypulseq."
+description = "Pulseq sequences in Python, with MRzero simulation and mr2 reconstruction."
 readme = "README.md"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "LICENSES/*"]
 requires-python = ">=3.10,<3.16"
-keywords = ["MRI", "Pulseq", "pulse sequence"]
+keywords = ["MRI", "Pulseq", "pulse sequence", "simulation"]
 authors = [{ name = "Felix Zimmermann" }]
 classifiers = [
     "Programming Language :: Python",
@@ -20,21 +20,41 @@ dependencies = [
     "numpy>=1.23, <3.0",
     "scipy>=1.8.1",
     "matplotlib>=3.5.2",  # Sequence.plot
+    "torch>=2.3.1",
+    "torchvision",  # from the CUDA index together with torch; mr2 imports it
+    "mrtwo",
+    "MRzeroCore>=1.6",
 ]
 
 [project.optional-dependencies]
-tests = ["pytest", "pytest-cov", "pre-commit"]
+examples = ["raw2ismrmrd"]  # ISMRMRD headers written by examples/sequences
+tests = ["mr1[examples]", "pytest", "pytest-cov", "pre-commit"]
 dev = ["mr1[tests]", "mypy", "ruff"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mr1"]
 
+# Development installs take CUDA 12.6 builds of torch.
+[tool.uv.sources]
+torch = { index = "pytorch-cu126" }
+torchvision = { index = "pytorch-cu126" }
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-filterwarnings = ["error"]
+pythonpath = ["."]  # examples/
+filterwarnings = [
+    "error",
+    'ignore:WARNING! The sequence in memory uses "soft delay" extension, which is incompatible with the file format v1.4.1',
+    "ignore:Due to '_pack_'.*:DeprecationWarning",
+]
 
 [tool.mypy]
-files = ["src"]
+files = ["src"]  # examples/ are the mrseq sequences, written against untyped pypulseq
 check_untyped_defs = true
 warn_no_return = true
 warn_unreachable = true
@@ -45,6 +65,10 @@ warn_unused_ignores = true
 [[tool.mypy.overrides]]
 module = ["mr1.seq", "mr1.seq.*"]
 ignore_errors = true
+
+[[tool.mypy.overrides]]
+module = ["MRzeroCore", "MRzeroCore.*"]
+ignore_missing_imports = true
 
 [tool.ruff]
 line-length = 120
@@ -63,6 +87,11 @@ ignore = [
 "src/mr1/seq/**" = ["D", "E", "ANN", "T20", "B028", "PTH123", "SIM115"]
 "src/mr1/seq/__init__.py" = ["F401", "I001"]
 "tests/pulseq/**" = ["D", "E", "ANN", "T20", "B028", "PTH123", "SIM115", "ARG001"]
+"tests/example_sequences/*" = ["ANN", "T20"]  # mrseq tests
+"examples/**" = ["D", "T20", "ANN", "NPY002"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["mr1", "examples"]
 
 [tool.ruff.lint.flake8-quotes]
 docstring-quotes = "double"
