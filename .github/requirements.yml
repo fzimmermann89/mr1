@@ -1,3 +1,0 @@
-dependencies:
- - flake8
- - pytest
