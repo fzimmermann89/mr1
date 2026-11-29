@@ -1,0 +1,286 @@
+"""Tests for finite-duration RF pulses against the independent isochromat reference in `tests.bloch`."""
+
+import math
+from dataclasses import replace
+
+import pytest
+import torch
+
+from mr1.pdg import EventSequence, Pruning, Tissue, Voxels, build_plan, execute, lower
+from mr1.pdg.pulses import pulse_rotations, rf_coefficients
+from mr1.seq import (
+    RF,
+    Block,
+    Sequence,
+    TrapezoidGradient,
+    make_adc,
+    make_block_pulse,
+    make_sinc_pulse,
+    make_trapezoid,
+    scale_grad,
+)
+from tests import bloch
+from tests.helper import DEVICES, SYSTEM
+from tests.sequences import bssfp
+
+SLICE = 5e-3
+
+
+def spin_echo() -> Sequence:
+    """Slice-selective sinc excitation, crushers around a slice-selective sinc refocusing pulse, two readouts."""
+    shape = {'duration': 2e-3, 'slice_thickness': SLICE, 'time_bw_product': 4, 'return_gz': True, 'system': SYSTEM}
+    rf, gz, gz_rephase = make_sinc_pulse(math.radians(70), apodization=0.5, use='excitation', **shape)
+    rf180, gz180, _ = make_sinc_pulse(math.pi, phase_offset=math.pi / 2, use='refocusing', **shape)
+    crusher = make_trapezoid('z', area=200.0, duration=1e-3, system=SYSTEM)
+    adc = make_adc(8, dwell=1e-5, system=SYSTEM)
+    return Sequence(
+        [
+            Block.from_events(rf, gz),
+            Block.from_events(gz_rephase),
+            Block.from_events(adc),
+            Block.from_events(crusher),
+            Block.from_events(rf180, gz180),
+            Block.from_events(crusher),
+            Block.from_events(adc),
+        ]
+    )
+
+
+def column(device: str, b0: float | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Positions across and beyond the slice, off-resonance and a complex B1."""
+    z = torch.linspace(-1.2 * SLICE, 1.2 * SLICE, 13, device=device)
+    pos = torch.stack((z, torch.zeros_like(z), torch.zeros_like(z)), 1)
+    off = torch.linspace(-30, 30, len(z), device=device) if b0 is None else torch.full_like(z, b0)
+    b1 = torch.full_like(z, 0.9, dtype=torch.complex64) * complex(math.cos(0.2), math.sin(0.2))
+    return pos, off, b1
+
+
+def point_voxels(pos: torch.Tensor, b0: torch.Tensor, b1: torch.Tensor, t1: float, t2: float) -> Voxels:
+    """Point voxels with one receive channel each, so the signal of every voxel stays separate."""
+    n = len(pos)
+    ones = torch.ones(n, device=pos.device, dtype=pos.dtype)
+    return Voxels(
+        m0=ones,
+        r1=ones / t1,
+        r2=ones / t2,
+        r2dash=0 * ones,
+        d=0 * ones,
+        b0=b0,
+        b1=b1,
+        pos=pos,
+        coil=torch.eye(n, dtype=pos.dtype.to_complex(), device=pos.device),
+        nyquist=torch.full((3,), math.inf, device=pos.device, dtype=pos.dtype),
+        voxel_shape='point',
+    )
+
+
+def simulate(seq: Sequence, voxels: Voxels, t1: float, t2: float, max_segment: float | None = None) -> torch.Tensor:
+    """Simulate without pruning, `(adc samples, voxels)`."""
+    events = lower(seq, max_segment).to(voxels.device)
+    plan = build_plan(events, [Tissue(t1, t2)], pruning=Pruning.none())
+    with torch.no_grad():
+        return execute(plan, events, voxels)
+
+
+def relative_error(signal: torch.Tensor, reference: torch.Tensor) -> float:
+    reference = reference.to(signal.device, signal.dtype)
+    return float((signal - reference).abs().max() / reference.abs().max())
+
+
+@pytest.mark.parametrize('device', DEVICES)
+@pytest.mark.parametrize(('dtype', 'tolerance'), [(torch.float32, 1e-5), (torch.float64, 1e-10)])
+def test_shaped_pulses_match_bloch_without_relaxation(device: str, dtype: torch.dtype, tolerance: float) -> None:
+    """Slice profiles, refocusing and off-resonance during the pulses: exact up to rounding."""
+    t1 = t2 = math.inf
+    pos, b0, b1 = column(device)
+    reference = bloch.simulate(spin_echo(), pos.cpu(), b0.cpu(), b1.cpu(), t1, t2)
+    voxels = point_voxels(pos.to(dtype), b0.to(dtype), b1.to(dtype.to_complex()), t1, t2)
+    signal = simulate(spin_echo(), voxels, t1, t2)
+    assert signal.dtype == dtype.to_complex()
+    assert relative_error(signal, reference) < tolerance
+    assert relative_error(simulate(spin_echo(), voxels, t1, t2, max_segment=5e-4), reference) < tolerance
+    events = lower(spin_echo()).to(device)
+    plan = build_plan(events, [Tissue(t1, t2)], pruning=Pruning.none())
+    with torch.no_grad():
+        instantaneous = execute(plan, events, voxels, pulses='instantaneous')
+    assert relative_error(instantaneous, reference) > 0.5  # no slice profile
+
+
+def test_split_pulses_converge_with_relaxation() -> None:
+    """Relaxation during the pulses: segments shorter than about T2 / 300 bring the error below 1e-3."""
+    t1, t2 = 0.8, 0.08
+    pos, b0, b1 = column('cpu')
+    reference = bloch.simulate(spin_echo(), pos, b0, b1, t1, t2)
+    voxels = point_voxels(pos, b0, b1, t1, t2)
+    whole = relative_error(simulate(spin_echo(), voxels, t1, t2), reference)
+    split = relative_error(simulate(spin_echo(), voxels, t1, t2, max_segment=2.5e-4), reference)
+    assert split < 1e-3 < whole
+
+
+def test_hard_pulses_without_gradients_are_instantaneous() -> None:
+    """On resonance and without gradients during the pulse, a shaped block pulse is the instantaneous rotation."""
+    events = lower(bssfp(8))
+    pos, _, b1 = column('cpu', b0=0.0)
+    voxels = point_voxels(pos, torch.zeros(len(pos)), b1, 1.0, 0.1)
+    shaped, instantaneous = rf_coefficients(events, voxels), rf_coefficients(events, voxels, 'instantaneous')
+    torch.testing.assert_close(shaped, instantaneous, rtol=0, atol=2e-6)
+
+
+def test_pulse_rotation_gradients() -> None:
+    """Gradients of the pulse rotation in float64 with respect to B1, B0, position and the RF shape."""
+    events = lower(spin_echo())
+    assert events.pulses is not None
+    pos, b0, b1 = column('cpu')
+    pos, b0, b1 = pos[4:7].double(), b0[4:7].double(), b1[4:7].to(torch.complex128)
+    rotation = events.pulses.rotation.clone()
+
+    def rotations(rotation: torch.Tensor, pos: torch.Tensor, b0: torch.Tensor, b1: torch.Tensor) -> torch.Tensor:
+        assert events.pulses is not None
+        seq = replace(events, pulses=replace(events.pulses, rotation=rotation))
+        a, b = pulse_rotations(seq, point_voxels(pos, b0, b1, 1.0, 0.1))
+        return torch.view_as_real(torch.stack((a, b)))
+
+    inputs = (rotation.requires_grad_(), pos.requires_grad_(), b0.requires_grad_(), b1.requires_grad_())
+    assert torch.autograd.gradcheck(rotations, inputs, eps=1e-7, atol=1e-5, fast_mode=True)
+
+
+def test_constant_pulse_gradients_match_gradcheck() -> None:
+    """Constant (block) pulses must not merge cells and corrupt per-sample RF gradients."""
+    sig = torch.full((12,), 1250.0 + 0.0j, dtype=torch.complex128, requires_grad=True)
+    gz = TrapezoidGradient(amplitude=1e4, rise_time=0.0, flat_time=1.2e-4, fall_time=0.0, channel='z')
+    voxels = point_voxels(
+        torch.tensor([[0.002, 0.0, 0.0]], dtype=torch.float64),
+        torch.zeros(1, dtype=torch.float64),
+        torch.ones(1, dtype=torch.complex128),
+        1.0,
+        0.1,
+    )
+
+    def fn(signal: torch.Tensor) -> torch.Tensor:
+        rf = RF(signal=signal, center=6e-5, raster_time=1e-5)
+        a, b = pulse_rotations(lower(Sequence([Block.from_events(rf, gz)])), voxels)
+        return torch.view_as_real(torch.stack((a, b)))
+
+    assert torch.autograd.gradcheck(fn, (sig,), eps=1e-6, atol=1e-5)
+
+
+def test_equal_leaf_pulses_receive_distinct_gradients() -> None:
+    """Dedup must be disabled when sequence pulse shapes require grad, so equal leaves keep separate gradients."""
+    angles = torch.full((2,), math.radians(60), dtype=torch.float64, requires_grad=True)
+    rf0 = make_block_pulse(math.radians(60), duration=1e-4, system=SYSTEM)
+    rf1 = make_block_pulse(math.radians(60), duration=1e-4, system=SYSTEM)
+    rf0.amplitude = angles[0] / (2 * math.pi * 1e-4)
+    rf1.amplitude = angles[1] / (2 * math.pi * 1e-4)
+    adc = make_adc(4, dwell=1e-5, system=SYSTEM)
+    seq = Sequence(
+        [Block.from_events(rf0), Block.from_events(duration=5e-3), Block.from_events(rf1), Block.from_events(adc)]
+    )
+    voxels = point_voxels(
+        torch.zeros((1, 3), dtype=torch.float64),
+        torch.zeros(1, dtype=torch.float64),
+        torch.ones(1, dtype=torch.complex128),
+        1.0,
+        0.1,
+    )
+    events = lower(seq)
+    plan = build_plan(events, [Tissue(1.0, 0.1)], pruning=Pruning.none())
+    sig = execute(plan, events, voxels)
+    (grad,) = torch.autograd.grad(sig.abs().square().sum(), angles)
+    # Finite differences for each leaf independently
+    eps = 1e-6
+    expected = []
+    for i in range(2):
+        vals = []
+        for sign in (1.0, -1.0):
+            a = angles.detach().clone()
+            a[i] += sign * eps
+            r0 = make_block_pulse(float(a[0]), duration=1e-4, system=SYSTEM)
+            r1 = make_block_pulse(float(a[1]), duration=1e-4, system=SYSTEM)
+            s = execute(
+                plan,
+                lower(
+                    Sequence(
+                        [
+                            Block.from_events(r0),
+                            Block.from_events(duration=5e-3),
+                            Block.from_events(r1),
+                            Block.from_events(adc),
+                        ]
+                    )
+                ),
+                voxels,
+            )
+            vals.append(float(s.abs().square().sum()))
+        expected.append((vals[0] - vals[1]) / (2 * eps))
+    torch.testing.assert_close(grad, torch.tensor(expected, dtype=torch.float64), rtol=1e-4, atol=1e-6)
+
+
+def test_negative_flip_angles_in_the_prepass() -> None:
+    """A rotation by -α about the axis at φ is the rotation by α about φ + π."""
+    events = lower(bssfp(8))
+    flipped = EventSequence(**{**vars(events), 'angle': -events.angle, 'phase': events.phase + math.pi})
+    graph, expected = (build_plan(seq, [Tissue(1.0, 0.1)]).graph for seq in (flipped, events))
+    assert graph.keys() == expected.keys()
+    for name in graph:
+        torch.testing.assert_close(torch.tensor(graph[name]), torch.tensor(expected[name]), msg=name)
+
+
+def test_block_pulse_segments_keep_their_usage() -> None:
+    """Only the segment holding the pulse center keeps the pulse's usage, so the nominal trajectory is unchanged."""
+    rf = make_block_pulse(math.pi, duration=2e-3, use='refocusing', system=SYSTEM)
+    excitation = make_block_pulse(math.pi / 2, duration=1e-4, use='excitation', system=SYSTEM)
+    adc = make_adc(4, dwell=1e-5, system=SYSTEM)
+    seq = Sequence(
+        [Block.from_events(excitation), Block.from_events(adc), Block.from_events(rf), Block.from_events(adc)]
+    )
+    split = lower(seq, 5e-4)
+    assert split.roles == ('excitation', 'none', 'none', 'refocusing', 'none')
+    assert split.pulses is not None and split.pulses.counts == (100, 500, 500, 500, 500)
+    whole = lower(seq)
+    torch.testing.assert_close(split.kspace()[split.adc, :3], whole.kspace()[whole.adc, :3])
+
+
+def test_opposite_slice_gradients_are_distinct_shapes() -> None:
+    """Off-center pulses with gradients of opposite sign select different slices: they are not deduplicated."""
+    rf, gz, _ = make_sinc_pulse(
+        math.radians(30), duration=2e-3, slice_thickness=SLICE, time_bw_product=4, freq_offset=1000.0,
+        return_gz=True, system=SYSTEM,
+    )  # fmt: skip
+    events = lower(
+        Sequence(
+            [Block.from_events(rf, gz), Block.from_events(duration=1e-3), Block.from_events(rf, scale_grad(gz, -1))]
+        )
+    )
+    assert events.pulses is not None
+    voxels = point_voxels(*column('cpu'), t1=1.0, t2=0.1)
+    deduplicated = pulse_rotations(events, voxels)
+    distinct = replace(events.pulses, rotation=events.pulses.rotation.clone().requires_grad_())  # all distinct
+    with torch.no_grad():
+        separate = pulse_rotations(replace(events, pulses=distinct), voxels)
+    for actual, expected in zip(deduplicated, separate, strict=True):
+        torch.testing.assert_close(actual, expected)
+
+
+def test_shapes_are_distinct_when_positions_require_gradients() -> None:
+    """Pulses that differ only by ±Gz match at z = 0, but their gradients with respect to z differ."""
+    rf, gz, _ = make_sinc_pulse(
+        math.radians(30), duration=2e-3, slice_thickness=SLICE, time_bw_product=4, return_gz=True, system=SYSTEM
+    )
+    events = lower(
+        Sequence(
+            [Block.from_events(rf, gz), Block.from_events(duration=1e-3), Block.from_events(rf, scale_grad(gz, -1))]
+        )
+    )
+    assert events.pulses is not None
+    pos, b0, b1 = column('cpu', b0=10.0)
+    pos[:, 0] = 0
+    distinct = replace(events.pulses, rotation=events.pulses.rotation.clone().requires_grad_())
+    gradients = []
+    for seq in (events, replace(events, pulses=distinct)):
+        voxels = point_voxels(pos.clone().requires_grad_(), b0, b1, t1=1.0, t2=0.1)
+        a, b = pulse_rotations(seq, voxels)
+        weight = torch.arange(1.0, len(a) + 1)[:, None]
+        (grad,) = torch.autograd.grad(((a + b) * weight).real.sum() + ((a + b) * weight).imag.sum(), voxels.pos)
+        gradients.append(grad)
+    assert gradients[1][:, 0].abs().max() > 0
+    torch.testing.assert_close(gradients[0], gradients[1])

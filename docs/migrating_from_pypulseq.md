@@ -90,6 +90,7 @@ small, local edit.
    byte for byte. `validation/build_mrseq.py mr1 OUTDIR [NAME ...]` builds the mrseq
    sequences.
 3. Run `seq.check_timing()`; it should return an empty list.
+4. Optionally, simulate the sequence: `mr1.PDGSignalModel(seq)`.
 
 ## Building sequences from parts
 

@@ -8,6 +8,7 @@ import pypulseq as pp
 import pytest
 import torch
 
+from mr1.pdg import lower
 from mr1.seq import ArbitraryGradient, Label, Sequence, TrapezoidGradient
 from mr1.seq.layout import label_values
 from tests.helper import assert_same_sequence
@@ -127,6 +128,8 @@ def test_rf_carrier_matches_pypulseq_rf_times() -> None:
     torch.testing.assert_close(float(seq[0].rf.center), pp.calc_rf_center(rf)[0])  # off-center pulse
     _, fp_excitation, *_ = pseq.rf_times()
     torch.testing.assert_close(seq.rf_times().excitation_offsets.numpy(), fp_excitation[:, :1], rtol=1e-6, atol=1e-9)
+    carrier = float(fp_excitation[1, 0]) - 0.3  # pypulseq: +2π f center, for the opposite sense of rotation
+    torch.testing.assert_close(float(lower(seq).phase[0]) % (2 * math.pi), (0.3 - carrier) % (2 * math.pi))
 
 
 def test_adc_offsets_and_modulation_are_imported() -> None:

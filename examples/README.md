@@ -34,6 +34,8 @@ seq.write('radial.seq')
 | `t1rho_se_single_line.py` | spin-lock prepared spin echo (T1rho) |
 | `t1_t2_spiral_cmrf.py` | cardiac MR fingerprinting with spiral readouts (T1, T2) |
 
+`quickstart.py` and `optimize_flip_angles.py` show simulation and optimization.
+
 ## Building blocks (`components/`)
 
 A building block that spans several blocks returns a `Sequence`, which the caller adds with

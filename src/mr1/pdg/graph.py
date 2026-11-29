@@ -1,0 +1,261 @@
+"""The execution plan: which states of the phase distribution graph are simulated.
+
+`build_plan` runs the prepass (Rust, `mr1.pdg._core.build_graph`) on representative tissues and
+turns the selected states into the index tensors of an `ExecutionPlan`.
+
+States are numbered layer by layer: layer ``r + 1`` holds the states after pulse ``r``, layer 0 only
+the initial longitudinal state. Inside a layer the order is `[Z(0, 0), other Z, measured F, other F]`.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+import numpy as np
+import torch
+
+from mr1.pdg._core import build_graph
+from mr1.pdg.data import Voxels
+from mr1.pdg.lowering import EventSequence
+
+if TYPE_CHECKING:
+    from mr1.pdg._core import GraphArrays
+    from mr1.pdg.loop import CudaLoop
+
+B1_QUANTILES = (0.0, 0.5, 1.0)
+"""The prepass runs at these quantiles of the |B1| distribution of the voxels, weighted by |m0|."""
+
+
+def readout_pairs(
+    measured_counts: np.ndarray, adc_counts: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, tuple[tuple[int, int, int, int], ...]]:
+    """List the readout pairs (measured state, ADC sample of its repetition), grouped by state.
+
+    Parameters
+    ----------
+    measured_counts
+        Number of measured states of every layer, `(repetitions + 1,)`.
+    adc_counts
+        Number of ADC samples of every repetition, `(repetitions,)`.
+
+    Returns
+    -------
+        The measured state (its row among all measured states) and the ADC sample of every pair, and the
+        runs of measured states with the same number of ADC samples: first row, rows, first pair, samples.
+    """
+    row_layer = np.repeat(np.arange(len(measured_counts)), measured_counts)
+    row_samples = adc_counts[np.maximum(row_layer - 1, 0)]
+    first_pair = np.cumsum(row_samples) - row_samples
+    pair_row = np.repeat(np.arange(len(row_layer)), row_samples)
+    within = np.arange(len(pair_row)) - first_pair[pair_row]
+    pair_sample = (np.cumsum(adc_counts) - adc_counts)[row_layer[pair_row] - 1] + within
+    changes = np.flatnonzero(np.diff(row_samples)) + 1
+    runs = tuple(
+        (int(first), int(end - first), int(first_pair[first]), int(row_samples[first]))
+        for first, end in zip([0, *changes], [*changes, len(row_layer)], strict=True)
+        if end > first
+    )
+    return pair_row, pair_sample, runs
+
+
+@dataclass(frozen=True)
+class Tissue:
+    """A representative tissue for the prepass, SI units."""
+
+    t1: float
+    """Longitudinal relaxation time [s]."""
+    t2: float
+    """Transverse relaxation time [s]."""
+    t2dash: float = math.inf
+    """Reversible dephasing time T2' [s]."""
+    adc: float = 0.0
+    """Apparent diffusion coefficient [m²/s]."""
+
+
+@dataclass(frozen=True)
+class Pruning:
+    """Which states of the phase distribution graph a plan keeps.
+
+    Signals are estimated by the prepass for a representative voxel, relative to the largest
+    estimate of the sequence; magnetization is relative to the equilibrium magnetization.
+    """
+
+    min_emitted_signal: float = 1e-2
+    """Read out states that emit at least this fraction of the strongest emitted signal."""
+    min_latent_signal: float = 1e-2
+    """Simulate states that can still cause at least this fraction of the strongest signal."""
+    max_state_count: int | None = 200
+    """The prepass follows at most this many states per repetition, the strongest ones. None: all."""
+    min_state_mag: float = 1e-4
+    """The prepass drops states with less magnetization."""
+
+    @classmethod
+    def none(cls) -> Pruning:
+        """Keep every state: exact, but only feasible for short sequences."""
+        return cls(0.0, 0.0, None, 0.0)
+
+
+class ExecutionPlan:
+    """Index tensors of the states to simulate, for one event layout.
+
+    Built by `build_plan`. A plan fixes the event layout (``event_counts`` and ``adc``) and which
+    states are simulated; everything else is taken from the sequence and voxels at execution.
+    """
+
+    def __init__(
+        self, graph: GraphArrays, event_counts: tuple[int, ...], adc: np.ndarray, device: torch.device | str
+    ) -> None:
+        """Derive the plan tensors from the graph arrays of `mr1.pdg._core.build_graph`.
+
+        Parameters
+        ----------
+        graph
+            The states and RF edges, with the prepass estimates ``emitted``, ``latent`` and ``kt`` of every state.
+        event_counts
+            Number of events of each repetition.
+        adc
+            ADC sample at the end of each event, bool `(events,)`.
+        device
+            Device of the plan tensors.
+        """
+        device = torch.empty(0, device=device).device  # with the index, e.g. cuda:0 for cuda
+        self.graph = graph
+        self.event_counts = event_counts
+        self.device = device
+        self.cuda_loop: CudaLoop | None = None
+        """CUDA graphs of the loop for the number of voxels of the last execution, see `mr1.pdg.loop.CudaLoop`."""
+
+        def tensor(values: np.ndarray, dtype: torch.dtype = torch.int64) -> torch.Tensor:
+            with torch.inference_mode(False):  # a plan built in inference mode must work with autograd later
+                return torch.as_tensor(values).to(device=device, dtype=dtype)
+
+        # States: layer r + 1 holds the states after pulse r.
+        repetitions = len(event_counts)
+        sizes = graph['layer_sizes']
+        starts = np.concatenate(([0], np.cumsum(sizes)))
+        layer = np.repeat(np.arange(repetitions + 1), sizes)
+        transverse = graph['transverse']
+        longitudinal_counts = np.bincount(layer[~transverse], minlength=repetitions + 1)
+        measured_counts = graph['measured_counts']
+        self.state_count = int(starts[-1])
+        self.layer_starts = tuple(int(x) for x in starts)
+        """First state of every layer, and the number of states."""
+        self.longitudinal_counts = tuple(int(x) for x in longitudinal_counts)
+        """Number of longitudinal states of every layer; its measured states follow them."""
+        self.measured_counts = tuple(int(x) for x in measured_counts)
+        """Number of measured states of every layer."""
+        self.measured_starts = tuple(int(x) for x in np.cumsum(measured_counts) - measured_counts)
+        """Row of the first measured state of every layer among all measured states."""
+        self.measured_count = int(measured_counts.sum())
+        self.parent = tensor(graph['parent'])
+        self.sign = tensor(np.where(graph['mirrored'], -1.0, 1.0), torch.float64)
+        self.transverse = tensor(transverse, torch.bool)
+        self.evolves = tensor(layer > 0, torch.bool)
+        self.state_repetition = tensor(np.maximum(layer - 1, 0))
+        self.doubling_steps = repetitions.bit_length()
+
+        # RF edges, sorted by target, with indices local to the layer of the source or target.
+        source, target, relation = graph['edge_source'], graph['edge_target'], graph['edge_relation']
+        self.edge_source = tensor(source - starts[layer[source]])
+        self.edge_target = tensor(target - starts[layer[target]])
+        self.edge_relation = tensor(relation)
+        """RF relation of every edge: ``++, +z, z+, zz, -+, -z`` (target, source) are 0 to 5."""
+        self.edge_starts = tuple(int(x) for x in np.searchsorted(target, starts))
+        """First edge into every layer, and the number of edges."""
+
+        # Events and ADC samples.
+        counts = np.asarray(event_counts, dtype=np.int64)
+        event_repetition = np.repeat(np.arange(repetitions), counts)
+        first_event = np.cumsum(counts) - counts
+        adc_event = np.flatnonzero(adc)
+        self.adc = tensor(adc, torch.bool)
+        self.adc_event = tensor(adc_event)
+        self.event_repetition = tensor(event_repetition)
+        self.first_event = tensor(first_event)
+        self.last_event = tensor(first_event + counts - 1)
+
+        # Readout pairs.
+        adc_counts = np.bincount(event_repetition[adc_event], minlength=repetitions)
+        pair_row, pair_sample, self.readout_runs = readout_pairs(measured_counts, adc_counts)
+        first_measured = (starts[:-1] + longitudinal_counts)[np.repeat(np.arange(repetitions + 1), measured_counts)]
+        row_state = first_measured + np.arange(self.measured_count) - np.repeat(self.measured_starts, measured_counts)
+        self.pair_row = tensor(pair_row)
+        self.pair_sample = tensor(pair_sample)
+        self.pair_state = tensor(row_state[pair_row])
+        self.pair_event = tensor(adc_event[pair_sample])
+
+    def to(self, device: torch.device | str) -> ExecutionPlan:
+        """Get the plan on ``device``; CUDA graphs are not carried over."""
+        if torch.empty(0, device=device).device == self.device:
+            return self
+        return ExecutionPlan(self.graph, self.event_counts, self.adc.cpu().numpy(), device)
+
+    def __repr__(self) -> str:
+        """Summarize the size of the plan."""
+        return (
+            f'ExecutionPlan({self.state_count} states in {len(self.event_counts)} repetitions, '
+            f'{len(self.edge_relation)} edges, {self.measured_count} measured states, '
+            f'{len(self.pair_row)} readout pairs, device={self.device})'
+        )
+
+
+def build_plan(
+    seq: EventSequence,
+    tissues: Sequence[Tissue],
+    voxels: Voxels | None = None,
+    pruning: Pruning = Pruning(),
+) -> ExecutionPlan:
+    """Choose the states to simulate with a prepass on representative tissues.
+
+    Parameters
+    ----------
+    seq
+        The sequence. The plan only works for sequences with its event layout.
+    tissues
+        Representative tissues. A state is kept if it matters for any of them.
+    voxels
+        Voxels whose B1 distribution (quantiles weighted by ``|m0|``), Nyquist frequency and voxel shape
+        the prepass uses. None: homogeneous B1 and no intra-voxel dephasing.
+    pruning
+        Which states to keep.
+
+    Returns
+    -------
+        The plan, on the device of the voxels (or of the sequence).
+    """
+    if not tissues:
+        raise ValueError('The prepass needs at least one tissue')
+    device = seq.device if voxels is None else voxels.device
+    # A negative angle rotates about the opposite axis.
+    angle = seq.angle.detach().double()
+    phase = seq.phase.detach().double() + math.pi * (angle < 0)
+    b1 = [1.0]
+    if voxels is not None and bool(voxels.m0.detach().abs().sum() > 0):
+        m0 = voxels.m0.detach().abs().double()
+        magnitude, order = voxels.b1.detach().abs().double()[m0 > 0].sort()  # voxels without m0 do not count
+        weight = m0[m0 > 0][order].cumsum(0)
+        quantiles = torch.tensor(B1_QUANTILES, dtype=torch.float64, device=weight.device) * weight[-1]
+        index = torch.searchsorted(weight, quantiles).clamp(max=len(weight) - 1)
+        b1 = sorted(set(magnitude[index].tolist()))
+    nyquist = [math.inf] * 3 if voxels is None else [float(x) for x in voxels.nyquist]
+    adc = seq.adc.cpu().numpy()
+    graph = build_graph(
+        angle=angle.abs().cpu().numpy(),
+        phase=phase.cpu().numpy(),
+        b1=b1,
+        event_counts=list(seq.event_counts),
+        event_time=seq.event_time.detach().double().cpu().numpy(),
+        gradm=seq.gradm.detach().double().cpu().numpy(),
+        adc=adc,
+        tissues=np.array([[t.t1, t.t2, t.t2dash, t.adc] for t in tissues], dtype=np.float64),
+        min_emitted_signal=pruning.min_emitted_signal,
+        min_latent_signal=pruning.min_latent_signal,
+        max_state_count=pruning.max_state_count,
+        min_state_mag=pruning.min_state_mag,
+        nyquist=nyquist,
+        voxel_shape='sinc' if voxels is None else voxels.voxel_shape,
+    )
+    return ExecutionPlan(graph, seq.event_counts, adc, device)

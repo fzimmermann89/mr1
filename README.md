@@ -1,6 +1,7 @@
 # mr1
 
-Pulseq sequences on PyTorch tensors: `import mr1.seq as pp`.
+Differentiable MR simulation with phase distribution graphs, and Pulseq sequences on PyTorch
+tensors (`import mr1.seq as pp`).
 
 ```bash
 uv pip install -e '.[dev]'

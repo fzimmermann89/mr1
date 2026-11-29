@@ -4,8 +4,10 @@ import dataclasses
 import math
 
 import numpy as np
+import pytest
 import torch
 
+from mr1.pdg import lower
 from mr1.seq import RF, Block, Opts, Sequence, TrapezoidGradient, make_block_pulse, make_trapezoid
 from mr1.seq.layout import label_values
 from mr1.seq.timing import Timing
@@ -15,6 +17,9 @@ SYSTEM = Opts(max_grad=math.inf, max_slew=math.inf)
 
 N = 16
 """Matrix size of the test sequences."""
+
+DEVICES = ['cpu', pytest.param('cuda', marks=pytest.mark.cuda)]
+"""Devices to parametrize tests over."""
 
 
 def pulse(
@@ -42,6 +47,23 @@ def excitation() -> Block:
     return Block.from_events(pulse(math.pi / 2, 1e-4, use='excitation'))
 
 
+def disk(n: int = N) -> torch.Tensor:
+    """Get a disk-shaped m0 map `(1, n, n)`."""
+    yy, xx = torch.meshgrid(torch.linspace(-1, 1, n), torch.linspace(-1, 1, n), indexing='ij')
+    return ((yy**2 + xx**2) < 0.6).float()[None]
+
+
+def maps(device: str = 'cpu', **changes: torch.Tensor) -> dict[str, torch.Tensor]:
+    """Get parameter maps of a disk phantom, with optional changes."""
+    values = {'m0': disk(), 't1': torch.tensor(1.0), 't2': torch.tensor(0.1), 't2dash': torch.tensor(0.05)}
+    return {name: value.to(device) for name, value in (values | changes).items()}
+
+
+def correlation(a: torch.Tensor, b: torch.Tensor) -> float:
+    """Get the correlation coefficient of two images."""
+    return float(torch.corrcoef(torch.stack((a.flatten(), b.flatten())))[0, 1])
+
+
 def pypulseq_waveform(grad: object, times: np.ndarray) -> np.ndarray:
     """Get the played waveform of a pypulseq gradient at times after the block start [Hz/m]."""
     if grad.type == 'trap':  # type: ignore[attr-defined]
@@ -54,7 +76,7 @@ def pypulseq_waveform(grad: object, times: np.ndarray) -> np.ndarray:
 
 
 def assert_same_sequence(expected: Sequence, actual: Sequence) -> None:
-    """Assert that two sequences have the same blocks, k-space, RF and ADC times and labels."""
+    """Assert that two sequences have the same blocks, k-space, RF and ADC times, labels and lowered events."""
     assert len(expected) == len(actual)
     torch.testing.assert_close(Timing(actual).duration, Timing(expected).duration)
     torch.testing.assert_close(actual.calculate_kspace().k_adc, expected.calculate_kspace().k_adc, atol=1e-4, rtol=1e-5)
@@ -70,3 +92,11 @@ def assert_same_sequence(expected: Sequence, actual: Sequence) -> None:
     labels, loaded_labels = label_values(expected, adcs), label_values(actual, adcs)
     assert labels.keys() == loaded_labels.keys()
     assert all(torch.equal(labels[k], loaded_labels[k]) for k in labels)
+    events, loaded_events = lower(expected), lower(actual)
+    assert events.event_counts == loaded_events.event_counts and events.roles == loaded_events.roles
+    for name in ('angle', 'event_time', 'gradm', 'adc'):
+        torch.testing.assert_close(getattr(loaded_events, name), getattr(events, name), atol=1e-4, rtol=1e-5)
+    for name in ('phase', 'adc_phase'):  # wrapped: compare modulo 2π
+        difference = getattr(loaded_events, name) - getattr(events, name)
+        difference = torch.remainder(difference + math.pi, 2 * math.pi) - math.pi
+        torch.testing.assert_close(difference, torch.zeros_like(difference), atol=1e-4, rtol=0)

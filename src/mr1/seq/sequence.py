@@ -494,8 +494,9 @@ class Sequence(MutableSequence[Block]):
         A dtype applies to amplitudes, shapes and offsets; times (delays, ramp,
         flat and dwell times, centers, sample times, block durations) keep their
         precision. Like `torch.Tensor.to`, the result stays connected to the
-        original tensors for autograd: optimize the original leaves, or call
-        `clone` on the result for independent leaves on the new device.
+        original tensors for autograd: optimize the original leaves (e.g. keep the
+        sequence on the CPU; `mr1.pdg.lower` moves the events), or call `clone` on the
+        result for independent leaves on the new device.
 
         Parameters
         ----------

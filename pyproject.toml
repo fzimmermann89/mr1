@@ -1,36 +1,39 @@
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
 
 [project]
 name = "mr1"
-version = "0.1.0"
-description = "Differentiable Pulseq sequences in PyTorch, with MRzero simulation and mr2 reconstruction."
+description = "Fast, differentiable MR simulation with phase distribution graphs, built on mr2."
 readme = "README.md"
 license = "BSD-3-Clause"
 license-files = ["LICENSE", "LICENSES/*"]
 requires-python = ">=3.10,<3.16"
-keywords = ["MRI", "Pulseq", "pulse sequence", "simulation", "PyTorch"]
+dynamic = ["version"]
+keywords = ["MRI", "simulation", "phase distribution graphs", "EPG", "Pulseq", "PyTorch"]
 authors = [{ name = "Felix Zimmermann" }]
 classifiers = [
     "Programming Language :: Python",
     "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Rust",
 ]
 dependencies = [
     "numpy>=1.23, <3.0",
     "torch>=2.3.1",
     "torchvision",  # from the CUDA index together with torch; mr2 imports it
     "mrtwo",
-    "MRzeroCore>=1.6",
 ]
 
 [project.optional-dependencies]
 pypulseq = ["pypulseq>=1.5"]  # Sequence.from_pypulseq
 tests = ["pytest", "pytest-cov", "pre-commit", "pypulseq>=1.5", "scipy"]  # pypulseq as a reference
-dev = ["mr1[tests]", "mypy", "ruff"]
+notebooks = ["ipykernel", "matplotlib", "jupytext"]
+dev = ["mr1[tests, notebooks]", "maturin>=1.7,<2", "mypy", "ruff"]
 
-[tool.hatch.build.targets.wheel]
-packages = ["src/mr1"]
+[tool.maturin]
+python-source = "src"
+module-name = "mr1.pdg._core"
+features = ["pyo3/extension-module"]
 
 # Development installs take CUDA 12.6 builds of torch.
 [tool.uv.sources]
@@ -61,7 +64,7 @@ enable_error_code = ["ignore-without-code"]
 warn_unused_ignores = true
 
 [[tool.mypy.overrides]]
-module = ["ismrmrd", "ismrmrd.*", "pypulseq", "pypulseq.*", "MRzeroCore", "MRzeroCore.*"]
+module = ["ismrmrd", "ismrmrd.*", "pypulseq", "pypulseq.*"]
 ignore_missing_imports = true
 
 [tool.ruff]
@@ -77,8 +80,10 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["E731", "D100", "D103", "D104"]
+"tests/data/*" = ["D", "ANN", "T201", "N813", "E402"]
 "examples/**" = ["D", "T20", "ANN"]
 "validation/**" = ["D103", "T20", "N813"]  # command-line scripts
+"benchmarks/**" = ["D103", "T20"]
 
 [tool.ruff.lint.flake8-quotes]
 docstring-quotes = "double"

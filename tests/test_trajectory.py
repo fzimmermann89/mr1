@@ -1,6 +1,7 @@
 """Tests for mr2 trajectories of sequences and gradients from trajectories."""
 
 import math
+from collections.abc import Callable
 
 import numpy as np
 import pypulseq as pp
@@ -8,9 +9,24 @@ import pytest
 import torch
 from mr2.data import Rotation, SpatialDimension
 
+import mr1
 from mr1.seq import ADC, Block, Label, Opts, Sequence, make_adc, make_trapezoid
 from mr1.seq.trajectory import traj_to_grad
-from tests.helper import N, excitation
+from tests.helper import N, excitation, maps
+from tests.sequences import flash, tse
+
+
+@pytest.mark.parametrize('builder', [flash, tse])
+def test_trajectory_matches_the_model(builder: Callable[[int], Sequence]) -> None:
+    seq = builder(N)
+    for block in seq:  # as read from a Pulseq 1.4 file: pulses are excitations or refocusings by their angle
+        if block.rf is not None:
+            block.rf.use = 'undefined'
+    expected = mr1.PDGSignalModel(seq).kdata(**maps()).traj
+    actual = seq.trajectory()
+    for a, b in ((actual.kx, expected.kx), (actual.ky, expected.ky)):
+        torch.testing.assert_close(a.float(), b.expand_as(a).float(), atol=1e-3, rtol=0)
+    assert actual.shape[-3:] == (1, N, N)
 
 
 def test_rotated_radial_spokes() -> None:

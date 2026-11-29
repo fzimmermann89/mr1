@@ -171,7 +171,8 @@ class RF(Event):
     """An RF pulse: the complex `signal` [Hz], sampled at explicit times or on the RF raster.
 
     Between explicit sample times the pulse is linear; raster samples hold for one
-    raster step each, centered on ``(i + 0.5) · raster_time``.
+    raster step each, centered on ``(i + 0.5) · raster_time``. The PDG model simulates the
+    shape, or with ``pulses='instantaneous'`` a rotation at `center`.
     """
 
     signal: torch.Tensor
@@ -259,6 +260,27 @@ class RF(Event):
     def flip_angle(self) -> torch.Tensor:
         """Flip angle [rad]."""
         return 2 * math.pi * self.integral().abs()
+
+    def carrier(self, larmor_frequency: float | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        """Get the carrier frequency and its phase at the pulse center.
+
+        The frequency offset accrues phase from the start of the pulse. mr1's spins precess as
+        ``exp(-2πi f t)``, so the phase at the center is ``phase_offset - 2π f center``. Shifting
+        off-resonance, RF and ADC frequency by the same amount then changes the signal only by the
+        constant phase ``-2π f (ADC block start - RF pulse start)``, which follows from these origins.
+        (Pulseq's ``Sequence.rf_times`` reports ``+2π f center``, for the opposite sense of rotation.)
+
+        Parameters
+        ----------
+        larmor_frequency
+            Larmor frequency [Hz], for the ppm offsets. None ignores them.
+
+        Returns
+        -------
+            Frequency offset [Hz] and phase at the pulse center [rad].
+        """
+        frequency, phase = self.offsets(larmor_frequency)
+        return frequency, phase - 2 * math.pi * frequency * self.center
 
     def offsets(self, larmor_frequency: float | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """Get the frequency [Hz] and phase [rad] offsets, with the ppm terms if the Larmor frequency is given."""

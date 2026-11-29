@@ -1,8 +1,11 @@
 # Local checkouts
 /reference/
+/tests/data/inputs.pt
 
 # Build and environment
+/target/
 /.venv/
+*.so
 __pycache__/
 *.egg-info/
 .pytest_cache/

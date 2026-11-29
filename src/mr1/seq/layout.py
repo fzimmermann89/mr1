@@ -136,7 +136,7 @@ class ReadoutLayout:
         acquisition_filter_criterion: AcquisitionFilter | None = is_image_acquisition,
     ) -> None:
         if not sizes:
-            raise ValueError('The sequence has no ADC samples')
+            raise ValueError('The sequence has no ADC samples after its first RF pulse')
         self.sizes, self.labels, self.encoding_fov = sizes, dict(labels), encoding_fov
         self.criterion = acquisition_filter_criterion
         self.selection: torch.Tensor | None = None
