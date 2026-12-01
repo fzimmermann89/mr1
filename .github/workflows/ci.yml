@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ruff:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uvx ruff@0.17.6 check
+      - run: uvx ruff@0.17.6 format --check
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv venv --python 3.12
+      - run: uv pip install --no-sources torch torchvision --index-url https://download.pytorch.org/whl/cpu
+      - run: uv pip install --no-sources -e '.[tests]' ty
+      - run: .venv/bin/ty check
+      - run: .venv/bin/pytest

@@ -28,7 +28,7 @@ dependencies = [
 pypulseq = ["pypulseq>=1.5"]  # Sequence.from_pypulseq
 tests = ["pytest", "pytest-cov", "pre-commit", "pypulseq>=1.5", "scipy"]  # pypulseq as a reference
 notebooks = ["ipykernel", "matplotlib", "jupytext"]
-dev = ["mr1[tests, notebooks]", "maturin>=1.7,<2", "mypy", "ruff"]
+dev = ["mr1[tests, notebooks]", "maturin>=1.7,<2", "ruff", "ty"]
 
 [tool.maturin]
 python-source = "src"
@@ -55,17 +55,11 @@ filterwarnings = [
 ]
 markers = ["cuda : Tests only to be run when cuda device is available"]
 
-[tool.mypy]
-files = ["src", "examples"]
-check_untyped_defs = true
-warn_no_return = true
-warn_unreachable = true
-enable_error_code = ["ignore-without-code"]
-warn_unused_ignores = true
+[tool.ty.src]
+include = ["src", "examples"]
 
-[[tool.mypy.overrides]]
-module = ["ismrmrd", "ismrmrd.*", "pypulseq", "pypulseq.*"]
-ignore_missing_imports = true
+[tool.ty.rules]
+unused-ignore-comment = "error"
 
 [tool.ruff]
 line-length = 120

@@ -26,7 +26,7 @@ A kernel (here and in `mr1.pdg.readout`) is compiled again for every device type
 argument and axis of length one that it meets, which exceeds PyTorch's default of 8. The setting belongs
 to the importing thread: the threads in which autograd runs backward passes on CUDA keep the default.
 """
-torch._dynamo.config.recompile_limit = KERNEL_VARIANTS
+torch._dynamo.config.recompile_limit = KERNEL_VARIANTS  # ty: ignore[invalid-assignment]
 
 FIRST_CONJUGATING = 4
 """Relations from this index on (``-+`` and ``-z``) read the complex conjugate of their source."""

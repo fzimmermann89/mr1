@@ -330,7 +330,7 @@ class PDGSignalModel(
         self, maps: Maps, acquisition_filter_criterion: AcquisitionFilter | None = is_image_acquisition
     ) -> tuple[torch.Tensor, EventSequence, ReadoutLayout]:
         """Simulate; return the data, the lowered sequence and the readout layout of the current sequence."""
-        device = maps['m0'].device  # type: ignore[union-attr]
+        device = maps['m0'].device  # ty: ignore[missing-union-attribute]
         events = lower(self.sequence, self.max_pulse_segment).to(device)
         plan = self.plan
         key = self._plan_rebuild_key(events, maps, device)

@@ -52,7 +52,7 @@ A building block that spans several blocks returns a `Sequence`, which the calle
 | `timing.py` | `round_to_raster`, `fill_delay`, `readout_flat_time`, `cardiac_trigger` |
 | `system.py` | the default system limits `SYSTEM` |
 
-The code is type-checked: `MYPYPATH=src mypy examples`.
+The code is type-checked: `ty check examples`.
 
 ## Differences from mrseq
 

@@ -190,7 +190,7 @@ def _rf_shapes(
     for (raster, cells, _, grid), members in groups.items():
         signal = torch.stack([rf.signal.to(device, torch.complex128) for rf in members])
         if grid is not None:
-            time = members[0].time.to(device, torch.float64)  # type: ignore[union-attr]
+            time = members[0].time.to(device, torch.float64)  # ty: ignore[missing-union-attribute]
             if cells == 1 and float(time[-1].detach()) < raster:
                 # Sub-raster explicit pulse: one cell over [time[0], time[-1]].
                 midpoints = ((time[0] + time[-1]) / 2)[None]

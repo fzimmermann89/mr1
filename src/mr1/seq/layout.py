@@ -94,7 +94,7 @@ def _accepts(criterion: AcquisitionFilter, labels: Mapping[str, torch.Tensor], n
             if name == 'flags':
                 acquisition.flags = int(value[i])
             else:
-                setattr(acquisition.idx, fields.get(name, name), int(value[i]))
+                setattr(acquisition.idx, fields.get(name, name), int(value[i]))  # ty: ignore[missing-attribute]
         accepted.append(bool(criterion(acquisition)))
     return accepted
 

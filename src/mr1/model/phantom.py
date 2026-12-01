@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping
 
 import torch
@@ -71,7 +72,7 @@ def make_voxels(
         The voxels.
     """
     shape = grid_shape(*maps.values())
-    device = maps['m0'].device  # type: ignore[union-attr]
+    device = maps['m0'].device  # ty: ignore[missing-union-attribute]
     dtype = simulation_dtype(*maps.values())
     flat = {}
     for name in MAP_NAMES:
@@ -82,15 +83,15 @@ def make_voxels(
         else:
             value = value.to(device=device, dtype=target)
         flat[name] = value.expand(shape).reshape(-1)
-    spatial, tissues = shape[-3:], shape[:-3].numel()
+    spatial, tissues = shape[-3:], math.prod(shape[:-3])
     axes = [
         (torch.arange(n, device=device, dtype=dtype) - n // 2) * (f / n) for n, f in zip(spatial, fov.zyx, strict=True)
     ]
     pos = torch.stack(torch.meshgrid(*axes, indexing='ij'), dim=-1).reshape(1, -1, 3).expand(tissues, -1, -1)
     pos = pos.reshape(-1, 3)
-    component = torch.arange(tissues, device=device).repeat_interleave(spatial.numel()) if tissues > 1 else None
+    component = torch.arange(tissues, device=device).repeat_interleave(math.prod(spatial)) if tissues > 1 else None
     if csm is None:
-        coil = torch.ones((1, spatial.numel()), dtype=dtype.to_complex(), device=device)
+        coil = torch.ones((1, math.prod(spatial)), dtype=dtype.to_complex(), device=device)
     else:
         coil_data = csm.data if isinstance(csm, CsmData) else csm
         if coil_data.ndim < 4:
@@ -162,7 +163,7 @@ class SimPhantom(Dataclass):
         cls,
         fractions: Mapping[str, torch.Tensor],
         fov: SpatialDimension[float],
-        parameters: Mapping[str, BrainwebTissue] = VALUES_3T_RANDOMIZED,  # type: ignore[assignment]
+        parameters: Mapping[str, BrainwebTissue] = VALUES_3T_RANDOMIZED,  # ty: ignore[invalid-parameter-default]
         t2dash: Mapping[str, float] | float = float('inf'),
         adc: Mapping[str, float] | float = 0.0,
         rng: torch.Generator | None = None,
@@ -209,7 +210,7 @@ class SimPhantom(Dataclass):
             t2dash=per_class(t2dash),
             adc=per_class(adc),
             fov=fov,
-            **kwargs,  # type: ignore[arg-type]
+            **kwargs,  # ty: ignore[invalid-argument-type]
         )
 
     @property

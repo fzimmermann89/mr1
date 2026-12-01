@@ -177,7 +177,8 @@ def make_trapezoid(
         assert amplitude is not None  # exactly one of the three, checked above
         peak_amplitude = as_float64(amplitude)
         if ramps is None:
-            ramps = (shortest_ramp(peak_amplitude),) * 2
+            ramp = shortest_ramp(peak_amplitude)
+            ramps = (ramp, ramp)
         if duration is not None:
             if duration < sum(ramps) - EPS:
                 raise ValueError('The duration is too short for the rise and fall times')
@@ -188,7 +189,8 @@ def make_trapezoid(
             raise ValueError('With amplitude, give duration or flat_time')
 
     if ramps is None:
-        ramps = (shortest_ramp(peak_amplitude),) * 2
+        ramp = shortest_ramp(peak_amplitude)
+        ramps = (ramp, ramp)
     grad = TrapezoidGradient(
         peak_amplitude,
         as_float64(ramps[0]),
