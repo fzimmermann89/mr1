@@ -12,6 +12,7 @@ import numbers
 from collections.abc import Iterable
 from os import PathLike
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -43,7 +44,7 @@ def _microseconds(value: torch.Tensor | float, what: str) -> int:
 class _Writer:
     def __init__(self, seq: Sequence) -> None:
         self.blocks = seq.blocks
-        self.definitions = dict(seq.definitions)
+        self.definitions: dict[str, Any] = dict(seq.definitions)
         system = effective_system(seq)
         for name, attribute in RASTERS.items():
             self.definitions[name] = float(getattr(system, attribute))

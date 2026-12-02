@@ -1,10 +1,9 @@
 # Follows mrseq (https://github.com/PTB-MR/mrseq), Apache-2.0, modified.
 """Slice-selective excitation and RF spoiling."""
 
+import math
 from collections.abc import Iterator
 from typing import Literal
-
-import numpy as np
 
 import mr1.seq as pp
 
@@ -38,6 +37,6 @@ def rf_spoiling_phases(increment: float) -> Iterator[float]:
     """Generate the RF phases of quadratic RF spoiling [rad], starting at 0, for a phase increment [°]."""
     phase = phase_increment = 0.0
     while True:
-        yield phase / 180 * np.pi
+        yield math.radians(phase)
         phase_increment = divmod(phase_increment + increment, 360.0)[1]
         phase = divmod(phase + phase_increment, 360.0)[1]

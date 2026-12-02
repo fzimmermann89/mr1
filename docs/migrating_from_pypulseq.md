@@ -94,7 +94,7 @@ small, local edit.
 
 ## Building sequences from parts
 
-A `Sequence` is a list of blocks, so parts compose: `seq += preparation`, `seq += readout.blocks * n_echoes`,
+A `Sequence` is a list of blocks, so parts compose: `seq += preparation`, `seq += readout * n_echoes`,
 `seq[first:]`. A helper can return a `Sequence` (a preparation, a readout train) for the caller
 to add, instead of taking `seq` and adding blocks to it. Its duration is then `part.duration`.
 
@@ -108,7 +108,7 @@ Build a part once and add it as often as needed: the repeats share their blocks,
 writer stores each event once. `Block.from_events` and `add_block` also take a block among loose events, e.g. to label
 one block of a part: `seq.add_block(arms[i], adc, pp.make_label('LIN', i))`.
 
-The sequences in `examples/sequences/` follow the 14 mrseq sequences this way, with the building blocks in
-`examples/components/` (see `examples/README.md`). With the default parameters, 10 of them write the same
-`.seq` files as the ported mrseq scripts; the four intentional differences are listed in
-[examples/README.md](../examples/README.md#differences-from-mrseq).
+The sequences in `mr1.library` follow the 14 mrseq sequences this way, with the building blocks in
+`mr1.library.parts` (see [library.md](library.md)). With the default parameters, 8 of them write the same
+`.seq` files as the ported mrseq scripts; the intentional differences are listed in
+[library.md](library.md#differences-from-mrseq).

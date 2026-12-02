@@ -2,10 +2,9 @@
 """Gold-standard spin-echo T2 mapping: one echo time per image, one phase encoding line per TR."""
 
 import mr1.seq as pp
-
-from ..components.readouts import spin_echo_lines
-from ..components.system import SYSTEM
-from ..components.timing import fill_delay
+from mr1.library.parts.readouts import spin_echo_lines
+from mr1.library.parts.system import SYSTEM
+from mr1.library.parts.timing import fill_delay, wait
 
 
 def t2_multi_echo_se_single_line(
@@ -43,9 +42,9 @@ def t2_multi_echo_se_single_line(
         The sequence, with the ``FOV``, ``TE`` and ``TR`` definitions.
     """
     seq = pp.Sequence(system=system)
-    played_echo_times = list(echo_times)  # on the block raster
+    played_echo_times = []  # on the block raster
     for contrast, te in enumerate(echo_times):
-        lines, played_echo_times[contrast] = spin_echo_lines(
+        lines, played_te = spin_echo_lines(
             system,
             fov=fov,
             n_readout=n_readout,
@@ -56,19 +55,15 @@ def t2_multi_echo_se_single_line(
             adc_dwell=20e-6,
             spoiler_duration=0.8e-3,
         )
+        played_echo_times.append(played_te)
         for line in lines:
-            seq += line
-            seq.add_block(pp.make_delay(fill_delay(tr, float(line.duration), system, 'TR')))
+            seq += line + wait(fill_delay(tr, line.duration, system, 'TR'))
 
-    seq.definitions['FOV'] = [fov, fov, slice_thickness]
-    seq.definitions['ReconMatrix'] = (n_readout, n_phase_encoding, 1)
-    seq.definitions['SliceThickness'] = slice_thickness
-    seq.definitions['TE'] = played_echo_times
-    seq.definitions['TR'] = tr
+    seq.definitions.update(
+        FOV=[fov, fov, slice_thickness],
+        ReconMatrix=(n_readout, n_phase_encoding, 1),
+        SliceThickness=slice_thickness,
+        TE=played_echo_times,
+        TR=tr,
+    )
     return seq
-
-
-if __name__ == '__main__':
-    sequence = t2_multi_echo_se_single_line()
-    print(sequence, 'timing issues:', sequence.check_timing())
-    sequence.write('t2_multi_echo_se_single_line.seq')

@@ -1,7 +1,7 @@
 # mr1
 
 Differentiable MR simulation with phase distribution graphs, and Pulseq sequences on PyTorch
-tensors (`import mr1.seq as pp`).
+tensors (`import mr1.seq as pp`), with ready-made sequences in `mr1.library` ([docs/library.md](docs/library.md)).
 
 ```bash
 uv pip install -e '.[dev]'

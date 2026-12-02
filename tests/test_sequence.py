@@ -169,6 +169,41 @@ def test_copies_keep_sharing_and_do_not_share_metadata() -> None:
     assert seq.parameters() == [signal]
 
 
+def test_block_converts_a_fixed_duration() -> None:
+    block = Block(fixed_duration=1e-3)
+    assert isinstance(block.fixed_duration, torch.Tensor) and block.fixed_duration.dtype == torch.float64
+    assert float(Sequence([block, block.replace(fixed_duration=2e-3)]).duration) == pytest.approx(3e-3)
+    with pytest.raises(ValueError, match='scalar'):
+        Block(fixed_duration=torch.zeros(2))
+
+
+def test_sharing_copy_and_replace() -> None:
+    signal = torch.full((2,), 1000.0 + 0j, requires_grad=True)
+    rf = pulse(0.1, 1e-4)
+    rf.signal = signal
+    gx = make_trapezoid('x', area=100.0, duration=1e-3)
+    part = Sequence([Block(rf=rf, gx=gx), Block(gx=gx)])
+    seq = part + part[:1]
+    assert seq[2] is part[0]  # + and slicing share blocks, like a list
+    repeated = 3 * part
+    assert len(repeated) == 6 and repeated[4] is part[0] and len(part * 0) == 0 and len(part) == 2
+    repeated *= 2
+    assert len(repeated) == 12 and repeated[10] is part[0]
+    assert len(part * np.int64(2)) == 4 and len(part * True) == 2  # any index type, like a list
+    with pytest.raises(TypeError):
+        part * 1.5  # type: ignore[operator]
+    copied = seq.copy()
+    copied[0].rf.phase_offset = 0.5
+    assert seq[0].rf.phase_offset == 0 and copied[2].rf is copied[0].rf  # own events, sharing kept
+    assert copied[1].gx is copied[0].gx and copied[0].rf.signal is signal  # tensors stay shared
+    block = seq[0].copy()
+    assert block.rf is not rf and block.gx is not gx and block.rf.signal is signal
+    clone = seq[0].clone()
+    assert clone.rf.signal is not signal and clone.rf.signal.is_leaf and clone.rf.signal.requires_grad
+    shifted = seq[0].replace(rf=rf.replace(phase_offset=1.0))
+    assert shifted.gx is gx and shifted.rf.phase_offset == 1.0 and rf.phase_offset == 0
+
+
 def test_parameters_rejects_non_leaf_fields() -> None:
     angle = torch.tensor(0.5, requires_grad=True)
     seq = Sequence([Block.from_events(pulse(angle, 1e-4))])  # the amplitude is computed from the angle
@@ -447,3 +482,18 @@ def test_soft_delays_query_and_apply() -> None:
         seq.apply_soft_delay(TE=1e-3)
     # Failed apply leaves existing durations untouched.
     assert float(seq[0].duration.detach()) == pytest.approx(4e-3)
+
+
+def test_apply_soft_delay_leaves_sequences_that_share_blocks_alone() -> None:
+    a = Sequence([Block(soft_delay=make_soft_delay('te', default_duration=1e-3))] * 2)
+    b = a[:]
+    b.apply_soft_delay(te=5e-3)
+    assert float(a.duration) == pytest.approx(2e-3) and float(b.duration) == pytest.approx(10e-3)
+    assert b[0].soft_delay is b[1].soft_delay  # sharing within the sequence stays
+
+
+def test_concatenation_keeps_the_definitions_dict() -> None:
+    seq = Sequence([Block()], definitions={'FOV': [0.2, 0.2, 0.005]})
+    definitions = seq.definitions
+    seq += Sequence([Block()], definitions={'TE': 5e-3})
+    assert seq.definitions is definitions and list(definitions) == ['TE', 'FOV']

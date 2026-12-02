@@ -1,17 +1,16 @@
 # Follows mrseq (https://github.com/PTB-MR/mrseq), Apache-2.0, modified.
 """Single-shot spin-echo 2D EPI with ramp sampling, partial Fourier, navigators and a noise scan."""
 
+import math
 from typing import Literal
 
-import numpy as np
 import torch
 
 import mr1.seq as pp
-
-from ..components.epi import epi_navigator, epi_noise_scan, epi_readout
-from ..components.pulses import slice_selective_pulse
-from ..components.system import SYSTEM
-from ..components.timing import fill_delay, round_to_raster
+from mr1.library.parts.epi import epi_navigator, epi_noise_scan, epi_readout
+from mr1.library.parts.pulses import slice_selective_pulse
+from mr1.library.parts.system import SYSTEM
+from mr1.library.parts.timing import fill_delay, round_to_raster, wait
 
 
 def epi2d_se(
@@ -85,15 +84,15 @@ def epi2d_se(
         readout_type=readout_type,
         partial_fourier=partial_fourier,
     )
-    rf, gz, gzr = slice_selective_pulse(system, np.deg2rad(90.0), slice_thickness)
+    rf, gz, gzr = slice_selective_pulse(system, math.pi / 2, slice_thickness)
     rf180, gz_slice, _ = slice_selective_pulse(
-        system, np.pi, slice_thickness, duration=1.28e-3 * 2, phase_offset=np.pi / 2, use='refocusing'
+        system, math.pi, slice_thickness, duration=1.28e-3 * 2, phase_offset=math.pi / 2, use='refocusing'
     )
     # crushers merged into the ramps of the refocusing slice gradient
     crusher_area, slice_amplitude = float(1.5 * gz.area), float(gz_slice.amplitude)
     ramp_up = pp.make_extended_trapezoid_area('z', area=crusher_area, first=0, last=slice_amplitude, system=system)
     ramp_down = pp.make_extended_trapezoid_area('z', area=crusher_area, first=slice_amplitude, last=0, system=system)
-    up_end, down_end = ramp_up.sample_times[-1], ramp_down.sample_times[-1]
+    up_end = ramp_up.sample_times[-1]
     gz180 = pp.make_extended_trapezoid(
         'z',
         times=torch.cat([ramp_up.sample_times, ramp_down.sample_times + up_end + gz_slice.flat_time]),
@@ -102,15 +101,29 @@ def epi2d_se(
     )
     rf180 = rf180.replace(delay=up_end)
 
-    # from the center of the excitation to the center of the refocusing, and from there to the k-space center
+    # the pre-phasers are inverted: the refocusing pulse inverts them again
     if navigator:
-        to_refocusing_block = max(gzr.end, epi.gx_pre.end) + n_navigators * epi.gx.end + epi.gy_pre.end
+        sign = 1 if n_navigators % 2 else -1
+        navigators = epi_navigator(epi, gzr, n_navigators, n_phase_encoding // 2, sign)
+        phase_encode = pp.Block(gy=pp.scale_grad(epi.gy_pre, -1), labels=(pp.make_label('NAV', 0),))
     else:
-        to_refocusing_block = max(gzr.end, epi.gx_pre.end, epi.gy_pre.end)
-    excitation_to_refocusing = (
-        rf.duration / 2 + max(rf.ringdown_time, gz.fall_time) + to_refocusing_block + up_end + rf180.duration / 2
-    )
-    refocusing_to_center = rf180.duration / 2 + down_end + epi.time_to_center
+        navigators = pp.Sequence()
+        phase_encode = pp.Block(gx=pp.scale_grad(epi.gx_pre, -1), gy=pp.scale_grad(epi.gy_pre, -1), gz=gzr)
+
+    def spin_echo(slice_: int, te_delay1: float = 0.0, te_delay2: float = 0.0) -> pp.Sequence:
+        """Excite slice `slice_`, the navigators, the pre-phasers, and the refocusing between the TE delays."""
+        position = slice_thickness * (slice_ - (n_slices - 1) / 2)
+        excite = pp.Block(
+            rf=rf.replace(freq_offset=gz.amplitude * position), gz=gz, labels=(pp.make_label('SLC', slice_),)
+        )
+        refocus = pp.Block(rf=rf180.replace(freq_offset=gz_slice.amplitude * position), gz=gz180)
+        return pp.Sequence([excite, *navigators, phase_encode, *wait(te_delay1), refocus, *wait(te_delay2)])
+
+    # from the center of the excitation to the center of the refocusing, and from there to the k-space center
+    shortest = spin_echo(0)
+    centers = shortest.rf_times()
+    excitation_to_refocusing = float(centers.refocusing[0] - centers.excitation[0])
+    refocusing_to_center = float(shortest.duration - centers.refocusing[0]) + epi.time_to_center
     min_te = 2 * round_to_raster(max(excitation_to_refocusing, refocusing_to_center), system.block_duration_raster)
     te_delay1 = round_to_raster(min_te / 2 - excitation_to_refocusing, system.block_duration_raster)
     te_delay2 = round_to_raster(min_te / 2 - refocusing_to_center, system.block_duration_raster)
@@ -120,49 +133,22 @@ def epi2d_se(
         extra = round_to_raster((te - min_te) / 2, system.block_duration_raster)
         te_delay1 += extra
         te_delay2 += extra
-    min_tr = float(
-        max(rf.end, gz.end)
-        + to_refocusing_block
-        + te_delay1
-        + max(rf180.end, gz180.end)
-        + te_delay2
-        + epi.train.duration
-    )
+    min_tr = float(spin_echo(0, te_delay1, te_delay2).duration + epi.train.duration)
     tr_delay = fill_delay(tr, min_tr, system, 'TR')
 
     seq = pp.Sequence(system=system)
     if noise:
         seq += epi_noise_scan(epi.adc, system)
     for slice_ in range(n_slices):
-        rf.freq_offset = gz.amplitude * slice_thickness * (slice_ - (n_slices - 1) / 2)
-        seq.add_block(rf, gz, pp.make_label('SLC', slice_))
-        # the pre-phasers are inverted: the refocusing pulse inverts them again
-        if navigator:
-            sign = 1 if n_navigators % 2 else -1
-            seq += epi_navigator(epi, gzr, n_navigators, n_phase_encoding // 2, sign, system)
-            seq.add_block(pp.scale_grad(epi.gy_pre, -1), pp.make_label('NAV', 0))
-        else:
-            seq.add_block(gzr, pp.scale_grad(epi.gx_pre, -1), pp.scale_grad(epi.gy_pre, -1))
-        if te_delay1 > 0:
-            seq.add_block(pp.make_delay(te_delay1))
-        seq.add_block(rf180, gz180)
-        if te_delay2 > 0:
-            seq.add_block(pp.make_delay(te_delay2))
-        seq += epi.train
-        if tr_delay > 0:
-            seq.add_block(pp.make_delay(tr_delay))
+        seq += spin_echo(slice_, te_delay1, te_delay2) + epi.train + wait(tr_delay)
 
-    seq.definitions.update(epi.definitions)
-    seq.definitions['FOV'] = [fov, fov, slice_thickness * n_slices]
-    seq.definitions['ReconMatrix'] = (n_readout, n_phase_encoding, n_slices)
-    seq.definitions['SliceThickness'] = slice_thickness
-    seq.definitions['TE'] = float((excitation_to_refocusing + te_delay1) + (refocusing_to_center + te_delay2))
-    seq.definitions['TR'] = min_tr + tr_delay
-    seq.definitions['ReadoutOversamplingFactor'] = oversampling
+    seq.definitions.update(
+        epi.definitions,
+        FOV=[fov, fov, slice_thickness * n_slices],
+        ReconMatrix=(n_readout, n_phase_encoding, n_slices),
+        SliceThickness=slice_thickness,
+        TE=(excitation_to_refocusing + te_delay1) + (refocusing_to_center + te_delay2),
+        TR=min_tr + tr_delay,
+        ReadoutOversamplingFactor=oversampling,
+    )
     return seq
-
-
-if __name__ == '__main__':
-    sequence = epi2d_se()
-    print(sequence, 'timing issues:', sequence.check_timing())
-    sequence.write('epi2d_se.seq')

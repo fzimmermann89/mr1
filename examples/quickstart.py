@@ -39,7 +39,7 @@ for line in range(n):
     sequence.add_block(gy_rewind, spoil)
 sequence.definitions['FOV'] = [fov, fov, 5e-3]  # the encoding FOV; the simulation reads it
 
-# or: pp.Sequence.read('flash.seq'), pp.Sequence.from_pypulseq(seq), or a sequence from examples/sequences
+# or: pp.Sequence.read('flash.seq'), pp.Sequence.from_pypulseq(seq), or a sequence from mr1.library
 print(sequence)
 print(sequence[0], sequence[2])
 print(sequence[2].gx)

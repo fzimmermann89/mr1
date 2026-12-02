@@ -5,15 +5,16 @@ The phase encoding points lie on radial spokes in the ky-kz plane; the spokes ro
 angle. Navigator readouts with both readout polarities follow at the end.
 """
 
+import math
+
 import numpy as np
 
 import mr1.seq as pp
-
-from ..components.pulses import rf_spoiling_phases, slice_selective_pulse
-from ..components.readouts import echo_train, multi_echo_readout, noise_scan
-from ..components.sampling import GOLDEN_ANGLE_HALF_CIRCLE
-from ..components.system import SYSTEM
-from ..components.timing import fill_delay
+from mr1.library.parts.pulses import rf_spoiling_phases, slice_selective_pulse
+from mr1.library.parts.readouts import echo_train, multi_echo_readout, noise_scan
+from mr1.library.parts.sampling import GOLDEN_ANGLE_HALF_CIRCLE
+from mr1.library.parts.system import SYSTEM
+from mr1.library.parts.timing import echo_time, fill_delay, wait
 
 
 def grpe_flash_dixon(
@@ -81,7 +82,7 @@ def grpe_flash_dixon(
     fov_x, fov_y, fov_z = fov
     oversampling = 2
     rpe_shifts = [0, 0.5, 0.25, 0.75]  # shift of the points along consecutive spokes [Δky]
-    rf, gz, gzr = slice_selective_pulse(system, flip_angle / 180 * np.pi, fov_z, duration=0.6e-3, time_bw_product=2)
+    rf, gz, gzr = slice_selective_pulse(system, math.radians(flip_angle), fov_z, duration=0.6e-3, time_bw_product=2)
     readout = multi_echo_readout(
         system,
         fov=fov_x,
@@ -94,6 +95,7 @@ def grpe_flash_dixon(
     gx_pre = readout.gx_pre
     pre_duration = float(gx_pre.end)
     gx_spoil = pp.make_trapezoid('x', area=oversampling * n_readout * 1 / fov_x, duration=1.9e-3, system=system)
+    excitation = pp.Block(rf=rf, gz=gz)
 
     # points along a spoke: centric, then interleaved over the shots
     delta_ky = 1 / fov_y
@@ -104,24 +106,19 @@ def grpe_flash_dixon(
     points = np.concatenate([centric[shot::n_shots] for shot in range(n_shots)])
 
     # the slice rewinder plays with the pre-phasers
-    min_te = float(
-        rf.duration / 2 + max(rf.ringdown_time, gz.fall_time) + max(gzr.end, gx_pre.end) + readout.time_to_echo
-    )
-    te_delay = fill_delay(te, min_te, system, 'TE')
     train, echo_times = echo_train(readout, n_echoes, system, delta_te=delta_te)
-    min_tr = float(
-        max(rf.end, gz.end) + max(gzr.end, gx_pre.end) + train.duration + max(gx_spoil.end, readout.gx_post.end)
-    )
+    shortest = pp.Sequence([excitation, pp.Block(gx=gx_pre, gz=gzr), *train, pp.Block(gx=gx_spoil)])
+    min_te, min_tr = echo_time(shortest, readout.n_pre_echo), float(shortest.duration)
+    te_delay = fill_delay(te, min_te, system, 'TE')
     tr_delay = fill_delay(tr, min_tr + te_delay, system, 'TR')
+    skip_train = pp.Block(delay=pp.make_delay(train.duration))  # dummy spokes: no readout
 
     seq = pp.Sequence(system=system)
     seq += noise_scan(readout.adc, system, partition_label='PAR')
     phases = rf_spoiling_phases(117)
     for spoke in range(-n_dummy_spokes, n_rpe_spokes):
         for point in points:
-            phase = next(phases)
-            seq.add_block(rf.replace(phase_offset=phase), gz)
-            shift = rpe_shifts[spoke % len(rpe_shifts)] if np.abs(phase_areas[point]) > 1e-5 else 0.0
+            shift = rpe_shifts[spoke % len(rpe_shifts)] if abs(phase_areas[point]) > 1e-5 else 0.0
             # the phase encoding along the spoke: a ky gradient, rotated around x into the ky-kz plane
             along_spoke = pp.make_trapezoid(
                 'y', area=phase_areas[point] + shift * delta_ky, duration=pre_duration, system=system
@@ -137,42 +134,33 @@ def grpe_flash_dixon(
                 'z', area=gz_pre.area + gzr.area, duration=pre_duration, system=system
             )
             labels = pp.make_label('LIN', int(point)), pp.make_label('PAR', spoke)
-            seq.add_block(gx_pre, gy_pre, gz_pre_and_rewinder, *labels)
-            if te_delay > 0:
-                seq.add_block(pp.make_delay(te_delay))
-            if spoke >= 0:
-                seq += echo_train(readout, n_echoes, system, delta_te=delta_te, phase=phase)[0]
-            else:
-                seq.add_block(pp.make_delay(train.duration))
-            seq.add_block(gx_spoil, pp.scale_grad(gy_pre, -1), pp.scale_grad(gz_pre, -1))
-            if tr_delay > 0:
-                seq.add_block(pp.make_delay(tr_delay))
+            prephase = pp.Block(gx=gx_pre, gy=gy_pre, gz=gz_pre_and_rewinder, labels=labels)
+            spoil = pp.Block(gx=gx_spoil, gy=pp.scale_grad(gy_pre, -1), gz=pp.scale_grad(gz_pre, -1))
+            phase = next(phases)
+            excite = pp.Block(rf=rf.replace(phase_offset=phase), gz=gz)
+            read = (
+                echo_train(readout, n_echoes, system, delta_te=delta_te, phase=phase)[0] if spoke >= 0 else [skip_train]
+            )
+            seq += pp.Sequence([excite, prephase, *wait(te_delay), *read, spoil, *wait(tr_delay)])
 
     # navigators: the k-space center line, with both readout polarities, 4 averages
-    seq.add_block(pp.make_label('NAV', True))
+    seq.append(pp.Block(labels=(pp.make_label('NAV', True),)))
     for average in range(4):
-        for repetition, sign in enumerate((1, -1)):
+        for index, sign in enumerate((1, -1)):
+            labels = pp.make_label('AVG', average), pp.make_label('REP', index)
+            prephase = pp.Block(gx=pp.scale_grad(gx_pre, sign), labels=labels)
             phase = next(phases)
-            seq.add_block(rf.replace(phase_offset=phase), gz)
-            seq.add_block(pp.scale_grad(gx_pre, sign), pp.make_label('AVG', average), pp.make_label('REP', repetition))
-            if te_delay > 0:
-                seq.add_block(pp.make_delay(te_delay))
-            seq += echo_train(readout, n_echoes, system, delta_te=delta_te, sign=sign, phase=phase)[0]
-            seq.add_block(gx_spoil)
-            if tr_delay > 0:
-                seq.add_block(pp.make_delay(tr_delay))
-    seq.add_block(pp.make_label('NAV', False))
+            excite = pp.Block(rf=rf.replace(phase_offset=phase), gz=gz)
+            read = echo_train(readout, n_echoes, system, delta_te=delta_te, sign=sign, phase=phase)[0]
+            seq += pp.Sequence([excite, prephase, *wait(te_delay), *read, pp.Block(gx=gx_spoil), *wait(tr_delay)])
+    seq.append(pp.Block(labels=(pp.make_label('NAV', False),)))
 
-    seq.definitions['FOV'] = [fov_x, fov_y, fov_z]
-    seq.definitions['ReconMatrix'] = (n_readout, n_rpe_points, n_rpe_points)
-    seq.definitions['SliceThickness'] = fov_z
-    seq.definitions['TE'] = [min_te + te_delay + echo - echo_times[0] for echo in echo_times]
-    seq.definitions['TR'] = min_tr + te_delay + tr_delay
-    seq.definitions['ReadoutOversamplingFactor'] = oversampling
+    seq.definitions.update(
+        FOV=[fov_x, fov_y, fov_z],
+        ReconMatrix=(n_readout, n_rpe_points, n_rpe_points),
+        SliceThickness=fov_z,
+        TE=[min_te + te_delay + echo - echo_times[0] for echo in echo_times],
+        TR=min_tr + te_delay + tr_delay,
+        ReadoutOversamplingFactor=oversampling,
+    )
     return seq
-
-
-if __name__ == '__main__':
-    sequence = grpe_flash_dixon()
-    print(sequence, 'timing issues:', sequence.check_timing())
-    sequence.write('grpe_flash_dixon.seq')

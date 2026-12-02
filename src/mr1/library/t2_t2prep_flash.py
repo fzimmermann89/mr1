@@ -1,16 +1,16 @@
 # Follows mrseq (https://github.com/PTB-MR/mrseq), Apache-2.0, modified.
 """Cardiac-triggered FLASH with T2 preparations of several echo times, for T2 mapping."""
 
-import numpy as np
+import math
 
 import mr1.seq as pp
-
-from ..components.preparations import t2_prep
-from ..components.pulses import rf_spoiling_phases, slice_selective_pulse
-from ..components.readouts import line_readout, noise_scan
-from ..components.sampling import cartesian_phase_encoding
-from ..components.system import SYSTEM
-from ..components.timing import cardiac_trigger, fill_delay, readout_flat_time, round_to_raster
+from mr1.library.parts.preparations import t2_prep
+from mr1.library.parts.pulses import rf_spoiling_phases, slice_selective_pulse
+from mr1.library.parts.readouts import line_readout, noise_scan
+from mr1.library.parts.sampling import cartesian_phase_encoding
+from mr1.library.parts.system import SYSTEM
+from mr1.library.parts.timing import cardiac_trigger, echo_time, fill_delay, readout_flat_time, round_to_raster, wait
+from mr1.seq.system import ceil_raster
 
 
 def t2_t2prep_flash(
@@ -64,31 +64,46 @@ def t2_t2prep_flash(
         The sequence, with the ``FOV``, ``TE`` and ``TR`` definitions.
     """
     oversampling = 2
-    min_cardiac_trigger_delay = max(t2_prep_echo_times) + 0.05  # the longest T2 preparation and its spoiler
-    rf, gz, gzr = slice_selective_pulse(system, 12 / 180 * np.pi, slice_thickness)
+    # the longest T2 preparation and its spoiler, on the block raster
+    min_cardiac_trigger_delay = ceil_raster(max(t2_prep_echo_times) + 0.05, system.block_duration_raster)
+    rf, gz, gzr = slice_selective_pulse(system, math.radians(12), slice_thickness)
     n_samples = n_readout * oversampling
     dwell = round_to_raster(1.0 / (bandwidth_per_pixel * n_samples), system.adc_raster_time)
     flat_time = readout_flat_time(n_samples, dwell, system)
     pre_duration = 0.8e-3
-    gx, adc, gx_pre, gx_post = readout = line_readout(
+    readout = line_readout(
         system, fov=fov, n_readout=n_readout, flat_time=flat_time, oversampling=oversampling, pre_duration=pre_duration
     )
     lines, center = cartesian_phase_encoding(n_readout, acceleration, n_fully_sampled_center, n_lines_per_cardiac_cycle)
     n_lines_per_cardiac_cycle = n_lines_per_cardiac_cycle or len(lines)
     gz_spoil = pp.make_trapezoid('z', area=4 / slice_thickness, duration=0.8e-3, system=system)
 
-    # with a TE delay, the slice rewinder comes before the pre-phasers; without, together with them
-    rewinder_and_pre = max(gzr.end, gx_pre.end) if te is None else gzr.end + gx_pre.end
-    min_te = float(rf.duration / 2 + max(rf.ringdown_time, gz.fall_time) + rewinder_and_pre + readout.time_to_center)
+    def repetition(
+        line: int, contrast: int, phase: float = 0.0, te_delay: float = 0.0, tr_delay: float = 0.0
+    ) -> pp.Sequence:
+        """Excite and read one phase encoding line at `phase` [rad]; with a TE, the slice rewinder plays first."""
+        labels = (
+            pp.make_label('LIN', int(line - lines.min())),
+            pp.make_label('IMA', line in center),
+            pp.make_label('ECO', contrast),
+        )
+        gy_pre = pp.make_trapezoid('y', area=line / fov, duration=pre_duration, system=system)
+        excite = pp.Block(rf=rf.replace(phase_offset=phase), gz=gz)
+        if te is None:
+            excitation, gz_pre = pp.Sequence([excite]), gzr
+        else:
+            excitation, gz_pre = pp.Sequence([excite, pp.Block(gz=gzr)]) + wait(te_delay), None
+        return excitation + readout.line(gy_pre, gz_spoil, labels, gz_pre, phase) + wait(tr_delay)
+
+    min_te, min_tr = echo_time(repetition(0, 0)), float(repetition(0, 0).duration)
     te_delay = fill_delay(te, min_te, system, 'TE')
-    min_tr = float(max(rf.end, gz.end) + rewinder_and_pre + gx.end + max(gz_spoil.end, gx_post.end))
     tr_delay = fill_delay(tr, min_tr + te_delay, system, 'TR')
     soft_delay = pp.make_soft_delay(
         'trig_delay', offset=-min_cardiac_trigger_delay, factor=1.0, default_duration=0.8 - min_cardiac_trigger_delay
     )
 
     seq = pp.Sequence(system=system)
-    seq += noise_scan(adc, system)
+    seq += noise_scan(readout.adc, system)
     phases = rf_spoiling_phases(117)
     n_cycles = len(lines) // n_lines_per_cardiac_cycle
     for contrast, t2_prep_echo_time in enumerate(t2_prep_echo_times):
@@ -102,37 +117,16 @@ def t2_t2prep_flash(
             seq += cardiac_trigger(trigger_delay, soft_delay)
             seq += prep
             for line in lines[cycle * n_lines_per_cardiac_cycle : (cycle + 1) * n_lines_per_cardiac_cycle]:
-                phase = next(phases)
-                seq.add_block(rf.replace(phase_offset=phase), gz)
-                labels = (
-                    pp.make_label('LIN', int(line - lines.min())),
-                    pp.make_label('IMA', line in center),
-                    pp.make_label('ECO', contrast),
-                )
-                gy_pre = pp.make_trapezoid('y', area=line / fov, duration=pre_duration, system=system)
-                if te is None:
-                    seq.add_block(gx_pre, gy_pre, gzr, *labels)
-                else:
-                    seq.add_block(gzr)
-                    seq.add_block(pp.make_delay(te_delay))
-                    seq.add_block(gx_pre, gy_pre, *labels)
-                seq.add_block(gx, adc.replace(phase_offset=phase))
-                seq.add_block(gx_post, pp.scale_grad(gy_pre, -1), gz_spoil)
-                if tr_delay > 0:
-                    seq.add_block(pp.make_delay(tr_delay))
+                seq += repetition(line, contrast, next(phases), te_delay, tr_delay)
             if contrast < len(t2_prep_echo_times) - 1 or cycle < n_cycles - 1:
-                seq += cardiac_trigger(min_cardiac_trigger_delay, soft_delay).blocks * n_recovery_cardiac_cycles
+                seq += cardiac_trigger(min_cardiac_trigger_delay, soft_delay) * n_recovery_cardiac_cycles
 
-    seq.definitions['FOV'] = [fov, fov, slice_thickness]
-    seq.definitions['ReconMatrix'] = (n_readout, n_readout, 1)
-    seq.definitions['SliceThickness'] = slice_thickness
-    seq.definitions['TE'] = min_te + te_delay
-    seq.definitions['TR'] = min_tr + te_delay + tr_delay
-    seq.definitions['ReadoutOversamplingFactor'] = oversampling
+    seq.definitions.update(
+        FOV=[fov, fov, slice_thickness],
+        ReconMatrix=(n_readout, n_readout, 1),
+        SliceThickness=slice_thickness,
+        TE=min_te + te_delay,
+        TR=min_tr + te_delay + tr_delay,
+        ReadoutOversamplingFactor=oversampling,
+    )
     return seq
-
-
-if __name__ == '__main__':
-    sequence = t2_t2prep_flash()
-    print(sequence, 'timing issues:', sequence.check_timing())
-    sequence.write('t2_t2prep_flash.seq')

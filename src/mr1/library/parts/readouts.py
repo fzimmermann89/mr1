@@ -1,32 +1,36 @@
 # Follows mrseq (https://github.com/PTB-MR/mrseq), Apache-2.0, modified.
-"""Readouts: spin-echo lines, multi-echo trains, EPI and spiral arms, and noise scans.
+"""Readouts: spin-echo lines, multi-echo trains, spiral arms, and noise scans.
 
 A readout that spans several blocks is a `mr1.seq.Sequence` to add with ``seq += readout``.
 """
 
-from typing import Literal, NamedTuple
+import math
+from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 import torch
 
 import mr1.seq as pp
-
-from .pulses import slice_selective_pulse
-from .sampling import variable_density_spiral
-from .timing import fill_delay, readout_flat_time, round_to_raster
+from mr1.library.parts.pulses import slice_selective_pulse
+from mr1.library.parts.sampling import variable_density_spiral
+from mr1.library.parts.timing import echo_time, fill_delay, readout_flat_time, round_to_raster, wait
 
 
 def noise_scan(adc: pp.ADC, system: pp.Opts, partition_label: str = 'SLC') -> pp.Sequence:
     """Get an ADC without RF for a noise measurement, labelled ``NOISE``."""
-    scan = pp.Sequence(system=system)
-    scan.add_block(pp.make_label('LIN', 0), pp.make_label(partition_label, 0))
-    scan.add_block(adc, pp.make_label('NOISE', True))
-    scan.add_block(pp.make_label('NOISE', False))
-    scan.add_block(pp.make_delay(system.rf_dead_time))
-    return scan
+    return pp.Sequence(
+        [
+            pp.Block(labels=(pp.make_label('LIN', 0), pp.make_label(partition_label, 0))),
+            pp.Block(adc=adc, labels=(pp.make_label('NOISE', True),)),
+            pp.Block(labels=(pp.make_label('NOISE', False),)),
+            *wait(system.rf_dead_time),
+        ]
+    )
 
 
-class LineReadout(NamedTuple):
+@dataclass(frozen=True)
+class LineReadout:
     """Gradients and ADC that read one straight k-space line through the center."""
 
     gx: pp.TrapezoidGradient
@@ -35,10 +39,25 @@ class LineReadout(NamedTuple):
     gx_post: pp.TrapezoidGradient
     """Rewinder: after it, the readout moment is zero."""
 
-    @property
-    def time_to_center(self) -> torch.Tensor:
-        """Time from the start of the readout gradient to the k-space center sample [s]."""
-        return self.gx.delay + self.gx.rise_time + (self.adc.num_samples // 2 + 0.5) * self.adc.dwell
+    def line(
+        self,
+        gy_pre: pp.TrapezoidGradient,
+        gz_post: pp.TrapezoidGradient,
+        labels: tuple[pp.Label, ...] = (),
+        gz_pre: pp.TrapezoidGradient | None = None,
+        phase: float = 0.0,
+    ) -> pp.Sequence:
+        """Get the blocks of a line: pre-phasers with `gz_pre` and `labels`, the readout, rewinders with `gz_post`.
+
+        `phase` is the phase of the ADC [rad], e.g. that of the RF pulse with RF spoiling.
+        """
+        return pp.Sequence(
+            [
+                pp.Block(gx=self.gx_pre, gy=gy_pre, gz=gz_pre, labels=labels),
+                pp.Block(gx=self.gx, adc=self.adc.replace(phase_offset=phase)),
+                pp.Block(gx=self.gx_post, gy=pp.scale_grad(gy_pre, -1), gz=gz_post),
+            ]
+        )
 
 
 def line_readout(
@@ -74,61 +93,43 @@ def spin_echo_lines(
     Each line is a 90° sinc pulse, a 180° sinc pulse between two crushers, a Cartesian readout of
     `n_readout` samples with `adc_dwell` (None: the gradient raster time), and a crusher. Delays
     before and after the refocusing pulse put the spin echo on the k-space center, up to the block raster.
+    All lines share the excitation and refocusing blocks.
 
     Returns
     -------
         The lines and the echo time [s]: `te` on the block raster, or the shortest one for `te` None.
     """
-    rf90, gz90, _ = slice_selective_pulse(system, 90 / 180 * np.pi, slice_thickness)
+    rf90, gz90, _ = slice_selective_pulse(system, math.pi / 2, slice_thickness)
     gz90_reph = pp.make_trapezoid('z', area=-gz90.area / 2, duration=1e-3, system=system)
     rf180, gz180, _ = slice_selective_pulse(
-        system, 180 / 180 * np.pi, slice_thickness, duration=2.56e-3, phase_offset=np.pi / 2, use='refocusing'
+        system, math.pi, slice_thickness, duration=2.56e-3, phase_offset=math.pi / 2, use='refocusing'
     )
     flat_time = n_readout * (system.grad_raster_time if adc_dwell is None else adc_dwell)
-    gx, adc, gx_pre, gx_post = readout = line_readout(system, fov=fov, n_readout=n_readout, flat_time=flat_time)
+    readout = line_readout(system, fov=fov, n_readout=n_readout, flat_time=flat_time)
     gz_spoil = pp.make_trapezoid('z', area=4 / slice_thickness, duration=spoiler_duration, system=system)
 
-    # without delays: from the center of the excitation to the center of the refocusing, and on to the k-space center
-    excitation_to_refocusing = float(
-        rf90.duration / 2
-        + max(rf90.ringdown_time, gz90.fall_time)
-        + gz90_reph.end
-        + gz_spoil.end
-        + rf180.delay
-        + rf180.duration / 2
-    )
-    refocusing_to_center = float(
-        rf180.duration / 2
-        + max(rf180.ringdown_time, gz180.fall_time)
-        + gz_spoil.end
-        + gx_pre.end
-        + readout.time_to_center
-    )
-    min_te = 2 * max(excitation_to_refocusing, refocusing_to_center)
-    delay1 = fill_delay((te or min_te) / 2, excitation_to_refocusing, system, 'TE / 2')
-    delay2 = fill_delay((te or min_te) / 2, refocusing_to_center, system, 'TE / 2')
-
-    lines = []
-    for index in range(n_phase_encoding):
+    def encoding(index: int) -> pp.Sequence:
         gy_pre = pp.make_trapezoid('y', area=(index - n_phase_encoding / 2) / fov, duration=1e-3, system=system)
-        line = pp.Sequence(system=system)
-        line.add_block(rf90, gz90)
-        line.add_block(gz90_reph)
-        if delay1 > 0:
-            line.add_block(pp.make_delay(delay1))
-        line.add_block(gz_spoil)
-        line.add_block(rf180, gz180)
-        line.add_block(gz_spoil)
-        if delay2 > 0:
-            line.add_block(pp.make_delay(delay2))
-        line.add_block(gx_pre, gy_pre, pp.make_label('LIN', index), pp.make_label('ECO', contrast))
-        line.add_block(gx, adc)
-        line.add_block(gx_post, pp.scale_grad(gy_pre, -1), gz_spoil)
-        lines.append(line)
+        return readout.line(gy_pre, gz_spoil, (pp.make_label('LIN', index), pp.make_label('ECO', contrast)))
+
+    excitation = pp.Sequence([pp.Block(rf=rf90, gz=gz90), pp.Block(gz=gz90_reph)])
+    refocusing = pp.Sequence([pp.Block(gz=gz_spoil), pp.Block(rf=rf180, gz=gz180), pp.Block(gz=gz_spoil)])
+
+    # without delays: from the center of the excitation to the center of the refocusing, and on to the k-space center
+    shortest = excitation + refocusing + encoding(0)
+    excitation_to_refocusing = float(shortest.rf_times().refocusing[0] - shortest.rf_times().excitation[0])
+    refocusing_to_center = echo_time(shortest) - excitation_to_refocusing
+    min_te = 2 * max(excitation_to_refocusing, refocusing_to_center)
+    target = min_te if te is None else te
+    delay1 = fill_delay(target / 2, excitation_to_refocusing, system, 'TE / 2')
+    delay2 = fill_delay(target / 2, refocusing_to_center, system, 'TE / 2')
+
+    lines = [excitation + wait(delay1) + refocusing + wait(delay2) + encoding(i) for i in range(n_phase_encoding)]
     return lines, excitation_to_refocusing + delay1 + refocusing_to_center + delay2
 
 
-class MultiEchoReadout(NamedTuple):
+@dataclass(frozen=True)
+class MultiEchoReadout:
     """Gradients and ADC of a bipolar multi-echo readout with partial echo."""
 
     gx: pp.TrapezoidGradient
@@ -141,11 +142,6 @@ class MultiEchoReadout(NamedTuple):
     """Gradient between two echoes, to be played with the sign of the next readout."""
     n_pre_echo: int
     """Samples before the echo sample."""
-
-    @property
-    def time_to_echo(self) -> torch.Tensor:
-        """Time from the start of the first readout gradient to the echo [s]."""
-        return self.gx.delay + self.gx.rise_time + (self.n_pre_echo + 0.5) * self.adc.dwell
 
 
 def multi_echo_readout(
@@ -220,25 +216,29 @@ def echo_train(
     -------
         The readouts and the times of the echoes after the start of the train [s].
     """
-    min_delta_te = float(readout.gx.end + readout.gx_between.end)
-    te_delay = fill_delay(delta_te, min_delta_te, system, 'The echo spacing')
+    te_delay = fill_delay(delta_te, readout.gx.end + readout.gx_between.end, system, 'The echo spacing')
     adc = readout.adc.replace(phase_offset=phase)
-    train = pp.Sequence(system=system)
-    echo_times = []
-    start = 0.0
+    train = pp.Sequence()
     for echo in range(n_echoes):
-        first = len(train)
         gx_sign = sign * (-1) ** echo
-        train.add_block(
-            pp.scale_grad(readout.gx, gx_sign), adc, pp.make_label('REV', gx_sign == -1), pp.make_label('ECO', echo)
-        )
-        echo_times.append(float(start + adc.delay + readout.n_pre_echo * adc.dwell + adc.dwell / 2))
-        if echo < n_echoes - 1:
-            if te_delay > 0:
-                train.add_block(pp.make_delay(te_delay))
-            train.add_block(pp.scale_grad(readout.gx_between, -gx_sign))
-        start += float(train[first:].duration)
-    return train, echo_times
+        if echo:
+            train += [*wait(te_delay), pp.Block(gx=pp.scale_grad(readout.gx_between, gx_sign))]
+        labels = pp.make_label('REV', gx_sign == -1), pp.make_label('ECO', echo)
+        train.append(pp.Block(gx=pp.scale_grad(readout.gx, gx_sign), adc=adc, labels=labels))
+    first = float(adc.delay + (readout.n_pre_echo + 0.5) * adc.dwell)
+    spacing = float(readout.gx.end + readout.gx_between.end) + te_delay
+    return train, [first + echo * spacing for echo in range(n_echoes)]
+
+
+@dataclass(frozen=True)
+class SpiralReadout:
+    """Spiral arms and the ADC to play with them."""
+
+    arms: list[pp.Block]
+    """The gradients, one block per arm, each as long as the longest arm."""
+    adc: pp.ADC
+    time_to_echo: float
+    """Time from the start of an arm block to the k-space center [s]."""
 
 
 def spiral_readout(
@@ -249,22 +249,17 @@ def spiral_readout(
     undersampling: float,
     oversampling: Literal[1, 2, 4] = 2,
     max_arm_duration: float | None = None,
-) -> tuple[pp.Sequence, pp.ADC, float]:
+) -> SpiralReadout:
     """Get the arms of an undersampled variable-density spiral-out readout with rewinders.
 
     The ``n_readout / undersampling`` arms are rotated evenly around the circle. The FOV at the k-space
     edge, then at the center, shrinks until the spiral of an arm fits into `max_arm_duration`
     (None: `n_readout` gradient raster steps). Fewer arms need a longer duration.
-
-    Returns
-    -------
-        The gradients, one block per arm, each as long as the longest arm; the ADC to play with them;
-        and the time from the start of a block to the k-space center [s].
     """
-    n_arms = int(np.round(n_readout / undersampling))
+    n_arms = round(n_readout / undersampling)
     scale_center = scale_edge = 1.0
     max_steps = n_readout if max_arm_duration is None else round(max_arm_duration / system.grad_raster_time)
-    n_steps = np.inf
+    n_steps = math.inf
     while n_steps > max_steps:
         try:
             grad = variable_density_spiral(
@@ -273,7 +268,7 @@ def spiral_readout(
             n_steps = len(grad)
             scale_edge *= 0.95
         except ValueError:
-            n_steps = np.inf
+            n_steps = math.inf
             scale_center *= 0.95
             scale_edge = scale_center
         if scale_center < 0.1:
@@ -302,9 +297,7 @@ def spiral_readout(
         )
 
     rotations = np.exp(1j * (2 * np.pi / n_arms) * np.arange(n_arms))
-    arms = [(with_rewinder('x', (grad * r).real), with_rewinder('y', (grad * r).imag)) for r in rotations]
-    duration = max(max(gx.end, gy.end) for gx, gy in arms)
-    gradients = pp.Sequence(system=system)
-    for gx, gy in arms:
-        gradients.add_block(gx, gy, pp.make_delay(duration))
-    return gradients, adc, float(adc.delay + 0.5 * oversampling * adc.dwell)
+    gradients = [(with_rewinder('x', (grad * r).real), with_rewinder('y', (grad * r).imag)) for r in rotations]
+    duration = max(max(gx.end, gy.end) for gx, gy in gradients)
+    arms = [pp.Block(gx=gx, gy=gy, delay=pp.make_delay(duration)) for gx, gy in gradients]
+    return SpiralReadout(arms, adc, float(adc.delay + 0.5 * oversampling * adc.dwell))

@@ -4,11 +4,11 @@
 Each preparation is a `mr1.seq.Sequence` to add with ``seq += prep``; its duration is ``prep.duration``.
 """
 
-import numpy as np
+import math
 
 import mr1.seq as pp
-
-from .system import GYROMAGNETIC_RATIO
+from mr1.library.parts.system import GYROMAGNETIC_RATIO
+from mr1.library.parts.timing import round_to_raster, wait
 
 
 def _spoiler(system: pp.Opts, ramp_time: float, flat_time: float) -> pp.TrapezoidGradient:
@@ -40,14 +40,13 @@ def inversion_prep(
         system=system,
         use='inversion',
     )
-    prep = pp.Sequence(system=system)
-    prep.add_block(rf)
-    prep.add_block(_spoiler(system, spoiler_ramp_time, spoiler_flat_time))
-    return prep, float(prep.duration) - system.rf_dead_time - rf_duration / 2
+    prep = pp.Sequence([pp.Block(rf=rf), pp.Block(gz=_spoiler(system, spoiler_ramp_time, spoiler_flat_time))])
+    return prep, float(prep.duration - rf.delay - rf.duration / 2)
 
 
-def _block_pulse(system: pp.Opts, flip_angle: float, duration: float, phase_offset: float = 0.0) -> pp.RF:
-    return pp.make_block_pulse(
+def _block_pulse(system: pp.Opts, flip_angle: float, duration: float, phase_offset: float = 0.0) -> pp.Block:
+    """Get a block with a hard pulse [rad] after the RF dead time."""
+    rf = pp.make_block_pulse(
         flip_angle,
         delay=system.rf_dead_time,
         duration=duration,
@@ -55,6 +54,7 @@ def _block_pulse(system: pp.Opts, flip_angle: float, duration: float, phase_offs
         system=system,
         use='preparation',
     )
+    return pp.Block(rf=rf)
 
 
 def _composite_refocusing(system: pp.Opts, duration_180: float, negative: bool = False) -> tuple[pp.Sequence, float]:
@@ -62,11 +62,9 @@ def _composite_refocusing(system: pp.Opts, duration_180: float, negative: bool =
 
     Returns the pulses and the time from the refocusing point (the center of the 180° pulse) to their end [s].
     """
-    phase = 180 if negative else 0
-    pulses = pp.Sequence(system=system)
-    pulses.add_block(_block_pulse(system, 90 * np.pi / 180, duration_180 / 2, phase * np.pi / 180))
-    pulses.add_block(_block_pulse(system, 180 * np.pi / 180, duration_180, (phase + 90) * np.pi / 180))
-    pulses.add_block(_block_pulse(system, 90 * np.pi / 180, duration_180 / 2, phase * np.pi / 180))
+    phase = math.pi if negative else 0.0
+    pulse_90 = _block_pulse(system, math.pi / 2, duration_180 / 2, phase)
+    pulses = pp.Sequence([pulse_90, _block_pulse(system, math.pi, duration_180, phase + math.pi / 2), pulse_90])
     time_since_refocusing = (
         duration_180 / 2 + system.rf_ringdown_time + system.rf_dead_time + duration_180 / 2 + system.rf_ringdown_time
     )
@@ -101,21 +99,27 @@ def t2_prep(
     )
     tau2 = echo_time / 4 - time_since_refocusing - (refocusing_duration - time_since_refocusing)
     tau3 = echo_time / 8 - time_since_refocusing - system.rf_dead_time - duration_180 / 2 * 3 / 2
+    tau1, tau2, tau3 = (round_to_raster(tau, system.block_duration_raster) for tau in (tau1, tau2, tau3))
     if min(tau1, tau2, tau3) < 0:
         raise ValueError(f'Echo time {echo_time * 1000:.2f} ms is too short for the T2 preparation.')
 
-    prep = pp.Sequence(system=system)
-    prep.add_block(_block_pulse(system, np.pi / 2, duration_180 / 2))
-    prep.add_block(pp.make_delay(tau1))
-    for i, pulse in enumerate((refocusing, refocusing, refocusing_negative, refocusing_negative)):
-        if i:
-            prep.add_block(pp.make_delay(tau2))
-        prep += pulse
-    prep.add_block(pp.make_delay(tau3))
-    prep.add_block(_block_pulse(system, 3 * np.pi / 2, duration_180 / 2 * 3))
-    prep.add_block(_block_pulse(system, -2 * np.pi, duration_180 * 2))
-    prep.add_block(_spoiler(system, spoiler_ramp_time, spoiler_flat_time))
-    return prep
+    return (
+        pp.Sequence([_block_pulse(system, math.pi / 2, duration_180 / 2)])
+        + wait(tau1)
+        + refocusing
+        + wait(tau2)
+        + refocusing
+        + wait(tau2)
+        + refocusing_negative
+        + wait(tau2)
+        + refocusing_negative
+        + wait(tau3)
+        + [
+            _block_pulse(system, 3 * math.pi / 2, duration_180 / 2 * 3),
+            _block_pulse(system, -2 * math.pi, duration_180 * 2),
+            pp.Block(gz=_spoiler(system, spoiler_ramp_time, spoiler_flat_time)),
+        ]
+    )
 
 
 def t1rho_prep(
@@ -129,26 +133,30 @@ def t1rho_prep(
 ) -> pp.Sequence:
     """Get an on-resonant spin lock: 90°(+y) tip-down, spin lock along x [T], 90°(-y) tip-up, spoiler."""
 
-    def tip(phase: float) -> pp.RF:
-        return pp.make_sinc_pulse(
-            np.pi / 2,
-            delay=system.rf_dead_time,
-            duration=duration_90,
-            phase_offset=phase,
-            system=system,
-            use='preparation',
+    def tip(phase: float) -> pp.Block:
+        return pp.Block(
+            rf=pp.make_sinc_pulse(
+                math.pi / 2,
+                delay=system.rf_dead_time,
+                duration=duration_90,
+                phase_offset=phase,
+                system=system,
+                use='preparation',
+            )
         )
 
     spin_lock = pp.make_block_pulse(
-        2 * np.pi * GYROMAGNETIC_RATIO * spin_lock_time * spin_lock_amplitude,
+        2 * math.pi * GYROMAGNETIC_RATIO * spin_lock_time * spin_lock_amplitude,
         delay=system.rf_dead_time,
         duration=spin_lock_time,
         system=system,
         use='preparation',
     )
-    prep = pp.Sequence(system=system)
-    prep.add_block(tip(np.pi / 2))
-    prep.add_block(spin_lock)
-    prep.add_block(tip(-np.pi / 2))
-    prep.add_block(_spoiler(system, spoiler_ramp_time, spoiler_flat_time))
-    return prep
+    return pp.Sequence(
+        [
+            tip(math.pi / 2),
+            pp.Block(rf=spin_lock),
+            tip(-math.pi / 2),
+            pp.Block(gz=_spoiler(system, spoiler_ramp_time, spoiler_flat_time)),
+        ]
+    )

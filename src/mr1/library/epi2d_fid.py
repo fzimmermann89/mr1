@@ -1,16 +1,14 @@
 # Follows mrseq (https://github.com/PTB-MR/mrseq), Apache-2.0, modified.
 """Single-shot gradient-echo (FID) 2D EPI with ramp sampling, partial Fourier, navigators and a noise scan."""
 
+import math
 from typing import Literal
 
-import numpy as np
-
 import mr1.seq as pp
-
-from ..components.epi import epi_navigator, epi_noise_scan, epi_readout
-from ..components.pulses import slice_selective_pulse
-from ..components.system import SYSTEM
-from ..components.timing import fill_delay
+from mr1.library.parts.epi import epi_navigator, epi_noise_scan, epi_readout
+from mr1.library.parts.pulses import slice_selective_pulse
+from mr1.library.parts.system import SYSTEM
+from mr1.library.parts.timing import fill_delay, wait
 
 
 def epi2d_fid(
@@ -83,46 +81,40 @@ def epi2d_fid(
         readout_type=readout_type,
         partial_fourier=partial_fourier,
     )
-    rf, gz, gzr = slice_selective_pulse(system, np.deg2rad(90.0), slice_thickness)
-    # from the end of the excitation to the start of the EPI readouts
+    rf, gz, gzr = slice_selective_pulse(system, math.pi / 2, slice_thickness)
     if navigator:
-        to_readout = max(gzr.end, epi.gx_pre.end) + n_navigators * epi.gx.end + epi.gy_pre.end
+        sign = -1 if n_navigators % 2 else 1  # the navigators end where the EPI starts
+        navigators = epi_navigator(epi, gzr, n_navigators, n_phase_encoding // 2, sign)
+        phase_encode = pp.Block(gy=epi.gy_pre, labels=(pp.make_label('NAV', 0),))
     else:
-        to_readout = max(gzr.end, epi.gx_pre.end)
-    min_te = float(rf.duration / 2 + max(rf.ringdown_time, gz.fall_time) + to_readout + epi.time_to_center)
+        navigators = pp.Sequence()
+        phase_encode = pp.Block.from_events(*pp.align(left=[gzr], right=[epi.gx_pre, epi.gy_pre]))
+
+    def excitation(slice_: int, te_delay: float = 0.0) -> pp.Sequence:
+        """Excite slice `slice_`, then the navigators, the TE delay, and the pre-phasers of the EPI readout."""
+        offset = gz.amplitude * slice_thickness * (slice_ - (n_slices - 1) / 2)
+        excite = pp.Block(rf=rf.replace(freq_offset=offset), gz=gz, labels=(pp.make_label('SLC', slice_),))
+        return pp.Sequence([excite, *navigators, *wait(te_delay), phase_encode])
+
+    shortest = excitation(0)
+    min_te = float(shortest.duration - shortest.rf_times().excitation[0]) + epi.time_to_center
     te_delay = fill_delay(te, min_te, system, 'TE')
-    min_tr = float(max(rf.end, gz.end) + to_readout + epi.train.duration + te_delay)
+    min_tr = float(shortest.duration + epi.train.duration) + te_delay
     tr_delay = fill_delay(tr, min_tr, system, 'TR')
 
     seq = pp.Sequence(system=system)
     if noise:
         seq += epi_noise_scan(epi.adc, system)
     for slice_ in range(n_slices):
-        rf.freq_offset = gz.amplitude * slice_thickness * (slice_ - (n_slices - 1) / 2)
-        seq.add_block(rf, gz, pp.make_label('SLC', slice_))
-        if navigator:
-            sign = -1 if n_navigators % 2 else 1  # the navigators end where the EPI starts
-            seq += epi_navigator(epi, gzr, n_navigators, n_phase_encoding // 2, sign, system)
-            seq.add_block(pp.make_delay(te_delay))
-            seq.add_block(epi.gy_pre, pp.make_label('NAV', 0))
-        else:
-            seq.add_block(pp.make_delay(te_delay))
-            seq.add_block(*pp.align(left=[gzr], right=[epi.gx_pre, epi.gy_pre]))
-        seq += epi.train
-        if tr_delay > 0:
-            seq.add_block(pp.make_delay(tr_delay))
+        seq += excitation(slice_, te_delay) + epi.train + wait(tr_delay)
 
-    seq.definitions.update(epi.definitions)
-    seq.definitions['FOV'] = [fov, fov, slice_thickness * n_slices]
-    seq.definitions['ReconMatrix'] = (n_readout, n_phase_encoding, n_slices)
-    seq.definitions['SliceThickness'] = slice_thickness
-    seq.definitions['TE'] = min_te + te_delay
-    seq.definitions['TR'] = min_tr + tr_delay
-    seq.definitions['ReadoutOversamplingFactor'] = oversampling
+    seq.definitions.update(
+        epi.definitions,
+        FOV=[fov, fov, slice_thickness * n_slices],
+        ReconMatrix=(n_readout, n_phase_encoding, n_slices),
+        SliceThickness=slice_thickness,
+        TE=min_te + te_delay,
+        TR=min_tr + tr_delay,
+        ReadoutOversamplingFactor=oversampling,
+    )
     return seq
-
-
-if __name__ == '__main__':
-    sequence = epi2d_fid()
-    print(sequence, 'timing issues:', sequence.check_timing())
-    sequence.write('epi2d_fid.seq')

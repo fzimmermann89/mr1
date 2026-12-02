@@ -4,16 +4,16 @@
 Two inversions, 5 and 3 single-shot images after them, and 3 cardiac cycles of recovery in between.
 """
 
-import numpy as np
+import math
 
 import mr1.seq as pp
-
-from ..components.preparations import inversion_prep
-from ..components.pulses import slice_selective_pulse
-from ..components.readouts import multi_echo_readout, noise_scan
-from ..components.sampling import cartesian_phase_encoding
-from ..components.system import SYSTEM
-from ..components.timing import cardiac_trigger, fill_delay, round_to_raster
+from mr1.library.parts.preparations import inversion_prep
+from mr1.library.parts.pulses import slice_selective_pulse
+from mr1.library.parts.readouts import multi_echo_readout, noise_scan
+from mr1.library.parts.sampling import cartesian_phase_encoding
+from mr1.library.parts.system import SYSTEM
+from mr1.library.parts.timing import cardiac_trigger, echo_time, fill_delay, round_to_raster, wait
+from mr1.seq.system import ceil_raster
 
 
 def t1_molli_bssfp(
@@ -69,9 +69,10 @@ def t1_molli_bssfp(
     if not 0.5 <= partial_echo <= 1:
         raise ValueError('The partial echo factor must be in [0.5, 1].')
     oversampling = 2
-    min_cardiac_trigger_delay = max(inversion_times) + 0.02  # the longest TI and about the inversion pulse
+    # the longest TI and about the inversion pulse, on the block raster
+    min_cardiac_trigger_delay = ceil_raster(max(inversion_times) + 0.02, system.block_duration_raster)
     inversion, time_since_inversion = inversion_prep(system, rf_duration=12e-3)
-    rf, gz, gzr = slice_selective_pulse(system, 35 / 180 * np.pi, slice_thickness, duration=0.5e-3, time_bw_product=1.5)
+    rf, gz, gzr = slice_selective_pulse(system, math.radians(35), slice_thickness, duration=0.5e-3, time_bw_product=1.5)
     pre_duration = 0.72e-3
     readout = multi_echo_readout(
         system,
@@ -82,15 +83,34 @@ def t1_molli_bssfp(
         partial_echo=partial_echo,
         pre_duration=pre_duration,
     )
-    gx, adc, gx_pre, gx_post = readout.gx, readout.adc, readout.gx_pre, readout.gx_post
     lines, center = cartesian_phase_encoding(n_readout, acceleration, n_fully_sampled_center)
     gy_pre_max = pp.make_trapezoid('y', area=1 / fov * n_readout / 2, duration=pre_duration, system=system)
 
-    # with a TE delay, the slice rewinder comes before the pre-phasers; without, together with them
-    rewinder_and_pre = max(gzr.end, gx_pre.end) if te is None else gzr.end + gx_pre.end
-    min_te = float(rf.duration / 2 + max(rf.ringdown_time, gz.fall_time) + rewinder_and_pre + readout.time_to_echo)
+    def repetition(
+        line: int,
+        labels: tuple[pp.Label, ...] | None,
+        phase: float = 0.0,
+        ramp: float = 1.0,
+        te_delay: float = 0.0,
+        tr_delay: float = 0.0,
+    ) -> pp.Sequence:
+        """Excite at `phase` [rad] with `ramp` times the flip angle, read one line, and rewind all moments.
+
+        `labels` None: no ADC. With a TE, the slice rewinder plays before the pre-phasers.
+        """
+        excitation = pp.Block(rf=rf.replace(signal=rf.signal * ramp, phase_offset=phase), gz=gz)
+        gy_pre = pp.scale_grad(gy_pre_max, line / (n_readout / 2))
+        if te is None:
+            prephase = pp.Sequence([pp.Block(gx=readout.gx_pre, gy=gy_pre, gz=gzr)])
+        else:
+            prephase = pp.Sequence([pp.Block(gz=gzr)]) + wait(te_delay) + [pp.Block(gx=readout.gx_pre, gy=gy_pre)]
+        adc = readout.adc.replace(phase_offset=phase)
+        read = pp.Block(gx=readout.gx) if labels is None else pp.Block(gx=readout.gx, adc=adc, labels=labels)
+        rewind = pp.Block(gx=readout.gx_post, gy=pp.scale_grad(gy_pre_max, -line / (n_readout / 2)), gz=gzr)
+        return pp.Sequence([excitation]) + prephase + [read, rewind] + wait(tr_delay)
+
+    min_te, min_tr = echo_time(repetition(0, ()), readout.n_pre_echo), float(repetition(0, ()).duration)
     te_delay = fill_delay(te, min_te, system, 'TE')
-    min_tr = float(max(rf.end, gz.end) + rewinder_and_pre + gx.end + max(gzr.end, gx_post.end))
     tr_delay = fill_delay(tr, min_tr + te_delay, system, 'TR')
     current_te, current_tr = min_te + te_delay, min_tr + te_delay + tr_delay
     soft_delay = pp.make_soft_delay(
@@ -100,7 +120,7 @@ def t1_molli_bssfp(
     time_to_center = n_startup_pulses * current_tr + current_te + rf.duration / 2 + max(rf.delay, gz.rise_time)
 
     seq = pp.Sequence(system=system)
-    seq += noise_scan(adc, system)
+    seq += noise_scan(readout.adc, system)
     phase = 0.0
     contrast = 0
     for part, (n_images, ti) in enumerate(zip((5, 3), inversion_times, strict=True)):
@@ -121,46 +141,29 @@ def t1_molli_bssfp(
                     min_cardiac_trigger_delay - time_to_center, system.block_duration_raster
                 )
                 seq += cardiac_trigger(trigger_delay, soft_delay)
-            for index in range(-n_startup_pulses, len(lines)):
-                line = lines[max(index, 0)]
-                startup = index < 0
-                ramp = (n_startup_pulses + index + 1) / n_startup_pulses if startup else 1.0
-                phase = np.pi - phase  # alternating for bSSFP
-                seq.add_block(rf.replace(signal=rf.signal * ramp, phase_offset=phase), gz)
-                gy_pre = pp.scale_grad(gy_pre_max, line / (n_readout / 2))
-                if te is None:
-                    seq.add_block(gx_pre, gy_pre, gzr)
-                else:
-                    seq.add_block(gzr)
-                    seq.add_block(pp.make_delay(te_delay))
-                    seq.add_block(gx_pre, gy_pre)
-                if startup:
-                    seq.add_block(gx)
-                else:
-                    labels = (
-                        pp.make_label('LIN', int(line - lines.min())),
-                        pp.make_label('IMA', line in center),
-                        pp.make_label('ECO', contrast),
-                    )
-                    seq.add_block(gx, adc.replace(phase_offset=phase), *labels)
-                seq.add_block(gx_post, pp.scale_grad(gy_pre_max, -line / (n_readout / 2)), gzr)  # balanced
-                if tr_delay > 0:
-                    seq.add_block(pp.make_delay(tr_delay))
+            for index in range(-n_startup_pulses, 0):  # flip angle ramp, without ADC
+                phase = math.pi - phase  # alternating for bSSFP
+                ramp = (n_startup_pulses + index + 1) / n_startup_pulses
+                seq += repetition(lines[0], None, phase, ramp, te_delay, tr_delay)
+            for line in lines:
+                phase = math.pi - phase
+                labels = (
+                    pp.make_label('LIN', int(line - lines.min())),
+                    pp.make_label('IMA', line in center),
+                    pp.make_label('ECO', contrast),
+                )
+                seq += repetition(line, labels, phase, 1.0, te_delay, tr_delay)
             contrast += 1
         if part == 0:
-            seq += cardiac_trigger(min_cardiac_trigger_delay, soft_delay).blocks * 3  # recovery
+            seq += cardiac_trigger(min_cardiac_trigger_delay, soft_delay) * 3  # recovery
 
-    seq.definitions['FOV'] = [fov, fov, slice_thickness]
-    seq.definitions['ReconMatrix'] = (n_readout, n_readout, 1)
-    seq.definitions['SliceThickness'] = slice_thickness
-    seq.definitions['TE'] = min_te + te_delay
-    seq.definitions['TR'] = min_tr + te_delay + tr_delay
-    seq.definitions['TI'] = list(inversion_times)
-    seq.definitions['ReadoutOversamplingFactor'] = oversampling
+    seq.definitions.update(
+        FOV=[fov, fov, slice_thickness],
+        ReconMatrix=(n_readout, n_readout, 1),
+        SliceThickness=slice_thickness,
+        TE=min_te + te_delay,
+        TR=min_tr + te_delay + tr_delay,
+        TI=list(inversion_times),
+        ReadoutOversamplingFactor=oversampling,
+    )
     return seq
-
-
-if __name__ == '__main__':
-    sequence = t1_molli_bssfp()
-    print(sequence, 'timing issues:', sequence.check_timing())
-    sequence.write('t1_molli_bssfp.seq')

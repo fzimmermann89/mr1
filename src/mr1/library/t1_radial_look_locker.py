@@ -2,13 +2,12 @@
 """Golden-angle radial Look-Locker for T1 mapping: one inversion, then a continuous FLASH readout."""
 
 import mr1.seq as pp
-
-from ..components.preparations import inversion_prep
-from ..components.pulses import rf_spoiling_phases
-from ..components.radial import radial_flash_kernel, radial_spoke
-from ..components.readouts import noise_scan
-from ..components.sampling import GOLDEN_ANGLE_HALF_CIRCLE
-from ..components.system import SYSTEM
+from mr1.library.parts.preparations import inversion_prep
+from mr1.library.parts.pulses import rf_spoiling_phases
+from mr1.library.parts.radial import radial_flash_kernel
+from mr1.library.parts.readouts import noise_scan
+from mr1.library.parts.sampling import GOLDEN_ANGLE_HALF_CIRCLE
+from mr1.library.parts.system import SYSTEM
 
 
 def t1_radial_look_locker(
@@ -66,25 +65,20 @@ def t1_radial_look_locker(
     )
 
     seq = pp.Sequence(system=system)
-    seq += noise_scan(kernel.readout.adc, system)
-    seq += inversion
+    seq += noise_scan(kernel.readout.adc, system) + inversion
     phases = rf_spoiling_phases(84)
     for spoke in range(n_spokes):
         angle = GOLDEN_ANGLE_HALF_CIRCLE * (spoke + 1)
-        seq += radial_spoke(kernel, angle, system, phase=next(phases), labels=(pp.make_label('LIN', spoke),))
+        seq += kernel.spoke(angle, phase=next(phases), labels=(pp.make_label('LIN', spoke),))
 
-    seq.definitions['FOV'] = [fov, fov, slice_thickness]
-    seq.definitions['ReconMatrix'] = (n_readout, n_readout, 1)
-    seq.definitions['SliceThickness'] = slice_thickness
-    seq.definitions['TE'] = kernel.te
-    seq.definitions['TR'] = kernel.tr
-    # from the center of the inversion to the center of the first excitation
-    seq.definitions['TI'] = float(time_since_inversion + kernel.rf.duration / 2 + kernel.rf.delay)
-    seq.definitions['ReadoutOversamplingFactor'] = oversampling
+    seq.definitions.update(
+        FOV=[fov, fov, slice_thickness],
+        ReconMatrix=(n_readout, n_readout, 1),
+        SliceThickness=slice_thickness,
+        TE=kernel.te,
+        TR=kernel.tr,
+        # from the center of the inversion to the center of the first excitation
+        TI=float(time_since_inversion + kernel.rf.duration / 2 + kernel.rf.delay),
+        ReadoutOversamplingFactor=oversampling,
+    )
     return seq
-
-
-if __name__ == '__main__':
-    sequence = t1_radial_look_locker()
-    print(sequence, 'timing issues:', sequence.check_timing())
-    sequence.write('t1_radial_look_locker.seq')

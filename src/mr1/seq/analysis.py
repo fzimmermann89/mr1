@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from mr1.seq.events import EPS, GRADIENT_SLOTS, ArbitraryGradient, TrapezoidGradient, pulse_role, rf_integrals
-from mr1.seq.system import RASTERS, Opts
+from mr1.seq.system import Opts
 from mr1.seq.timing import Timing
 
 if TYPE_CHECKING:
@@ -42,16 +42,12 @@ def effective_system(seq: Sequence) -> Opts:
     """Get ``seq.system``, else the default `Opts` with the rasters of ``seq.definitions``."""
     if seq.system is not None:
         return seq.system
-    defaults = Opts()
-    rasters = [
-        float(value) if (value := seq.definitions.get(name)) is not None else getattr(defaults, attribute)
-        for name, attribute in RASTERS.items()
-    ]
+    defaults, definitions = Opts(), seq.definitions
     return Opts(
-        grad_raster_time=rasters[0],
-        rf_raster_time=rasters[1],
-        adc_raster_time=rasters[2],
-        block_duration_raster=rasters[3],
+        grad_raster_time=float(definitions.get('GradientRasterTime', defaults.grad_raster_time)),
+        rf_raster_time=float(definitions.get('RadiofrequencyRasterTime', defaults.rf_raster_time)),
+        adc_raster_time=float(definitions.get('AdcRasterTime', defaults.adc_raster_time)),
+        block_duration_raster=float(definitions.get('BlockDurationRaster', defaults.block_duration_raster)),
     )
 
 

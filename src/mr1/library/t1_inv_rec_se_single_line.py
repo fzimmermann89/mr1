@@ -2,11 +2,10 @@
 """Gold-standard spin-echo inversion recovery for T1 mapping: one inversion before every phase encoding line."""
 
 import mr1.seq as pp
-
-from ..components.preparations import inversion_prep
-from ..components.readouts import spin_echo_lines
-from ..components.system import SYSTEM
-from ..components.timing import fill_delay, round_to_raster
+from mr1.library.parts.preparations import inversion_prep
+from mr1.library.parts.readouts import spin_echo_lines
+from mr1.library.parts.system import SYSTEM
+from mr1.library.parts.timing import fill_delay, round_to_raster, wait
 
 
 def t1_inv_rec_se_single_line(
@@ -60,30 +59,20 @@ def t1_inv_rec_se_single_line(
             spoiler_duration=0.8e-3,
         )
         # TI: from the center of the inversion to the center of the excitation
-        excitation = lines[0][0].rf
-        assert excitation is not None
-        ti_delay = round_to_raster(
-            ti - time_since_inversion - excitation.delay - excitation.duration / 2, system.block_duration_raster
-        )
+        excitation_center = float(lines[0].rf_times().excitation[0])
+        ti_delay = round_to_raster(ti - time_since_inversion - excitation_center, system.block_duration_raster)
         if ti_delay < 0:
             raise ValueError(f'TI {ti * 1000:.1f} ms is shorter than the inversion with its spoiler.')
         for line in lines:
-            first = len(seq)
-            seq += inversion
-            seq.add_block(pp.make_delay(ti_delay))
-            seq += line
-            seq.add_block(pp.make_delay(fill_delay(tr, float(seq[first:].duration), system, 'TR')))
+            repetition = inversion + wait(ti_delay) + line
+            seq += repetition + wait(fill_delay(tr, repetition.duration, system, 'TR'))
 
-    seq.definitions['FOV'] = [fov, fov, slice_thickness]
-    seq.definitions['ReconMatrix'] = (n_readout, n_phase_encoding, 1)
-    seq.definitions['SliceThickness'] = slice_thickness
-    seq.definitions['TE'] = echo_time
-    seq.definitions['TR'] = tr
-    seq.definitions['TI'] = list(inversion_times)
+    seq.definitions.update(
+        FOV=[fov, fov, slice_thickness],
+        ReconMatrix=(n_readout, n_phase_encoding, 1),
+        SliceThickness=slice_thickness,
+        TE=echo_time,
+        TR=tr,
+        TI=list(inversion_times),
+    )
     return seq
-
-
-if __name__ == '__main__':
-    sequence = t1_inv_rec_se_single_line()
-    print(sequence, 'timing issues:', sequence.check_timing())
-    sequence.write('t1_inv_rec_se_single_line.seq')

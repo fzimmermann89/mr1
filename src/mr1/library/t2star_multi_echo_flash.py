@@ -1,15 +1,15 @@
 # Follows mrseq (https://github.com/PTB-MR/mrseq), Apache-2.0, modified.
 """Cardiac-triggered multi-echo FLASH for T2* mapping, with partial echo and undersampled Cartesian encoding."""
 
-import numpy as np
+import math
 
 import mr1.seq as pp
-
-from ..components.pulses import rf_spoiling_phases, slice_selective_pulse
-from ..components.readouts import echo_train, multi_echo_readout, noise_scan
-from ..components.sampling import cartesian_phase_encoding
-from ..components.system import SYSTEM
-from ..components.timing import cardiac_trigger, fill_delay, round_to_raster
+from mr1.library.parts.pulses import rf_spoiling_phases, slice_selective_pulse
+from mr1.library.parts.readouts import echo_train, multi_echo_readout, noise_scan
+from mr1.library.parts.sampling import cartesian_phase_encoding
+from mr1.library.parts.system import SYSTEM
+from mr1.library.parts.timing import cardiac_trigger, echo_time, fill_delay, round_to_raster, wait
+from mr1.seq.system import ceil_raster
 
 
 def t2star_multi_echo_flash(
@@ -61,7 +61,8 @@ def t2star_multi_echo_flash(
     bandwidth_per_pixel
         Receiver bandwidth per pixel [Hz].
     min_cardiac_trigger_delay
-        Shortest delay between the trigger and the k-space center [s]; must exceed half the echo time.
+        Shortest delay between the trigger and the k-space center [s], rounded up to the block raster; must
+        exceed half the echo time.
 
     Returns
     -------
@@ -70,7 +71,7 @@ def t2star_multi_echo_flash(
     if not 0.5 <= partial_echo <= 1:
         raise ValueError('The partial echo factor must be in [0.5, 1].')
     oversampling = 2
-    rf, gz, gzr = slice_selective_pulse(system, 12 / 180 * np.pi, slice_thickness)
+    rf, gz, gzr = slice_selective_pulse(system, math.radians(12), slice_thickness)
     pre_duration = 0.8e-3
     readout = multi_echo_readout(
         system,
@@ -84,13 +85,26 @@ def t2star_multi_echo_flash(
     lines, center = cartesian_phase_encoding(n_readout, acceleration, n_fully_sampled_center, n_lines_per_cardiac_cycle)
     gz_spoil = pp.make_trapezoid('z', area=4 / slice_thickness, duration=0.8e-3, system=system)
 
-    # with a TE delay, the slice rewinder comes before the pre-phasers; without, together with them
-    rewinder_and_pre = max(float(gzr.end), pre_duration) if te is None else float(gzr.end) + pre_duration
-    min_te = float(rf.duration / 2 + max(rf.ringdown_time, gz.fall_time) + rewinder_and_pre + readout.time_to_echo)
+    echo_times = echo_train(readout, n_echoes, system, delta_te=delta_te)[1]
+
+    def repetition(line: int, phase: float = 0.0, te_delay: float = 0.0, tr_delay: float = 0.0) -> pp.Sequence:
+        """Excite at `phase` [rad] and read the echoes of one line; with a TE, the slice rewinder plays first."""
+        labels = pp.make_label('LIN', int(line - lines.min())), pp.make_label('IMA', line in center)
+        gy_pre = pp.make_trapezoid('y', area=1 / fov * line, duration=pre_duration, system=system)
+        excite = pp.Block(rf=rf.replace(phase_offset=phase), gz=gz)
+        if te is None:
+            excitation, gz_pre = pp.Sequence([excite]), gzr
+        else:
+            excitation, gz_pre = pp.Sequence([excite, pp.Block(gz=gzr)]) + wait(te_delay), None
+        prephase = pp.Block(gx=readout.gx_pre, gy=gy_pre, gz=gz_pre, labels=labels)
+        train = echo_train(readout, n_echoes, system, delta_te=delta_te, phase=phase)[0]
+        rephase = pp.Block(gx=readout.gx_post, gy=pp.scale_grad(gy_pre, -1), gz=gz_spoil)
+        return pp.Sequence([*excitation, prephase, *train, rephase, *wait(tr_delay)])
+
+    min_te, min_tr = echo_time(repetition(0), readout.n_pre_echo), float(repetition(0).duration)
     te_delay = fill_delay(te, min_te, system, 'TE')
-    train, echo_times = echo_train(readout, n_echoes, system, delta_te=delta_te)
-    min_tr = float(max(rf.end, gz.end) + rewinder_and_pre + train.duration + max(gz_spoil.end, readout.gx_post.end))
     tr_delay = fill_delay(tr, min_tr + te_delay, system, 'TR')
+    min_cardiac_trigger_delay = ceil_raster(min_cardiac_trigger_delay, system.block_duration_raster)
     soft_delay = pp.make_soft_delay(
         'trig_delay', offset=-min_cardiac_trigger_delay, factor=1.0, default_duration=0.4 - min_cardiac_trigger_delay
     )
@@ -104,31 +118,14 @@ def t2star_multi_echo_flash(
     for cycle in range(len(lines) // n_lines_per_cardiac_cycle):
         seq += cardiac_trigger(trigger_delay, soft_delay)
         for line in lines[cycle * n_lines_per_cardiac_cycle : (cycle + 1) * n_lines_per_cardiac_cycle]:
-            phase = next(phases)
-            seq.add_block(rf.replace(phase_offset=phase), gz)
-            labels = pp.make_label('LIN', int(line - lines.min())), pp.make_label('IMA', line in center)
-            gy_pre = pp.make_trapezoid('y', area=1 / fov * line, duration=pre_duration, system=system)
-            if te is None:
-                seq.add_block(readout.gx_pre, gy_pre, gzr, *labels)
-            else:
-                seq.add_block(gzr)
-                seq.add_block(pp.make_delay(te_delay))
-                seq.add_block(readout.gx_pre, gy_pre, *labels)
-            seq += echo_train(readout, n_echoes, system, delta_te=delta_te, phase=phase)[0]
-            seq.add_block(readout.gx_post, pp.scale_grad(gy_pre, -1), gz_spoil)
-            if tr_delay > 0:
-                seq.add_block(pp.make_delay(tr_delay))
+            seq += repetition(line, next(phases), te_delay, tr_delay)
 
-    seq.definitions['FOV'] = [fov, fov, slice_thickness]
-    seq.definitions['ReconMatrix'] = (n_readout, n_readout, 1)
-    seq.definitions['SliceThickness'] = slice_thickness
-    seq.definitions['TE'] = [min_te + te_delay + echo - echo_times[0] for echo in echo_times]
-    seq.definitions['TR'] = min_tr + te_delay + tr_delay
-    seq.definitions['ReadoutOversamplingFactor'] = oversampling
+    seq.definitions.update(
+        FOV=[fov, fov, slice_thickness],
+        ReconMatrix=(n_readout, n_readout, 1),
+        SliceThickness=slice_thickness,
+        TE=[min_te + te_delay + echo - echo_times[0] for echo in echo_times],
+        TR=min_tr + te_delay + tr_delay,
+        ReadoutOversamplingFactor=oversampling,
+    )
     return seq
-
-
-if __name__ == '__main__':
-    sequence = t2star_multi_echo_flash()
-    print(sequence, 'timing issues:', sequence.check_timing())
-    sequence.write('t2star_multi_echo_flash.seq')

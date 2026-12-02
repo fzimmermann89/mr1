@@ -21,6 +21,7 @@ from unittest import mock
 import torch
 
 from mr1._warn import warn
+from mr1.seq.definitions import Definitions
 from mr1.seq.events import (
     ADC,
     EPS,
@@ -218,8 +219,8 @@ class _Reader:
             current.append(line)
         finish_shape()
 
-    def _definitions(self) -> dict[str, object]:
-        definitions: dict[str, object] = {}
+    def _definitions(self) -> Definitions:
+        definitions: dict[str, Any] = {}
         for line in self.sections.get('DEFINITIONS', []):
             key, values = line.tokens[0], line.tokens[1:]
             if key in definitions:
@@ -232,7 +233,7 @@ class _Reader:
                 definitions[key] = numbers[0] if len(numbers) == 1 else numbers
             except ValueError:
                 definitions[key] = ' '.join(values)
-        return definitions
+        return Definitions(**definitions)
 
     def shape(self, shape_id: int, line: _Line, scale: float = 1.0) -> torch.Tensor:
         if shape_id not in self.shapes:

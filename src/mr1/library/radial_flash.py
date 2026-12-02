@@ -2,12 +2,11 @@
 """Golden-angle radial FLASH, single or multi-slice."""
 
 import mr1.seq as pp
-
-from ..components.pulses import rf_spoiling_phases
-from ..components.radial import radial_flash_kernel, radial_spoke
-from ..components.readouts import noise_scan
-from ..components.sampling import GOLDEN_ANGLE_HALF_CIRCLE
-from ..components.system import SYSTEM
+from mr1.library.parts.pulses import rf_spoiling_phases
+from mr1.library.parts.radial import radial_flash_kernel
+from mr1.library.parts.readouts import noise_scan
+from mr1.library.parts.sampling import GOLDEN_ANGLE_HALF_CIRCLE
+from mr1.library.parts.system import SYSTEM
 
 
 def radial_flash(
@@ -74,25 +73,19 @@ def radial_flash(
         slice_offset = kernel.gz.amplitude * slice_thickness * (slice_ - (n_slices - 1) / 2)  # [Hz]
         for spoke in range(-n_dummy_excitations, n_spokes):
             dummy = spoke < 0
-            seq += radial_spoke(
-                kernel,
+            seq += kernel.spoke(
                 0.0 if dummy else GOLDEN_ANGLE_HALF_CIRCLE * spoke,
-                system,
                 phase=next(phases),
                 frequency_offset=slice_offset,
                 labels=None if dummy else (pp.make_label('LIN', spoke), pp.make_label('SLC', slice_)),
             )
 
-    seq.definitions['FOV'] = [fov, fov, slice_thickness * n_slices]
-    seq.definitions['ReconMatrix'] = (n_readout, n_readout, 1)
-    seq.definitions['SliceThickness'] = slice_thickness
-    seq.definitions['TE'] = kernel.te
-    seq.definitions['TR'] = kernel.tr
-    seq.definitions['ReadoutOversamplingFactor'] = oversampling
+    seq.definitions.update(
+        FOV=[fov, fov, slice_thickness * n_slices],
+        ReconMatrix=(n_readout, n_readout, 1),
+        SliceThickness=slice_thickness,
+        TE=kernel.te,
+        TR=kernel.tr,
+        ReadoutOversamplingFactor=oversampling,
+    )
     return seq
-
-
-if __name__ == '__main__':
-    sequence = radial_flash()
-    print(sequence, 'timing issues:', sequence.check_timing())
-    sequence.write('radial_flash.seq')

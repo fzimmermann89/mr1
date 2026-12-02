@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import numbers
+import operator
 from collections.abc import Callable, Iterable, Mapping, MutableSequence
 from dataclasses import dataclass, field
 from os import PathLike
@@ -19,6 +20,7 @@ from typing_extensions import Self
 
 from mr1.seq import analysis
 from mr1.seq.analysis import ADCTimes, KSpace, RFTimes, TimingIssue
+from mr1.seq.definitions import Definitions
 from mr1.seq.events import (
     ADC,
     GRADIENT_SLOTS,
@@ -42,6 +44,11 @@ from mr1.seq.timing import Timing
 if TYPE_CHECKING:
     import pypulseq
     from mr2.data import KTrajectory, Rotation, SpatialDimension
+
+
+def _new_leaf(tensor: torch.Tensor, _is_time: bool) -> torch.Tensor:
+    """Copy a tensor as a new leaf, keeping ``requires_grad``."""
+    return tensor.detach().clone().requires_grad_(tensor.requires_grad)
 
 
 @dataclass(eq=False, kw_only=True)
@@ -69,7 +76,15 @@ class Block:
     """Label operations, applied in order (all ``'SET'`` before ``'INC'``) at the start of the block."""
     triggers: tuple[Trigger, ...] = ()
     fixed_duration: torch.Tensor | None = None
-    """Exact block duration [s]; None: until the last event ends."""
+    """Exact block duration [s]; None: until the last event ends. A number becomes a float64 tensor."""
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        """Set a field; a `fixed_duration` given as a number becomes a 0-d float64 tensor."""
+        if name == 'fixed_duration' and value is not None:
+            value = as_float64(value)
+            if value.ndim != 0:
+                raise ValueError(f'A block duration must be a scalar, got shape {tuple(value.shape)}')
+        object.__setattr__(self, name, value)
 
     @classmethod
     def from_events(cls, *events: BlockItem | Block | None, duration: Scalar | None = None) -> Block:
@@ -170,6 +185,56 @@ class Block:
             block.fixed_duration = fixed if fixed.requires_grad else fixed.clone()
         return block
 
+    def replace(self, **changes: Any) -> Block:
+        """Get a block with some fields changed; the other events stay shared, see `copy`."""
+        return dataclasses.replace(self, **changes)
+
+    def copy(self) -> Block:
+        """Get a copy with copies of the events; the tensors stay shared, so gradients still reach them."""
+        return self._map(lambda t, _: t, {})
+
+    def clone(self) -> Block:
+        """Get a copy with copies of the events and new leaf tensors (keeping ``requires_grad``)."""
+        return self._map(_new_leaf, {})
+
+    def _map(self, function: Callable[[torch.Tensor, bool], torch.Tensor], memo: dict[tuple[int, bool], Any]) -> Block:
+        """Copy the block and its events, applying ``function(tensor, is_time)`` to every tensor.
+
+        Objects already in `memo` (by id) are reused, so events shared between blocks stay shared.
+        """
+        from mr2.data import Rotation
+
+        def convert(obj: Any, is_time: bool = False) -> Any:
+            if obj is None:
+                return None
+            key = (id(obj), is_time)
+            if key in memo:
+                return memo[key]
+            if isinstance(obj, torch.Tensor):
+                out: Any = function(obj, is_time)
+            elif isinstance(obj, Rotation):
+                out = Rotation.from_quat(function(obj.as_quat(), False))
+            else:
+                out = copy.copy(obj)
+                for name, tensor in obj.tensors():
+                    object.__setattr__(out, name, convert(tensor, name in TIME_FIELDS))
+            memo[key] = out
+            return out
+
+        return dataclasses.replace(
+            self,
+            rf=convert(self.rf),
+            gx=convert(self.gx),
+            gy=convert(self.gy),
+            gz=convert(self.gz),
+            adc=convert(self.adc),
+            delay=convert(self.delay),
+            soft_delay=convert(self.soft_delay),
+            rotation=convert(self.rotation),
+            triggers=tuple(convert(t) for t in self.triggers),
+            fixed_duration=convert(self.fixed_duration, True),
+        )
+
     def events(self) -> list[Event]:
         """Get the events that are present: RF, gradients, ADC, delay, soft delay and triggers."""
         slots = (self.rf, self.gx, self.gy, self.gz, self.adc, self.delay, self.soft_delay, *self.triggers)
@@ -197,11 +262,18 @@ class Block:
 
 @dataclass(eq=False)
 class Sequence(MutableSequence[Block]):
-    """A list of blocks played one after another, plus Pulseq definitions such as the encoding FOV."""
+    """A list of blocks played one after another, plus Pulseq definitions such as the encoding FOV.
+
+    Like a list, it holds the blocks themselves: ``+``, ``+=``, ``*``, slicing and ``append`` share blocks and
+    events, so changing a shared event changes every block that holds it. Sharing is cheap: a sequence that
+    repeats parts stores their waveforms once. For a local change, take `copy` (own blocks and events, same
+    tensors) or `Block.replace`; `clone` also makes new tensors. `add_block` is the exception, like
+    ``pypulseq.Sequence.add_block`` it stores copies of the events (see `Block.from_events`).
+    """
 
     blocks: list[Block] = field(default_factory=list)
-    definitions: dict[str, Any] = field(default_factory=dict, kw_only=True)
-    """Pulseq definitions, e.g. ``FOV`` [m] in (x, y, z) order."""
+    definitions: Definitions = field(default_factory=Definitions, kw_only=True)
+    """Pulseq definitions, e.g. ``FOV`` [m] in (x, y, z) order; see `Definitions` for the known keys."""
     system: Opts | None = field(default=None, kw_only=True)
     """System limits; its raster times become the raster definitions of a written file."""
     larmor_frequency: float | None = field(default=None, kw_only=True)
@@ -239,9 +311,10 @@ class Sequence(MutableSequence[Block]):
     def apply_soft_delay(self, **inputs: Scalar) -> None:
         """Update soft-delay block durations in place from operator inputs [s].
 
-        Like ``pypulseq.Sequence.apply_soft_delay``: each matching `SoftDelay` gets
-        ``default_duration = input / factor + offset``. Tensor inputs stay differentiable.
-        Raises if a hint is unknown or produces a non-positive duration.
+        Like ``pypulseq.Sequence.apply_soft_delay``: each matching `SoftDelay` is replaced by one with
+        ``default_duration = input / factor + offset``, in the blocks of this sequence only; other sequences
+        that share its blocks keep theirs. Tensor inputs stay differentiable. Raises if a hint is unknown or
+        produces a non-positive duration.
         """
         known = {b.soft_delay.hint for b in self.blocks if b.soft_delay is not None}
         unknown = sorted(set(inputs) - known)
@@ -260,8 +333,11 @@ class Sequence(MutableSequence[Block]):
                     f'Soft delay {soft.hint!r} would have non-positive duration {float(duration.detach())} s'
                 )
             updates.append((soft, duration))
-        for soft, duration in updates:
-            soft.default_duration = duration
+        replaced = {id(soft): soft.replace(default_duration=duration) for soft, duration in updates}
+        self.blocks = [
+            block.replace(soft_delay=replaced[id(block.soft_delay)]) if id(block.soft_delay) in replaced else block
+            for block in self.blocks
+        ]
 
     def check_timing(self) -> list[TimingIssue]:
         """Check rasters, dead times and ringdown times against `system`; no issues: the timing is valid.
@@ -312,6 +388,27 @@ class Sequence(MutableSequence[Block]):
             self.blocks.extend(list(other))
         return self
 
+    def __mul__(self, count: int) -> Self:
+        """Repeat the sequence `count` times; like a list, the repetitions share the blocks."""
+        try:
+            count = operator.index(count)
+        except TypeError:
+            return NotImplemented
+        result = copy.copy(self)
+        result.blocks, result.definitions = self.blocks * count, _copy_definitions(self.definitions)
+        return result
+
+    __rmul__ = __mul__
+
+    def __imul__(self, count: int) -> Self:
+        """Repeat the sequence `count` times in place; like a list, the repetitions share the blocks."""
+        try:
+            count = operator.index(count)
+        except TypeError:
+            return NotImplemented
+        self.blocks *= count
+        return self
+
     def _merge(self, other: Sequence) -> None:
         """Take the system, Larmor frequency and missing definitions of `other`; raise on conflicts first."""
         if self.system is not None and other.system is not None and self.system != other.system:
@@ -339,8 +436,9 @@ class Sequence(MutableSequence[Block]):
             self.system = other.system
         if self.larmor_frequency is None:
             self.larmor_frequency = other.larmor_frequency
-        for key, value in _copy_definitions(other.definitions).items():
-            self.definitions.setdefault(key, value)
+        merged = _copy_definitions({**other.definitions, **self.definitions})
+        self.definitions.clear()  # in place: references to the dict stay valid
+        self.definitions.update(merged)
 
     def __len__(self) -> int:
         """Return the number of blocks."""
@@ -447,46 +545,18 @@ class Sequence(MutableSequence[Block]):
 
     def _map(self, function: Callable[[torch.Tensor, bool], torch.Tensor]) -> Self:
         """Copy the sequence, applying ``function(tensor, is_time)`` to every tensor, keeping sharing."""
-        from mr2.data import Rotation
-
         memo: dict[tuple[int, bool], Any] = {}
-
-        def convert(obj: Any, is_time: bool = False) -> Any:
-            if obj is None:
-                return None
-            key = (id(obj), is_time)
-            if key in memo:
-                return memo[key]
-            if isinstance(obj, torch.Tensor):
-                out: Any = function(obj, is_time)
-            elif isinstance(obj, Rotation):
-                out = Rotation.from_quat(function(obj.as_quat(), False))
-            else:
-                out = copy.copy(obj)
-                for name, tensor in obj.tensors():
-                    object.__setattr__(out, name, convert(tensor, name in TIME_FIELDS))
-            memo[key] = out
-            return out
-
-        blocks = [
-            dataclasses.replace(
-                b,
-                rf=convert(b.rf),
-                gx=convert(b.gx),
-                gy=convert(b.gy),
-                gz=convert(b.gz),
-                adc=convert(b.adc),
-                delay=convert(b.delay),
-                soft_delay=convert(b.soft_delay),
-                rotation=convert(b.rotation),
-                triggers=tuple(convert(t) for t in b.triggers),
-                fixed_duration=convert(b.fixed_duration, True),
-            )
-            for b in self.blocks
-        ]
         result = copy.copy(self)
-        result.blocks, result.definitions = blocks, _copy_definitions(self.definitions)
+        result.blocks = [block._map(function, memo) for block in self.blocks]
+        result.definitions = _copy_definitions(self.definitions)
         return result
+
+    def copy(self) -> Self:
+        """Copy with copies of the blocks and events; the tensors stay shared, so gradients still reach them.
+
+        Events shared between blocks stay shared in the copy.
+        """
+        return self._map(lambda t, _: t)
 
     def to(self, device: torch.device | str | torch.dtype | None = None, dtype: torch.dtype | None = None) -> Self:
         """Move or convert the tensors, e.g. ``to('cuda')`` or ``to(torch.float32)``.
@@ -519,8 +589,8 @@ class Sequence(MutableSequence[Block]):
         return self._map(convert)
 
     def clone(self) -> Self:
-        """Copy with new leaf tensors (keeping ``requires_grad``); shared events stay shared in the copy."""
-        return self._map(lambda t, _: t.detach().clone().requires_grad_(t.requires_grad))
+        """Like `copy`, with new leaf tensors (keeping ``requires_grad``)."""
+        return self._map(_new_leaf)
 
     @staticmethod
     def read(path: str | PathLike, larmor_frequency: float | None = None) -> Sequence:
@@ -567,9 +637,11 @@ class Sequence(MutableSequence[Block]):
         write(self, path)
 
 
-def _copy_definitions(definitions: Mapping[str, Any]) -> dict[str, Any]:
+def _copy_definitions(definitions: Mapping[str, Any]) -> Definitions:
     """Copy definitions, with own copies of list and dict values."""
-    return {key: copy.copy(value) if isinstance(value, list | dict) else value for key, value in definitions.items()}
+    return Definitions(
+        **{key: copy.copy(value) if isinstance(value, list | dict) else value for key, value in definitions.items()}
+    )
 
 
 def _same_definition(a: Any, b: Any) -> bool:
