@@ -21,16 +21,20 @@ from mr1.seq import Opts, Sequence, make_adc, make_block_pulse, make_trapezoid
 # %%
 echoes, spacing, rf_duration, ramp = 32, 8e-3, 1e-4, 1e-4
 crusher_time = (spacing - rf_duration - 1e-5) / 2 - 2 * ramp
-system = Opts()  # pypulseq's default limits, no dead times
+system = Opts(rf_dead_time=0, rf_ringdown_time=0, adc_dead_time=0)  # pypulseq's defaults, no dead times
 crusher = make_trapezoid('x', area=200.0, flat_time=crusher_time, rise_time=ramp, system=system)
-prephaser = make_trapezoid('x', area=200.0, flat_time=spacing / 2 - rf_duration - 2 * ramp, rise_time=ramp)
+prephaser = make_trapezoid(
+    'x', area=200.0, flat_time=spacing / 2 - rf_duration - 2 * ramp, rise_time=ramp, system=system
+)
 sequence = Sequence(system=system)
-sequence.add_block(make_block_pulse(math.pi / 2, duration=rf_duration, phase_offset=math.pi / 2, use='excitation'))
+sequence.add_block(
+    make_block_pulse(math.pi / 2, duration=rf_duration, phase_offset=math.pi / 2, use='excitation', system=system)
+)
 sequence.add_block(prephaser)
 for _ in range(echoes):
-    sequence.add_block(make_block_pulse(math.radians(120), duration=rf_duration, use='refocusing'))
+    sequence.add_block(make_block_pulse(math.radians(120), duration=rf_duration, use='refocusing', system=system))
     sequence.add_block(crusher)
-    sequence.add_block(make_adc(1, dwell=1e-5))  # one sample at the echo
+    sequence.add_block(make_adc(1, dwell=1e-5, system=system))  # one sample at the echo
     sequence.add_block(crusher)
 sequence.definitions['FOV'] = [0.01, 0.01, 0.01]
 tissue = {'m0': torch.ones(1, 1, 1), 't1': torch.tensor(1.0), 't2': torch.tensor(0.08)}

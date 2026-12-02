@@ -280,3 +280,33 @@ def test_one_sample_rf_roundtrip() -> None:
     assert loaded.rf is not None and loaded.rf.time is None
     torch.testing.assert_close(loaded.rf.duration, rf.duration)
     torch.testing.assert_close(loaded.rf.flip_angle, rf.flip_angle)
+
+
+def test_writer_refuses_values_an_interpreter_would_misread() -> None:
+    """Soft-delay offsets and factors and ADC dwell times, which Pulseq stores as integers."""
+
+    def soft(**fields: object) -> Sequence:
+        return Sequence([Block(soft_delay=ms.make_soft_delay('te', default_duration=1e-3).replace(**fields))])
+
+    assert 'DELAYS' in format_sequence(soft(factor=2.0, offset=-5e-6))
+    for fields, match in (
+        ({'factor': 0.5}, 'factor'),
+        ({'factor': 0.0}, 'factor'),
+        ({'offset': 2.5e-7}, 'offset'),
+        ({'hint': 'echo time'}, 'hint'),
+        ({'hint': 'x' * 32}, 'hint'),
+    ):
+        with pytest.raises(ValueError, match=match):
+            format_sequence(soft(**fields))
+    adc = ms.make_adc(10, dwell=2e-6)
+    with pytest.raises(ValueError, match='dwell'):
+        format_sequence(Sequence([Block(adc=adc.replace(dwell=2e-6 + 5e-10), fixed_duration=1e-4)]))
+    triggers = (ms.make_trigger('physio1', duration=1e-4), ms.make_trigger('osc0', duration=1e-4))
+    assert len(parse(format_sequence(Sequence([Block(triggers=triggers)])))[0].triggers) == 2  # the format allows it
+
+
+def test_writer_updates_a_total_duration() -> None:
+    seq = Sequence([Block(fixed_duration=1e-3)] * 3)
+    seq.definitions['TotalDuration'] = 1.0  # e.g. from a file that was then shortened
+    assert parse(format_sequence(seq)).definitions['TotalDuration'] == pytest.approx(3e-3)
+    assert 'TotalDuration' not in parse(format_sequence(Sequence([Block(fixed_duration=1e-3)]))).definitions

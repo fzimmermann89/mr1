@@ -1,15 +1,30 @@
-"""Timing checks, RF and ADC times and the k-space trajectory of a sequence, like pypulseq's."""
+"""Checks, RF and ADC times and the k-space trajectory of a sequence, like pypulseq's.
+
+`check_timing` checks the timing alone; `check` also checks the played gradients and what the
+Siemens interpreter needs.
+"""
 
 from __future__ import annotations
 
 import itertools
 import math
+import numbers
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
+import numpy as np
 import torch
 
-from mr1.seq.events import EPS, GRADIENT_SLOTS, ArbitraryGradient, TrapezoidGradient, pulse_role, rf_integrals
+from mr1.seq.events import (
+    EPS,
+    GRADIENT_SLOTS,
+    ArbitraryGradient,
+    TrapezoidGradient,
+    interp,
+    pulse_role,
+    rf_integrals,
+)
 from mr1.seq.system import Opts
 from mr1.seq.timing import Timing
 
@@ -21,13 +36,14 @@ _RASTER_TOLERANCE = 1e-6  # relative to the raster
 
 
 @dataclass(frozen=True)
-class TimingIssue:
-    """A timing problem of one event in one block."""
+class Issue:
+    """A problem of one event in one block, or of the whole sequence, found by `check_timing` or `check`."""
 
     block: int
-    """Index of the block (0-based)."""
+    """Index of the block (0-based); -1: the whole sequence."""
     event: str
-    """``'block'``, ``'rf'``, ``'gx'``, ``'gy'``, ``'gz'``, ``'adc'``, ``'trigger'`` or ``'soft_delay'``."""
+    """``'block'``, ``'rf'``, ``'gx'``, ``'gy'``, ``'gz'``, ``'adc'``, ``'trigger'``, ``'soft_delay'``, ``'label'``,
+    ``'gradients'`` (the played gradients, after the block rotation) or ``'definitions'``."""
     field: str
     """The field, e.g. ``'delay'``."""
     message: str
@@ -35,7 +51,8 @@ class TimingIssue:
 
     def __str__(self) -> str:
         """Format as ``block 3, rf.delay: message``."""
-        return f'block {self.block}, {self.event}.{self.field}: {self.message}'
+        where = 'sequence' if self.block < 0 else f'block {self.block}'
+        return f'{where}, {self.event}.{self.field}: {self.message}'
 
 
 def effective_system(seq: Sequence) -> Opts:
@@ -51,7 +68,7 @@ def effective_system(seq: Sequence) -> Opts:
     )
 
 
-def soft_delay_numbers(seq: Sequence) -> tuple[dict[str, int], list[TimingIssue]]:
+def soft_delay_numbers(seq: Sequence) -> tuple[dict[str, int], list[Issue]]:
     """Get the number of each soft delay hint, as a written file has it: their `num_id`, else the lowest free number.
 
     Returns
@@ -60,7 +77,7 @@ def soft_delay_numbers(seq: Sequence) -> tuple[dict[str, int], list[TimingIssue]
     """
     hint_to_id: dict[str, int] = {}
     id_to_hint: dict[int, str] = {}
-    issues: list[TimingIssue] = []
+    issues: list[Issue] = []
     unnumbered: list[str] = []
     for i, block in enumerate(seq.blocks):
         if (soft := block.soft_delay) is None:
@@ -70,10 +87,10 @@ def soft_delay_numbers(seq: Sequence) -> tuple[dict[str, int], list[TimingIssue]
             continue
         if hint_to_id.setdefault(soft.hint, soft.num_id) != soft.num_id:
             message = f'soft delay {soft.hint!r} has conflicting num_ids {hint_to_id[soft.hint]} and {soft.num_id}'
-            issues.append(TimingIssue(i, 'soft_delay', 'num_id', message))
+            issues.append(Issue(i, 'soft_delay', 'num_id', message))
         if id_to_hint.setdefault(soft.num_id, soft.hint) != soft.hint:
             message = f'soft delay {soft.num_id} has conflicting hints {id_to_hint[soft.num_id]!r} and {soft.hint!r}'
-            issues.append(TimingIssue(i, 'soft_delay', 'hint', message))
+            issues.append(Issue(i, 'soft_delay', 'hint', message))
     free = (n for n in itertools.count() if n not in id_to_hint)
     for hint in dict.fromkeys(unnumbered):
         if hint not in hint_to_id:
@@ -81,7 +98,7 @@ def soft_delay_numbers(seq: Sequence) -> tuple[dict[str, int], list[TimingIssue]
     return hint_to_id, issues
 
 
-def check_timing(seq: Sequence) -> list[TimingIssue]:
+def check_timing(seq: Sequence) -> list[Issue]:
     """Check rasters, dead times, ringdown times and soft delays, like ``pypulseq.check_timing``.
 
     The system is ``seq.system``, or rasters from ``seq.definitions``, else the default `Opts`.
@@ -91,18 +108,21 @@ def check_timing(seq: Sequence) -> list[TimingIssue]:
         The problems found; none: the timing is valid.
     """
     system = effective_system(seq)
-    errors: list[TimingIssue] = []
+    errors: list[Issue] = []
 
     def raster(block: int, event: str, field: str, value: float, step: float, name: str) -> None:
+        if not math.isfinite(value):
+            errors.append(Issue(block, event, field, f'{value} is not finite'))
+            return
         steps = value / step
         if abs(steps - round(steps)) >= _RASTER_TOLERANCE:
             nearest = round(steps) * step
             message = f'{value * 1e6:.3f} us is not on the {name} (nearest {nearest * 1e6:.3f} us)'
-            errors.append(TimingIssue(block, event, field, message))
+            errors.append(Issue(block, event, field, message))
 
     def nonnegative(block: int, event: str, field: str, value: float) -> None:
         if value < -EPS:
-            errors.append(TimingIssue(block, event, field, f'negative {field} {value * 1e6:.3f} us'))
+            errors.append(Issue(block, event, field, f'negative {field} {value * 1e6:.3f} us'))
 
     soft_defaults: dict[str, float] = {}
     for i, block in enumerate(seq.blocks):
@@ -112,21 +132,21 @@ def check_timing(seq: Sequence) -> list[TimingIssue]:
         raster(i, 'block', 'duration', duration, system.block_duration_raster, 'block duration raster')
         if content > duration + EPS:
             message = f'the events end at {content * 1e6:.3f} us, after the block duration {duration * 1e6:.3f} us'
-            errors.append(TimingIssue(i, 'block', 'duration', message))
+            errors.append(Issue(i, 'block', 'duration', message))
         if (rf := block.rf) is not None:
             nonnegative(i, 'rf', 'delay', float(rf.delay))
             raster(i, 'rf', 'delay', float(rf.delay), system.rf_raster_time, 'RF raster')
             raster(i, 'rf', 'duration', float(rf.duration), system.rf_raster_time, 'RF raster')
             if float(rf.delay) < system.rf_dead_time - EPS:
                 message = f'delay {float(rf.delay) * 1e6:.3f} us < RF dead time {system.rf_dead_time * 1e6:.0f} us'
-                errors.append(TimingIssue(i, 'rf', 'delay', message))
+                errors.append(Issue(i, 'rf', 'delay', message))
             end = float(rf.delay + rf.duration)
             if end + system.rf_ringdown_time > duration + EPS:
                 message = (
                     f'the pulse ends at {end * 1e6:.3f} us, less than the RF ringdown time '
                     f'{system.rf_ringdown_time * 1e6:.0f} us before the block end {duration * 1e6:.3f} us'
                 )
-                errors.append(TimingIssue(i, 'rf', 'duration', message))
+                errors.append(Issue(i, 'rf', 'duration', message))
         for name in GRADIENT_SLOTS.values():
             grad = getattr(block, name)
             if grad is None:
@@ -142,21 +162,25 @@ def check_timing(seq: Sequence) -> list[TimingIssue]:
                 raster(i, name, 'duration', float(grad.duration), system.grad_raster_time, 'gradient raster')
                 if grad.time is not None:
                     for t in grad.time.detach().tolist():
+                        nonnegative(i, name, 'time', float(t))
                         raster(i, name, 'time', float(t), system.grad_raster_time, 'gradient raster')
+                elif not math.isclose(grad.raster_time, system.grad_raster_time):
+                    message = f'raster {grad.raster_time * 1e6:g} us, not the gradient raster'
+                    errors.append(Issue(i, name, 'raster_time', f'{message} {system.grad_raster_time * 1e6:g} us'))
         if (adc := block.adc) is not None:
             nonnegative(i, 'adc', 'delay', float(adc.delay))
             raster(i, 'adc', 'delay', float(adc.delay), system.rf_raster_time, 'RF raster')
             if float(adc.dwell) <= 0:
-                errors.append(TimingIssue(i, 'adc', 'dwell', f'non-positive dwell {float(adc.dwell) * 1e6:.3f} us'))
+                errors.append(Issue(i, 'adc', 'dwell', f'non-positive dwell {float(adc.dwell) * 1e6:.3f} us'))
             else:
                 raster(i, 'adc', 'dwell', float(adc.dwell), system.adc_raster_time, 'ADC raster')
             if float(adc.delay) < system.adc_dead_time - EPS:
                 message = f'delay {float(adc.delay) * 1e6:.3f} us < ADC dead time {system.adc_dead_time * 1e6:.0f} us'
-                errors.append(TimingIssue(i, 'adc', 'delay', message))
+                errors.append(Issue(i, 'adc', 'delay', message))
             end = float(adc.delay) + adc.num_samples * float(adc.dwell)
             if end + system.adc_dead_time > duration + EPS:
                 message = f'the samples end at {end * 1e6:.3f} us, within the ADC dead time of the block end'
-                errors.append(TimingIssue(i, 'adc', 'duration', message))
+                errors.append(Issue(i, 'adc', 'duration', message))
         for trigger in block.triggers:
             nonnegative(i, 'trigger', 'delay', float(trigger.delay))
             nonnegative(i, 'trigger', 'duration', float(trigger.duration))
@@ -164,20 +188,276 @@ def check_timing(seq: Sequence) -> list[TimingIssue]:
             raster(i, 'trigger', 'duration', float(trigger.duration), system.grad_raster_time, 'gradient raster')
         if (soft := block.soft_delay) is not None:
             if any(e is not None for e in (block.rf, block.gx, block.gy, block.gz, block.adc)):
-                errors.append(TimingIssue(i, 'soft_delay', 'block', 'a soft delay needs a block without events'))
+                errors.append(Issue(i, 'soft_delay', 'block', 'a soft delay needs a block without events'))
             if block.delay is not None or block.fixed_duration is not None:
                 message = 'a soft delay sets the block duration; the block cannot have a delay or fixed duration'
-                errors.append(TimingIssue(i, 'soft_delay', 'block', message))
+                errors.append(Issue(i, 'soft_delay', 'block', message))
             if duration <= 0:
-                errors.append(TimingIssue(i, 'soft_delay', 'duration', 'soft delay duration must be positive'))
+                errors.append(Issue(i, 'soft_delay', 'duration', 'soft delay duration must be positive'))
             if float(soft.factor) == 0:
-                errors.append(TimingIssue(i, 'soft_delay', 'factor', 'the factor is zero'))
+                errors.append(Issue(i, 'soft_delay', 'factor', 'the factor is zero'))
             else:
                 default = (duration - float(soft.offset)) * float(soft.factor)
                 if abs(soft_defaults.setdefault(soft.hint, default) - default) > 1e-7:
                     message = f'soft delay {soft.hint}: the default input differs from that of earlier blocks'
-                    errors.append(TimingIssue(i, 'soft_delay', 'duration', message))
+                    errors.append(Issue(i, 'soft_delay', 'duration', message))
     return sorted(errors + soft_delay_numbers(seq)[1], key=lambda issue: issue.block)
+
+
+_SIEMENS_RASTER = 10e-6
+"""The gradient raster of the Siemens interpreter [s]: block durations and ADC segments are multiples of it."""
+_SIEMENS_UNKNOWN_LABELS = ('TRID', 'OFF')
+"""Labels of Pulseq 1.5 that the Siemens interpreter (1.5.1, 2025-04-11) does not know."""
+
+
+def check(seq: Sequence, interpreter: Literal['siemens'] | None = 'siemens') -> list[Issue]:
+    """Check the timing, the played gradients, and what the interpreter needs.
+
+    - Timing: `check_timing`.
+    - Gradients, on each physical axis after the block rotation: continuous between blocks (jumps up to
+      one raster step at the maximum slew rate, as Pulseq MATLAB allows), within a block (a gradient that
+      starts after the block start or ends before the block end does so at zero), zero at the start and end of
+      the sequence, finite, and within the gradient and slew limits of the system.
+    - ``'siemens'``: the rules of the Siemens interpreter (1.5.1): block durations on its 10 us raster; the
+      ADC samples plus 10 us within the block; ADCs with an even number of samples, in at most 128 equal
+      segments of at most ``MaxAdcSegmentLength`` samples (one segment of at most 8192 samples without the
+      definition), each segment an even number of samples, a multiple of ``ReadoutOversamplingFactor`` and, with
+      several segments, a multiple of 10 us long; dwell times in whole ns; one trigger per block; at most 4
+      soft delays, with offsets in whole us and nonzero integer factors; arbitrary gradients on a 10 us raster;
+      at most 32 echo times; no labels it does not know (``TRID``, ``OFF``); no ADC phase modulation (it plays
+      only the phase offset); no block rotations (its build of 2025-04-11 reads matrices, not quaternions).
+
+    Parameters
+    ----------
+    seq
+        The sequence; the system is ``seq.system``, else the default `Opts` with the rasters of the definitions.
+    interpreter
+        The interpreter whose rules to check; None: only timing and gradients.
+
+    Returns
+    -------
+        The problems found, by block; none: the sequence is valid.
+    """
+    if interpreter not in ('siemens', None):
+        raise ValueError(f"The interpreter is 'siemens' or None, got {interpreter!r}")
+    system = effective_system(seq)
+    issues = check_timing(seq) + _check_gradients(seq, system)
+    if interpreter == 'siemens':
+        issues += _check_siemens(seq, system)
+    return sorted(issues, key=lambda issue: issue.block)
+
+
+def _check_gradients(seq: Sequence, system: Opts) -> list[Issue]:
+    """Check continuity, amplitude and slew rate of the played gradients, see `check`."""
+    issues: list[Issue] = []
+    jump = system.max_slew * system.grad_raster_time  # between blocks, as Pulseq MATLAB
+    step = 1e-6 * system.max_grad  # within a block
+    axes = ('z', 'y', 'x')  # the order of mr2 rotation matrices
+    previous, previous_block = torch.zeros(3, dtype=torch.float64), -1
+    for i, block in enumerate(seq.blocks):
+        duration = float(block.duration)
+        grads = [block.gz, block.gy, block.gx]
+        if duration <= EPS and all(g is None for g in grads):
+            continue  # an empty block, e.g. labels only: interpreters skip it
+        corners: list[tuple[torch.Tensor, torch.Tensor] | None] = []
+        for grad in grads:
+            if grad is None:
+                corners.append(None)
+                continue
+            times, values = grad.corners()
+            corners.append((times.detach().cpu().to(torch.float64), values.detach().cpu().to(torch.float64)))
+        finite = [points is None or bool(torch.isfinite(torch.cat(points)).all()) for points in corners]
+        if not all(finite):
+            for k in (k for k, ok in enumerate(finite) if not ok):
+                issues.append(Issue(i, f'g{axes[k]}', 'waveform', 'the times or amplitudes are not finite'))
+            previous, previous_block = torch.zeros(3, dtype=torch.float64), i
+            continue
+        rotation = block.rotation
+        matrix = None if rotation is None else rotation.as_matrix().detach().cpu().to(torch.float64).reshape(3, 3)
+        if matrix is not None and not bool(torch.isfinite(matrix).all()):
+            issues.append(Issue(i, 'block', 'rotation', 'the rotation is not finite'))
+            previous, previous_block = torch.zeros(3, dtype=torch.float64), i
+            continue
+        start, end = torch.zeros(3, dtype=torch.float64), torch.zeros(3, dtype=torch.float64)
+        for k, points in enumerate(corners):
+            if points is None:
+                continue
+            times, values = points
+            if float(times[0]) <= EPS:
+                start[k] = values[0]
+            elif abs(float(values[0])) > step:
+                message = f'starts at {float(values[0]):.6g} Hz/m after the block start, not at 0'
+                issues.append(Issue(i, f'g{axes[k]}', 'first', message))
+            if float(times[-1]) >= duration - EPS:
+                end[k] = values[-1]
+            elif abs(float(values[-1])) > step:
+                message = f'ends at {float(values[-1]):.6g} Hz/m before the block end, not at 0'
+                issues.append(Issue(i, f'g{axes[k]}', 'last', message))
+        if matrix is not None:
+            start, end = matrix @ start, matrix @ end
+        for k in range(3):
+            if abs(float(start[k] - previous[k])) > jump:
+                message = f'jumps from {float(previous[k]):.6g} to {float(start[k]):.6g} Hz/m at the block start'
+                issues.append(Issue(i, 'gradients', axes[k], message))
+        previous, previous_block = end, i
+        if all(points is None for points in corners):
+            continue
+        peak, slew = _peak_and_slew(corners, matrix, system)
+        for k in range(3):
+            if float(peak[k]) > system.max_grad * (1 + 1e-6):
+                message = f'{float(peak[k]):.6g} Hz/m exceeds the maximum gradient {system.max_grad:.6g} Hz/m'
+                issues.append(Issue(i, 'gradients', axes[k], message))
+            if float(slew[k]) > system.max_slew * (1 + 1e-6):
+                message = f'{float(slew[k]):.6g} Hz/m/s exceeds the maximum slew rate {system.max_slew:.6g} Hz/m/s'
+                issues.append(Issue(i, 'gradients', axes[k], message))
+    for k in range(3):
+        if abs(float(previous[k])) > jump:
+            message = f'the sequence ends at {float(previous[k]):.6g} Hz/m, not at 0'
+            issues.append(Issue(previous_block, 'gradients', axes[k], message))
+    return issues
+
+
+def _peak_and_slew(
+    corners: list[tuple[torch.Tensor, torch.Tensor] | None], matrix: torch.Tensor | None, system: Opts
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Get the peak amplitude and slew rate on each physical axis of one block's gradients (z, y, x).
+
+    At a corner time shared by several corners of a gradient (a step or a spike), every value counts for the
+    peak, and the slew rate is infinite.
+    """
+    times = torch.unique(torch.cat([t for points in corners if points is not None for t in points[:1]]))
+    times = times[torch.cat([torch.ones(1, dtype=torch.bool), torch.diff(times) > EPS])]
+    shape = (3, len(times))
+    before, after = torch.zeros(shape, dtype=torch.float64), torch.zeros(shape, dtype=torch.float64)
+    for k, points in enumerate(corners):
+        if points is None:
+            continue
+        t, v = points
+        between = interp(times, t, v)
+        first = torch.searchsorted(t, times - EPS).clamp(max=len(t) - 1)
+        last = (torch.searchsorted(t, times + EPS, right=True) - 1).clamp(min=0)
+        before[k] = torch.where((t[first] - times).abs() <= EPS, v[first], between)
+        after[k] = torch.where((t[last] - times).abs() <= EPS, v[last], between)
+    high, low = torch.maximum(before, after), torch.minimum(before, after)  # extremes at each time
+    for k, points in enumerate(corners):
+        if points is not None:
+            t, v = points
+            at = torch.searchsorted(times, t - EPS).clamp(max=len(times) - 1)  # the time of each corner
+            high[k] = high[k].scatter_reduce(0, at, v, 'amax')
+            low[k] = low[k].scatter_reduce(0, at, v, 'amin')
+    steps = ((high - low) > 1e-6 * system.max_grad).any(dim=1)
+    if matrix is not None:
+        before, after, high, low = (matrix @ x for x in (before, after, high, low))
+    peak = torch.stack([x.abs() for x in (before, after, high, low)]).amax(dim=(0, 2))
+    slopes = (before[:, 1:] - after[:, :-1]).abs() / torch.diff(times)
+    slew = slopes.amax(dim=1) if slopes.numel() else torch.zeros(3, dtype=torch.float64)
+    if matrix is not None:  # a step on one logical axis is a step on the physical axes it maps to
+        steps = ((matrix.abs() > 1e-9).to(torch.float64) @ steps.to(torch.float64)) > 0
+    return peak, torch.where(steps, torch.inf, slew)
+
+
+def _check_siemens(seq: Sequence, system: Opts) -> list[Issue]:
+    """Check the rules of the Siemens interpreter, see `check`."""
+    issues: list[Issue] = []
+
+    def on_raster(value: float, step: float) -> bool:
+        return math.isfinite(value) and abs(value / step - round(value / step)) < _RASTER_TOLERANCE
+
+    def definition(name: str, default: float, valid: Callable[[float], bool], what: str) -> float:
+        value = seq.definitions.get(name, default)
+        number = value.item() if isinstance(value, torch.Tensor | np.ndarray) and value.ndim == 0 else value
+        if isinstance(number, bool) or not (isinstance(number, numbers.Real) and valid(float(number))):
+            issues.append(Issue(-1, 'definitions', name, f'{value!r} is not {what}'))
+            return default
+        return float(number)
+
+    def positive(x: float) -> bool:
+        return math.isfinite(x) and x > 0
+
+    def whole(x: float) -> bool:
+        return math.isfinite(x) and x >= 0 and x == round(x)
+
+    oversampling = definition('ReadoutOversamplingFactor', 1.0, positive, 'a positive number')
+    max_segment = int(definition('MaxAdcSegmentLength', 0, whole, 'a whole number of samples'))
+    echo_times = seq.definitions.get('TE')
+    if isinstance(echo_times, torch.Tensor | np.ndarray):
+        n_echo_times = echo_times.size if isinstance(echo_times, np.ndarray) else echo_times.numel()
+    else:
+        n_echo_times = len(echo_times) if isinstance(echo_times, list | tuple) else int(echo_times is not None)
+    if n_echo_times > 32:
+        issues.append(Issue(-1, 'definitions', 'TE', f'{n_echo_times} echo times; the interpreter takes 32'))
+    unknown_labels: set[str] = set()
+    arbitrary_reported = rotation_reported = False
+    for i, block in enumerate(seq.blocks):
+        duration = float(block.duration)
+        if not on_raster(system.block_duration_raster, _SIEMENS_RASTER) and not on_raster(duration, _SIEMENS_RASTER):
+            message = f'{duration * 1e6:.3f} us is not a multiple of 10 us, the raster of the interpreter'
+            issues.append(Issue(i, 'block', 'duration', message))
+        if (adc := block.adc) is not None:
+            n, dwell = adc.num_samples, float(adc.dwell)
+            if not on_raster(dwell, 1e-9):
+                issues.append(Issue(i, 'adc', 'dwell', f'{dwell * 1e9:.3f} ns is not a whole number of ns'))
+            end = _SIEMENS_RASTER + float(adc.delay) + n * dwell
+            finite = math.isfinite(end) and math.isfinite(duration)  # else reported by check_timing
+            if finite and math.ceil(end / _SIEMENS_RASTER - 1e-6) > math.ceil(duration / _SIEMENS_RASTER - 1e-6):
+                message = 'the samples plus 10 us, on the 10 us raster, end after the block'
+                issues.append(Issue(i, 'adc', 'duration', message))
+            if n % 2:
+                issues.append(Issue(i, 'adc', 'num_samples', f'{n} samples; the interpreter needs an even number'))
+            counts = [c for c in range(1, 129) if n % c == 0 and n // c <= max_segment] if max_segment > 0 else [1]
+            if not counts:
+                message = f'{n} samples do not split into at most 128 equal segments of {max_segment} samples'
+                issues.append(Issue(i, 'adc', 'num_samples', message))
+            else:
+                segment = n // counts[0]
+                if segment > 8192:
+                    message = f'segments of {segment} samples, more than 8192; set MaxAdcSegmentLength to at most 8192'
+                    issues.append(Issue(i, 'adc', 'num_samples', message))
+                if counts[0] > 1 and not on_raster(segment * dwell, _SIEMENS_RASTER):
+                    message = f'segments of {segment * dwell * 1e6:.3f} us are not a multiple of 10 us'
+                    issues.append(Issue(i, 'adc', 'num_samples', message))
+                if counts[0] > 1 and segment % 2:
+                    issues.append(Issue(i, 'adc', 'num_samples', f'segments of {segment} samples, an odd number'))
+                if abs(segment / oversampling - round(segment / oversampling)) > 1e-9:
+                    message = f'{segment} samples per segment, not a multiple of the oversampling {oversampling:g}'
+                    issues.append(Issue(i, 'adc', 'num_samples', message))
+        if (adc := block.adc) is not None and adc.phase_modulation is not None and bool(adc.phase_modulation.any()):
+            message = 'the interpreter applies only the phase offset; the phase modulation is lost'
+            issues.append(Issue(i, 'adc', 'phase_modulation', message))
+        if block.rotation is not None and not rotation_reported:
+            rotation_reported = True
+            message = (
+                'the interpreter (build 2025-04-11) reads rotation matrices, not quaternions, and keeps a rotation '
+                'after its block; rotate the gradients with pp.rotate instead'
+            )
+            issues.append(Issue(i, 'block', 'rotation', message))
+        if len(block.triggers) > 1:
+            issues.append(Issue(i, 'trigger', 'block', f'{len(block.triggers)} triggers; the interpreter plays one'))
+        for label in block.labels:
+            if label.label in _SIEMENS_UNKNOWN_LABELS and label.label not in unknown_labels:
+                unknown_labels.add(label.label)
+                issues.append(Issue(i, 'label', label.label, f'the interpreter does not know the label {label.label}'))
+        # arbitrary gradients on the raster; extended trapezoids (explicit times) have no such rule
+        arbitrary = any(isinstance(g, ArbitraryGradient) and g.time is None for g in (block.gx, block.gy, block.gz))
+        if arbitrary and not arbitrary_reported and not math.isclose(system.grad_raster_time, _SIEMENS_RASTER):
+            arbitrary_reported = True
+            message = 'arbitrary gradients need a gradient raster of 10 us on the interpreter'
+            issues.append(Issue(i, 'gradients', 'raster', message))
+        if (soft := block.soft_delay) is not None:
+            if not soft.hint or len(soft.hint.encode()) > 31 or any(c.isspace() for c in soft.hint):
+                message = f'{soft.hint!r}: the interpreter needs 1 to 31 bytes (UTF-8) without white space'
+                issues.append(Issue(i, 'soft_delay', 'hint', message))
+            if not on_raster(float(soft.offset), 1e-6):
+                message = f'{float(soft.offset) * 1e6:.3f} us is not a whole number of us'
+                issues.append(Issue(i, 'soft_delay', 'offset', message))
+            factor = float(soft.factor)
+            if not math.isfinite(factor) or factor == 0 or factor != round(factor):
+                issues.append(Issue(i, 'soft_delay', 'factor', f'{factor:g} is not a nonzero integer'))
+    for hint, number in soft_delay_numbers(seq)[0].items():
+        if not 0 <= number < 4:
+            message = f'soft delay {hint!r} has number {number}; the interpreter supports the numbers 0 to 3'
+            issues.append(Issue(-1, 'soft_delay', 'num_id', message))
+    return issues
 
 
 @dataclass(frozen=True, eq=False)

@@ -7,7 +7,7 @@ files as mrseq, apart from comment lines; the others differ on purpose, see
 [Differences from mrseq](#differences-from-mrseq).
 
 ```bash
-python -m mr1.library radial_flash   # prints the timing check, writes radial_flash.seq
+python -m mr1.library radial_flash   # prints the issues of seq.check(), writes radial_flash.seq
 ```
 
 ```python

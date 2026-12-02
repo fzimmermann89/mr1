@@ -41,10 +41,20 @@ def _microseconds(value: torch.Tensor | float, what: str) -> int:
     return round(us)
 
 
+def _integer(value: torch.Tensor | float, what: str) -> int:
+    """Get a number that the file stores as an integer."""
+    number = float(value)
+    if abs(number - round(number)) > 1e-6:
+        raise ValueError(f'{what} {number} is not an integer')
+    return round(number)
+
+
 class _Writer:
     def __init__(self, seq: Sequence) -> None:
         self.blocks = seq.blocks
         self.definitions: dict[str, Any] = dict(seq.definitions)
+        if 'TotalDuration' in self.definitions:  # e.g. from a read file: the duration that is written
+            self.definitions['TotalDuration'] = float(seq.duration)
         system = effective_system(seq)
         for name, attribute in RASTERS.items():
             self.definitions[name] = float(getattr(system, attribute))
@@ -124,7 +134,8 @@ class _Writer:
             return self.event_ids[id(adc)]
         modulation = adc.phase_modulation
         row = (
-            adc.num_samples, _number(float(adc.dwell) * 1e9), _microseconds(adc.delay, 'The ADC delay'),
+            adc.num_samples, _integer(float(adc.dwell) * 1e9, 'The ADC dwell [ns]'),
+            _microseconds(adc.delay, 'The ADC delay'),
             _number(float(adc.freq_ppm)), _number(float(adc.phase_ppm)), _number(float(adc.freq_offset)),
             _number(float(adc.phase_offset)), self.shape(modulation) if modulation is not None else 0,
         )  # fmt: skip
@@ -150,16 +161,19 @@ class _Writer:
                    _microseconds(trigger.duration, 'A trigger duration'))  # fmt: skip
             entries.append(self.extension('TRIGGERS', row))
         if (soft := block.soft_delay) is not None:
-            num = self.soft_delay_numbers[soft.hint]
-            entries.append(
-                self.extension(
-                    'DELAYS',
-                    (num, _number(float(soft.offset) * 1e6), _number(float(soft.factor)), soft.hint),
-                )
-            )
+            if not soft.hint or len(soft.hint.encode()) > 31 or any(c.isspace() for c in soft.hint):
+                raise ValueError(f'A soft delay hint has 1 to 31 bytes (UTF-8) and no white space, got {soft.hint!r}')
+            if (factor := _integer(soft.factor, 'A soft delay factor')) == 0:
+                raise ValueError('A soft delay factor cannot be 0')
+            offset = _microseconds(soft.offset, 'A soft delay offset')
+            if (number := self.soft_delay_numbers[soft.hint]) < 0:
+                raise ValueError(f'A soft delay number is not negative, got {number}')
+            entries.append(self.extension('DELAYS', (number, offset, factor, soft.hint)))
         if block.rotation is not None:
             entries.append(
-                self.extension('ROTATIONS', tuple(_number(q) for q in rotation_to_quaternion(block.rotation)))
+                self.extension(
+                    'ROTATIONS', tuple(_number(q + 0.0) for q in rotation_to_quaternion(block.rotation))
+                )  # no -0
             )
         list_id = 0
         for name, ref in reversed(entries):  # linked list, terminated by 0

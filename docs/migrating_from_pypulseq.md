@@ -21,6 +21,9 @@ small, local edit.
   (`rf.phase_offset = ...`, `gy.amplitude = -gy.amplitude`) affects only blocks built later.
   `Block(rf=..., gx=...)` holds the given events themselves. List operations (`append`, `extend`, `+=`,
   slicing) never copy blocks.
+- **System defaults.** `Opts()` has the dead times of a typical Siemens scanner: RF dead time 100 µs,
+  RF ringdown 30 µs, ADC dead time 10 µs. pypulseq's are 0; a script that relies on them passes
+  `rf_dead_time=0, rf_ringdown_time=0, adc_dead_time=0`.
 - **Keyword-only arguments.** Makers take their defining arguments positionally and
   everything else by keyword:
   - `make_trapezoid(channel, ...)`, `make_adc(num_samples, ...)`;
@@ -50,7 +53,7 @@ small, local edit.
 | `start = sum(seq.block_durations.values())` … `sum(seq.block_durations.values()) - start` | `first = len(seq)` … `seq[first:].duration` |
 | `for i in prep.block_events: seq.add_block(prep.get_block(i))` | `seq += prep` |
 | `(seq.get_block(i) for i in seq.block_events)` | `seq` (a sequence is a list of blocks; `seq[i]` is 0-based) |
-| `ok, report = seq.check_timing()`; `if ok:` | `report = seq.check_timing()`; `if not report:` |
+| `ok, report = seq.check_timing()`; `if ok:` | `report = seq.check_timing()`; `if not report:`; `seq.check()` also checks the gradients and the Siemens interpreter's rules |
 | `seq.set_definition('TE', te)`, also `set_definition(key=..., value=...)` | `seq.definitions['TE'] = te` |
 | `seq.get_definition('FOV')` | `seq.definitions.get('FOV')` |
 | `pp.make_label(label='LIN', type='SET', value=i)` | `pp.make_label('LIN', i)` |
@@ -89,7 +92,8 @@ small, local edit.
    `diff <(grep -v '^#' old.seq) <(grep -v '^#' new.seq)`. In mrseq, all 14 sequences match
    byte for byte. `validation/build_mrseq.py mr1 OUTDIR [NAME ...]` builds the mrseq
    sequences.
-3. Run `seq.check_timing()`; it should return an empty list.
+3. Run `seq.check()`; it should return an empty list. It checks the timing (`seq.check_timing()`), the played
+   gradients (continuity, amplitude and slew rate, after rotations) and the rules of the Siemens interpreter.
 4. Optionally, simulate the sequence: `mr1.PDGSignalModel(seq)`.
 
 ## Building sequences from parts
@@ -112,3 +116,11 @@ The sequences in `mr1.library` follow the 14 mrseq sequences this way, with the 
 `mr1.library.parts` (see [library.md](library.md)). With the default parameters, 8 of them write the same
 `.seq` files as the ported mrseq scripts; the intentional differences are listed in
 [library.md](library.md#differences-from-mrseq).
+
+## Rotations
+
+`pp.rotate` rotates gradients into new gradient events, as pypulseq does; this works with any interpreter.
+A rotation in a block (`Block(rotation=pp.make_rotation(...))`) is Pulseq 1.5.1's rotation extension, written
+as quaternions like MATLAB's `mr.makeRotation`: the scanner rotates the block's gradients. The Siemens
+interpreter build of 2025-04-11 reads rotation matrices instead of quaternions and keeps a rotation active
+after its block; with it, use `pp.rotate`.

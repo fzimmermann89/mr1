@@ -38,6 +38,7 @@ class Opts:
     """System limits: maximum gradient and slew rate, raster times and RF and ADC dead times, SI units.
 
     Accepts the arguments of ``pypulseq.Opts``; gradient and slew limits are converted to Hz/m and Hz/m/s.
+    The default dead and ringdown times are those of a typical Siemens scanner, not pypulseq's zeros.
     """
 
     max_grad: float
@@ -69,9 +70,9 @@ class Opts:
         max_slew: float | None = None,
         grad_unit: str = 'Hz/m',
         slew_unit: str = 'Hz/m/s',
-        rf_dead_time: float = 0.0,
-        rf_ringdown_time: float = 0.0,
-        adc_dead_time: float = 0.0,
+        rf_dead_time: float = 100e-6,
+        rf_ringdown_time: float = 30e-6,
+        adc_dead_time: float = 10e-6,
         adc_raster_time: float = 100e-9,
         rf_raster_time: float = 1e-6,
         grad_raster_time: float = 10e-6,
@@ -91,7 +92,8 @@ class Opts:
         slew_unit
             ``'Hz/m/s'``, ``'T/m/s'``, ``'mT/m/ms'`` or ``'rad/ms/mm/ms'``.
         rf_dead_time, rf_ringdown_time, adc_dead_time
-            RF and receiver dead times [s].
+            RF and receiver dead times [s]. The defaults are typical of Siemens scanners (pypulseq's are 0);
+            the RF dead time must cover the coil control lead time of the scanner and coil.
         adc_raster_time, rf_raster_time, grad_raster_time, block_duration_raster
             Raster times [s].
         gamma

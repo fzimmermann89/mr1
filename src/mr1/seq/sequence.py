@@ -12,14 +12,14 @@ import operator
 from collections.abc import Callable, Iterable, Mapping, MutableSequence
 from dataclasses import dataclass, field
 from os import PathLike
-from typing import TYPE_CHECKING, Any, overload
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
 import torch
 from typing_extensions import Self
 
 from mr1.seq import analysis
-from mr1.seq.analysis import ADCTimes, KSpace, RFTimes, TimingIssue
+from mr1.seq.analysis import ADCTimes, Issue, KSpace, RFTimes
 from mr1.seq.definitions import Definitions
 from mr1.seq.events import (
     ADC,
@@ -339,12 +339,19 @@ class Sequence(MutableSequence[Block]):
             for block in self.blocks
         ]
 
-    def check_timing(self) -> list[TimingIssue]:
+    def check_timing(self) -> list[Issue]:
         """Check rasters, dead times and ringdown times against `system`; no issues: the timing is valid.
 
-        See `mr1.seq.analysis.check_timing`.
+        See `mr1.seq.analysis.check_timing`; `check` also checks the gradients and the interpreter's rules.
         """
         return analysis.check_timing(self)
+
+    def check(self, interpreter: Literal['siemens'] | None = 'siemens') -> list[Issue]:
+        """Check the timing, the played gradients and the rules of `interpreter`; no issues: the sequence is valid.
+
+        See `mr1.seq.analysis.check`.
+        """
+        return analysis.check(self, interpreter)
 
     def rf_times(self) -> RFTimes:
         """Get the centers and carrier of the excitation and refocusing pulses, see `mr1.seq.analysis.RFTimes`."""

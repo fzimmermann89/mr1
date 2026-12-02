@@ -21,7 +21,7 @@ from mr1.seq import (
     scale_grad,
 )
 
-SYSTEM = Opts(max_grad=math.inf, max_slew=math.inf)
+SYSTEM = Opts(max_grad=math.inf, max_slew=math.inf, rf_dead_time=0, rf_ringdown_time=0, adc_dead_time=0)
 """No gradient limits, no dead times."""
 RAMP = 1e-4
 """Gradient ramp time [s]."""

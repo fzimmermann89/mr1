@@ -12,7 +12,7 @@ from mr1.seq import RF, Block, Opts, Sequence, TrapezoidGradient, make_block_pul
 from mr1.seq.layout import label_values
 from mr1.seq.timing import Timing
 
-SYSTEM = Opts(max_grad=math.inf, max_slew=math.inf)
+SYSTEM = Opts(max_grad=math.inf, max_slew=math.inf, rf_dead_time=0, rf_ringdown_time=0, adc_dead_time=0)
 """An idealized system: no gradient limits, no dead times."""
 
 N = 16

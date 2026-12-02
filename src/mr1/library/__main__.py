@@ -9,5 +9,5 @@ parser.add_argument('name', choices=mr1.library.__all__, help='the sequence, wit
 parser.add_argument('path', nargs='?', help='the file; default: <name>.seq')
 args = parser.parse_args()
 sequence = getattr(mr1.library, args.name)()
-print(sequence, 'timing issues:', sequence.check_timing())
+print(sequence, 'issues:', sequence.check())
 sequence.write(args.path or f'{args.name}.seq')
