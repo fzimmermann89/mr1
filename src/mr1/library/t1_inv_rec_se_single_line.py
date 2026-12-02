@@ -5,7 +5,8 @@ import mr1.seq as pp
 from mr1.library.parts.preparations import inversion_prep
 from mr1.library.parts.readouts import spin_echo_lines
 from mr1.library.parts.system import SYSTEM
-from mr1.library.parts.timing import fill_delay, round_to_raster, wait
+from mr1.library.parts.timing import fill_delay, wait
+from mr1.seq.system import round_to_raster
 
 
 def t1_inv_rec_se_single_line(

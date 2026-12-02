@@ -29,7 +29,7 @@ from mr1.seq.pulses import (
 )
 from mr1.seq.rotation import make_rotation
 from mr1.seq.sequence import Block, Sequence
-from mr1.seq.system import Opts
+from mr1.seq.system import Opts, round_to_raster
 from mr1.seq.trajectory import traj_to_grad
 
 __all__ = [
@@ -66,6 +66,7 @@ __all__ = [
     'make_trapezoid',
     'make_trigger',
     'rotate',
+    'round_to_raster',
     'scale_grad',
     'split_gradient',
     'split_gradient_at',

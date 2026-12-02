@@ -49,7 +49,7 @@ shortest TR, and `echo_time` (from `rf_times` and `adc_times`) is the shortest T
 | `epi.py` | `epi_readout`, `epi_navigator`, `epi_noise_scan` |
 | `pulses.py` | `slice_selective_pulse`, `rf_spoiling_phases` |
 | `sampling.py` | `cartesian_phase_encoding`, `variable_density_spiral`, the golden angle |
-| `timing.py` | `round_to_raster`, `fill_delay`, `wait`, `echo_time`, `readout_flat_time`, `cardiac_trigger` |
+| `timing.py` | `fill_delay`, `wait`, `echo_time`, `readout_flat_time`, `cardiac_trigger` |
 | `system.py` | the default system limits `SYSTEM` |
 
 ## Differences from mrseq

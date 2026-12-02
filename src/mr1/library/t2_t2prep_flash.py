@@ -9,8 +9,8 @@ from mr1.library.parts.pulses import rf_spoiling_phases, slice_selective_pulse
 from mr1.library.parts.readouts import line_readout, noise_scan
 from mr1.library.parts.sampling import cartesian_phase_encoding
 from mr1.library.parts.system import SYSTEM
-from mr1.library.parts.timing import cardiac_trigger, echo_time, fill_delay, readout_flat_time, round_to_raster, wait
-from mr1.seq.system import ceil_raster
+from mr1.library.parts.timing import cardiac_trigger, echo_time, fill_delay, readout_flat_time, wait
+from mr1.seq.system import round_to_raster
 
 
 def t2_t2prep_flash(
@@ -67,7 +67,7 @@ def t2_t2prep_flash(
         raise ValueError('Give at least one T2 preparation echo time.')
     oversampling = 2
     # the longest T2 preparation and its spoiler, on the block raster
-    min_cardiac_trigger_delay = ceil_raster(max(t2_prep_echo_times) + 0.05, system.block_duration_raster)
+    min_cardiac_trigger_delay = round_to_raster(max(t2_prep_echo_times) + 0.05, system.block_duration_raster, 'ceil')
     rf, gz, gzr = slice_selective_pulse(system, math.radians(12), slice_thickness)
     n_samples = n_readout * oversampling
     dwell = round_to_raster(1.0 / (bandwidth_per_pixel * n_samples), system.adc_raster_time)

@@ -1,16 +1,36 @@
 """Tests for `mr1.library`: every sequence builds, passes `check` and writes."""
 
+import hashlib
+
 import pytest
 
 import mr1.library
 from mr1.seq.pulseq import format_sequence
+
+FILES = {
+    'epi2d_fid': '057955f1ea65ef0b',
+    'epi2d_se': 'df2586164b976e7e',
+    'grpe_flash_dixon': '3d07075e656a2b87',
+    'radial_flash': 'dfbffd7a3126fa3f',
+    'spiral_flash': '65c6d953e373caa5',
+    't1_inv_rec_gre_single_line': '24abe6c8878badc5',
+    't1_inv_rec_se_single_line': '415955afc217d193',
+    't1_molli_bssfp': '443eaab1f2e2b438',
+    't1_radial_look_locker': '1af307af3fc1a0fe',
+    't1_t2_spiral_cmrf': '48376db01885beec',
+    't1rho_se_single_line': '82916ed3f00d9ee5',
+    't2_multi_echo_se_single_line': '09dbc3cb3bf374f6',
+    't2_t2prep_flash': '8eaf66058e9055c2',
+    't2star_multi_echo_flash': 'fcc17d189878fc33',
+}
+"""The first 16 hex digits of the SHA-256 of each written sequence: changes to the files are deliberate."""
 
 
 @pytest.mark.parametrize('name', mr1.library.__all__)
 def test_library_sequence_is_valid(name: str) -> None:
     seq = getattr(mr1.library, name)()
     assert seq.check() == []
-    assert '[BLOCKS]' in format_sequence(seq)
+    assert hashlib.sha256(format_sequence(seq).encode()).hexdigest()[:16] == FILES[name]
 
 
 def test_multislice_spin_echo_epi_refocuses_each_slice() -> None:

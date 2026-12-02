@@ -14,7 +14,7 @@ import torch
 from mr1._warn import warn
 from mr1.seq.events import EPS, RF, Scalar, TrapezoidGradient, as_float64, interp, peak_center
 from mr1.seq.make import make_trapezoid, raise_delay_to_dead_time
-from mr1.seq.system import Opts, ceil_raster
+from mr1.seq.system import Opts, round_to_raster
 
 
 def _rf(
@@ -76,7 +76,7 @@ def _slice_select(
     )
     rise = float(gz.rise_time)
     if float(rf.delay) > rise:
-        gz.delay = as_float64(ceil_raster(float(rf.delay) - rise, system.grad_raster_time))
+        gz.delay = as_float64(round_to_raster(float(rf.delay) - rise, system.grad_raster_time, 'ceil'))
     if float(rf.delay) < rise + float(gz.delay):
         rf.delay = as_float64(rise + float(gz.delay))
     return gz, rephaser

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 import mr1.seq as pp
-from mr1.library.parts.timing import round_to_raster
+from mr1.seq.system import round_to_raster
 
 
 @dataclass(frozen=True)
@@ -61,7 +61,7 @@ def epi_readout(
         gx.amplitude = gx.amplitude * encoding_area / (gx.area - slew * half_blip**2)
     else:
         gx = pp.make_trapezoid('x', flat_area=encoding_area, flat_time=readout_time, system=system)
-    dwell = round_to_raster(delta_kx / gx.amplitude, system.adc_raster_time)
+    dwell = round_to_raster(float(delta_kx / gx.amplitude), system.adc_raster_time)
     n_samples = round(readout_time / dwell / 4) * 4
     adc_delay = gx.rise_time + gx.flat_time / 2 - dwell * (n_samples / 2 + 0.5) + dwell / 2
     adc = pp.make_adc(n_samples, dwell=dwell, delay=round_to_raster(adc_delay, system.rf_raster_time), system=system)

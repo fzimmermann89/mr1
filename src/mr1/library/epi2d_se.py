@@ -10,7 +10,8 @@ import mr1.seq as pp
 from mr1.library.parts.epi import epi_navigator, epi_noise_scan, epi_readout
 from mr1.library.parts.pulses import slice_selective_pulse
 from mr1.library.parts.system import SYSTEM
-from mr1.library.parts.timing import fill_delay, round_to_raster, wait
+from mr1.library.parts.timing import fill_delay, wait
+from mr1.seq.system import round_to_raster
 
 
 def epi2d_se(

@@ -20,7 +20,7 @@ import torch
 from mr2.data import Rotation
 from typing_extensions import Self
 
-from mr1.seq.system import ceil_raster
+from mr1.seq.system import round_to_raster
 
 Scalar = float | torch.Tensor
 """A number or a 0-d tensor."""
@@ -231,7 +231,7 @@ class RF(Event):
         """Duration of the pulse shape [s]; explicit times end on the RF raster, as in Pulseq."""
         if self.time is None:
             return torch.tensor(len(self.signal) * self.raster_time, dtype=torch.float64, device=self.signal.device)
-        duration = ceil_raster(float(self.time[-1].detach()), self.raster_time)
+        duration = round_to_raster(float(self.time[-1].detach()), self.raster_time, 'ceil')
         return torch.tensor(duration, dtype=torch.float64, device=self.time.device)
 
     @property

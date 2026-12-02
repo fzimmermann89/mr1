@@ -14,7 +14,8 @@ import torch
 import mr1.seq as pp
 from mr1.library.parts.pulses import slice_selective_pulse
 from mr1.library.parts.sampling import variable_density_spiral
-from mr1.library.parts.timing import echo_time, fill_delay, readout_flat_time, round_to_raster, wait
+from mr1.library.parts.timing import echo_time, fill_delay, readout_flat_time, wait
+from mr1.seq.system import round_to_raster
 
 
 def noise_scan(adc: pp.ADC, system: pp.Opts, partition_label: str = 'SLC') -> pp.Sequence:

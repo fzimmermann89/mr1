@@ -8,7 +8,8 @@ import math
 
 import mr1.seq as pp
 from mr1.library.parts.system import GYROMAGNETIC_RATIO
-from mr1.library.parts.timing import round_to_raster, wait
+from mr1.library.parts.timing import wait
+from mr1.seq.system import round_to_raster
 
 
 def _spoiler(system: pp.Opts, ramp_time: float, flat_time: float) -> pp.TrapezoidGradient:

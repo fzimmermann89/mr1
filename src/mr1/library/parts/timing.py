@@ -2,24 +2,14 @@
 """Times on the scanner rasters, delays that fill up to a TE or TR, and cardiac triggering."""
 
 import math
-from typing import Literal
 
 import torch
 
 import mr1.seq as pp
+from mr1.seq.system import round_to_raster
 
 Time = float | torch.Tensor
 """A time [s]: a number, or a 0-d tensor such as ``event.end`` or ``seq.duration``."""
-
-
-def round_to_raster(value: Time, raster: float, method: Literal['floor', 'round', 'ceil'] = 'round') -> float:
-    """Round a time to a raster."""
-    steps = float(value) / raster
-    if method == 'floor':
-        return raster * math.floor(steps)
-    if method == 'ceil':
-        return raster * math.ceil(steps)
-    return raster * round(steps)
 
 
 def fill_delay(target: float | None, minimum: Time, system: pp.Opts, name: str) -> float:

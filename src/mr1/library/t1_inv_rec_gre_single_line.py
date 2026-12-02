@@ -8,7 +8,8 @@ from mr1.library.parts.preparations import inversion_prep
 from mr1.library.parts.pulses import slice_selective_pulse
 from mr1.library.parts.readouts import line_readout
 from mr1.library.parts.system import SYSTEM
-from mr1.library.parts.timing import echo_time, fill_delay, round_to_raster, wait
+from mr1.library.parts.timing import echo_time, fill_delay, wait
+from mr1.seq.system import round_to_raster
 
 
 def t1_inv_rec_gre_single_line(

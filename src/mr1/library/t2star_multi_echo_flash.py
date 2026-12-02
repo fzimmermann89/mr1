@@ -8,8 +8,8 @@ from mr1.library.parts.pulses import rf_spoiling_phases, slice_selective_pulse
 from mr1.library.parts.readouts import echo_train, multi_echo_readout, noise_scan
 from mr1.library.parts.sampling import cartesian_phase_encoding
 from mr1.library.parts.system import SYSTEM
-from mr1.library.parts.timing import cardiac_trigger, echo_time, fill_delay, round_to_raster, wait
-from mr1.seq.system import ceil_raster
+from mr1.library.parts.timing import cardiac_trigger, echo_time, fill_delay, wait
+from mr1.seq.system import round_to_raster
 
 
 def t2star_multi_echo_flash(
@@ -104,7 +104,7 @@ def t2star_multi_echo_flash(
     min_te, min_tr = echo_time(repetition(0), readout.n_pre_echo), float(repetition(0).duration)
     te_delay = fill_delay(te, min_te, system, 'TE')
     tr_delay = fill_delay(tr, min_tr + te_delay, system, 'TR')
-    min_cardiac_trigger_delay = ceil_raster(min_cardiac_trigger_delay, system.block_duration_raster)
+    min_cardiac_trigger_delay = round_to_raster(min_cardiac_trigger_delay, system.block_duration_raster, 'ceil')
     soft_delay = pp.make_soft_delay(
         'trig_delay', offset=-min_cardiac_trigger_delay, factor=1.0, default_duration=0.4 - min_cardiac_trigger_delay
     )

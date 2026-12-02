@@ -12,8 +12,8 @@ from mr1.library.parts.pulses import slice_selective_pulse
 from mr1.library.parts.readouts import multi_echo_readout, noise_scan
 from mr1.library.parts.sampling import cartesian_phase_encoding
 from mr1.library.parts.system import SYSTEM
-from mr1.library.parts.timing import cardiac_trigger, echo_time, fill_delay, round_to_raster, wait
-from mr1.seq.system import ceil_raster
+from mr1.library.parts.timing import cardiac_trigger, echo_time, fill_delay, wait
+from mr1.seq.system import round_to_raster
 
 
 def t1_molli_bssfp(
@@ -70,7 +70,7 @@ def t1_molli_bssfp(
         raise ValueError('The partial echo factor must be in [0.5, 1].')
     oversampling = 2
     # the longest TI and about the inversion pulse, on the block raster
-    min_cardiac_trigger_delay = ceil_raster(max(inversion_times) + 0.02, system.block_duration_raster)
+    min_cardiac_trigger_delay = round_to_raster(max(inversion_times) + 0.02, system.block_duration_raster, 'ceil')
     inversion, time_since_inversion = inversion_prep(system, rf_duration=12e-3)
     rf, gz, gzr = slice_selective_pulse(system, math.radians(35), slice_thickness, duration=0.5e-3, time_bw_product=1.5)
     pre_duration = 0.72e-3

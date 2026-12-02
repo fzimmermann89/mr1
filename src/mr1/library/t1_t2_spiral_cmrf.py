@@ -13,8 +13,8 @@ from mr1.library.parts.preparations import inversion_prep, t2_prep
 from mr1.library.parts.pulses import slice_selective_pulse
 from mr1.library.parts.readouts import noise_scan, spiral_readout
 from mr1.library.parts.system import SYSTEM
-from mr1.library.parts.timing import cardiac_trigger, round_to_raster
-from mr1.seq.system import ceil_raster
+from mr1.library.parts.timing import cardiac_trigger
+from mr1.seq.system import round_to_raster
 
 
 def t1_t2_spiral_cmrf(
@@ -61,7 +61,7 @@ def t1_t2_spiral_cmrf(
     )
     n_shots_per_heartbeat = flip_angles.size // n_heartbeats
     # the longest T2 preparation and its spoiler, on the block raster
-    min_cardiac_trigger_delay = ceil_raster(max(t2_prep_echo_times) + 0.05, system.block_duration_raster)
+    min_cardiac_trigger_delay = round_to_raster(max(t2_prep_echo_times) + 0.05, system.block_duration_raster, 'ceil')
 
     # 180°, scaled to the flip angle of each shot
     rf, gz, gzr = slice_selective_pulse(system, math.pi, slice_thickness, duration=0.8e-3, time_bw_product=8)

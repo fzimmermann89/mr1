@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Literal, overload
+
+import torch
 
 GAMMA = 42.576e6
 """Gyromagnetic ratio of hydrogen [Hz/T]."""
@@ -15,6 +18,9 @@ RASTERS = {
     'BlockDurationRaster': 'block_duration_raster',
 }
 """Pulseq raster definitions mapped to `Opts` attribute names."""
+
+RoundingMethod = Literal['round', 'ceil', 'floor']
+"""How `round_to_raster` rounds."""
 
 
 def _to_hz(value: float, unit: str, gamma: float, slew: bool) -> float:
@@ -28,9 +34,58 @@ def _to_hz(value: float, unit: str, gamma: float, slew: bool) -> float:
     return value * factors[unit]
 
 
-def ceil_raster(value: float, raster: float) -> float:
-    """Round a time up to the raster, allowing for rounding errors."""
-    return math.ceil(value / raster - 1e-9) * raster
+_RASTER_TOLERANCE = 1e-9
+"""Tolerance in raster steps for ``'ceil'`` and ``'floor'``, so that rounding errors do not add a step."""
+
+
+@overload
+def round_to_raster(value: float, raster: float | None, method: RoundingMethod = 'round') -> float: ...
+@overload
+def round_to_raster(value: torch.Tensor, raster: float | None, method: RoundingMethod = 'round') -> torch.Tensor: ...
+def round_to_raster(
+    value: float | torch.Tensor, raster: float | None, method: RoundingMethod = 'round'
+) -> float | torch.Tensor:
+    """Round a time to a raster, with a straight-through gradient for tensors.
+
+    A tensor is rounded in float64, and its gradient passes through the rounding unchanged:
+    ``value + (rounded - value).detach()``. ``'ceil'`` and ``'floor'`` allow for rounding errors of
+    1e-9 raster steps.
+
+    Parameters
+    ----------
+    value
+        Time [s], a number or a tensor.
+    raster
+        Raster [s]; None: continuous, the value is returned unchanged.
+    method
+        ``'round'`` to the nearest step, ``'ceil'`` up or ``'floor'`` down.
+
+    Returns
+    -------
+        The time on the raster: a float for a number, a float64 tensor for a tensor.
+    """
+    if method not in ('round', 'ceil', 'floor'):
+        raise ValueError(f"The rounding method is 'round', 'ceil' or 'floor', got {method!r}")
+    if not isinstance(value, torch.Tensor):
+        if raster is None:
+            return float(value)
+        steps = float(value) / raster
+        if method == 'ceil':
+            return math.ceil(steps - _RASTER_TOLERANCE) * raster
+        if method == 'floor':
+            return math.floor(steps + _RASTER_TOLERANCE) * raster
+        return round(steps) * raster
+    value = value.to(torch.float64)
+    if raster is None:
+        return value
+    steps = value.detach() / raster
+    if method == 'ceil':
+        steps = torch.ceil(steps - _RASTER_TOLERANCE)
+    elif method == 'floor':
+        steps = torch.floor(steps + _RASTER_TOLERANCE)
+    else:
+        steps = torch.round(steps)
+    return value + (steps * raster - value).detach()
 
 
 @dataclass(init=False, frozen=True)

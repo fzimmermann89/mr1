@@ -28,7 +28,7 @@ from mr1.seq.events import (
     Trigger,
     as_float64,
 )
-from mr1.seq.system import Opts, ceil_raster
+from mr1.seq.system import Opts, round_to_raster
 
 
 def _shortest_for_area(area: float, max_slew: float, max_grad: float, raster: float) -> tuple[float, float, float]:
@@ -129,7 +129,7 @@ def make_trapezoid(
             raise ValueError(f'{name} must be finite and nonnegative')
 
     def shortest_ramp(amplitude: Scalar) -> float:
-        return max(ceil_raster(abs(float(as_float64(amplitude).detach())) / max_slew, raster), raster)
+        return max(round_to_raster(abs(float(as_float64(amplitude).detach())) / max_slew, raster, 'ceil'), raster)
 
     given = rise_time if fall_time is None else fall_time  # one ramp time gives both
     ramps: tuple[float, float] | None = None
