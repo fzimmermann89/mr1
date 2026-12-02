@@ -94,6 +94,11 @@ def as_float64(value: Scalar) -> torch.Tensor:
     )
 
 
+def to_float(value: Scalar) -> float:
+    """Get a number from a number or a 0-d tensor, without its gradient."""
+    return float(value.detach()) if isinstance(value, torch.Tensor) else float(value)
+
+
 def peak_center(signal: torch.Tensor, times: torch.Tensor) -> torch.Tensor:
     """Get the middle between the first and last sample at the peak magnitude, as ``pypulseq.calc_rf_center``."""
     magnitude = signal.detach().abs()
@@ -488,7 +493,7 @@ class ArbitraryGradient(Event):
         The waveform itself if it is already sampled there; otherwise the piecewise-linear waveform at
         the step centers (as ``pypulseq.points_to_waveform``).
         """
-        if self.time is None and not self.oversampled and math.isclose(float(self.dwell), raster):
+        if self.time is None and not self.oversampled and math.isclose(float(self.dwell.detach()), raster):
             return self.waveform
         steps = round(float(self.duration.detach()) / raster)
         centers = (torch.arange(steps, dtype=torch.float64, device=self.waveform.device) + 0.5) * raster

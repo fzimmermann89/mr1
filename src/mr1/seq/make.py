@@ -1,7 +1,8 @@
 """Event constructors with the names and arguments of pypulseq's, returning mr1's event classes.
 
-Timing (rasters, ramp times) is computed in Python floats; amplitudes and shapes are tensors computed
-from the arguments, so a tensor flip angle or area stays differentiable.
+Times, amplitudes and shapes are tensors computed from the arguments, so tensor arguments (times, areas,
+flip angles) stay differentiable. Rounding to a raster passes gradients straight through
+(`mr1.seq.system.round_to_raster`); only counts (samples, raster steps) are numbers.
 """
 
 from __future__ import annotations
@@ -31,13 +32,36 @@ from mr1.seq.events import (
 from mr1.seq.system import Opts, round_to_raster
 
 
-def _shortest_for_area(area: float, max_slew: float, max_grad: float, raster: float) -> tuple[float, float, float]:
+def _time(value: Scalar, name: str, *, positive: bool = False) -> torch.Tensor:
+    """Get a time as a float64 tensor, checking that it is finite and nonnegative (or positive)."""
+    time = as_float64(value)
+    number = float(time.detach())
+    if not (math.isfinite(number) and (number > 0 if positive else number >= 0)):
+        raise ValueError(f'{name} must be finite and {"positive" if positive else "nonnegative"}')
+    return time
+
+
+def _ramp(change: torch.Tensor, max_slew: float, raster: float | None) -> torch.Tensor:
+    """Get the shortest ramp for an amplitude change [Hz/m]: on the raster, at least one raster step."""
+    shortest = torch.zeros_like(change) if math.isinf(max_slew) else change.abs() / max_slew
+    return torch.clamp_min(round_to_raster(shortest, raster, 'ceil'), raster or 0.0)
+
+
+def _shortest_for_area(
+    area: torch.Tensor, max_slew: float, max_grad: float, raster: float | None
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Rise, flat and fall time of the shortest trapezoid with this area."""
-    rise = max(math.ceil(math.sqrt(abs(area) / max_slew) / raster) * raster, raster)
+    size = area.abs()
+    if math.isinf(max_slew):
+        shortest = torch.zeros_like(size)
+    else:  # the square root at 0 has no derivative: take it of 1 there
+        nonzero = size > 0
+        shortest = torch.where(nonzero, torch.sqrt(torch.where(nonzero, size, 1.0) / max_slew), 0.0)
+    rise = torch.clamp_min(round_to_raster(shortest, raster, 'ceil'), raster or 0.0)
     effective = rise
-    if abs(area / rise) > max_grad + EPS:
-        effective = math.ceil(abs(area) / max_grad / raster) * raster
-        rise = max(math.ceil(abs(area / effective) / max_slew / raster) * raster, raster)
+    if not float(size.detach()) <= (max_grad + EPS) * float(rise.detach()):
+        effective = round_to_raster(size / max_grad, raster, 'ceil')
+        rise = _ramp(size / effective, max_slew, raster)
     return rise, effective - rise, rise
 
 
@@ -111,28 +135,24 @@ def make_trapezoid(
     system
         System limits.
     """
-    delay = float(delay)
-    duration = None if duration is None else float(duration)
-    fall_time = None if fall_time is None else float(fall_time)
-    flat_time = None if flat_time is None else float(flat_time)
-    rise_time = None if rise_time is None else float(rise_time)
+    delay = _time(delay, 'The delay')
+    duration = None if duration is None else _time(duration, 'The duration', positive=True)
+    rise_time = None if rise_time is None else _time(rise_time, 'rise_time')
+    fall_time = None if fall_time is None else _time(fall_time, 'fall_time')
+    flat_time = None if flat_time is None else _time(flat_time, 'flat_time')
     system = system or Opts()
     max_grad = system.max_grad if max_grad is None else max_grad
     max_slew = system.max_slew if max_slew is None else max_slew
     raster = system.grad_raster_time
-    if not (math.isfinite(delay) and delay >= 0):
-        raise ValueError('The delay must be finite and nonnegative')
-    if duration is not None and not (math.isfinite(duration) and duration > 0):
-        raise ValueError('The duration must be finite and positive')
-    for name, value in (('rise_time', rise_time), ('fall_time', fall_time), ('flat_time', flat_time)):
-        if value is not None and not (math.isfinite(value) and value >= 0):
-            raise ValueError(f'{name} must be finite and nonnegative')
 
-    def shortest_ramp(amplitude: Scalar) -> float:
-        return max(round_to_raster(abs(float(as_float64(amplitude).detach())) / max_slew, raster, 'ceil'), raster)
+    def shortest_ramp(amplitude: torch.Tensor) -> torch.Tensor:
+        return _ramp(amplitude, max_slew, raster)
+
+    def number(time: torch.Tensor) -> float:
+        return float(time.detach())
 
     given = rise_time if fall_time is None else fall_time  # one ramp time gives both
-    ramps: tuple[float, float] | None = None
+    ramps: tuple[torch.Tensor, torch.Tensor] | None = None
     if given is not None:
         ramps = (given if rise_time is None else rise_time, given)
     if duration is not None and flat_time is not None:
@@ -142,34 +162,34 @@ def make_trapezoid(
     if flat_time is not None and flat_area is None and amplitude is None and (ramps is None or area is None):
         raise ValueError('With flat_time, give flat_area, amplitude, or rise_time and area')
 
-    flat: float
+    flat: torch.Tensor
     if area is not None:
-        area_value = float(as_float64(area).detach())
+        area_t = as_float64(area)
         if duration is not None:
             if ramps is None:
-                rise, shortest_flat, fall = _shortest_for_area(area_value, max_slew, max_grad, raster)
-                if duration < rise + shortest_flat + fall - EPS:
-                    minimum = round((rise + shortest_flat + fall) * 1e6)
+                rise, shortest_flat, fall = _shortest_for_area(area_t, max_slew, max_grad, raster)
+                if number(duration) < number(rise + shortest_flat + fall) - EPS:
+                    minimum = round(number(rise + shortest_flat + fall) * 1e6)
                     raise ValueError(f'The area is too large for this duration; the minimum duration is {minimum} us')
                 ramps = (rise, fall)
-            elif duration < sum(ramps) - EPS:
+            elif number(duration) < number(ramps[0] + ramps[1]) - EPS:
                 raise ValueError('The duration is too short for the rise and fall times')
-            flat = max(duration - sum(ramps), 0.0)
+            flat = torch.clamp_min(duration - ramps[0] - ramps[1], 0.0)
         elif flat_time is not None and ramps is not None:
             flat = flat_time
         else:
             if ramps is not None:
                 warn('The rise and fall times are ignored for the shortest trapezoid of an area')
-            rise, flat, fall = _shortest_for_area(area_value, max_slew, max_grad, raster)
+            rise, flat, fall = _shortest_for_area(area_t, max_slew, max_grad, raster)
             ramps = (rise, fall)
-        effective = flat + sum(ramps) / 2
-        if not effective > 0:
+        effective = flat + (ramps[0] + ramps[1]) / 2
+        if not number(effective) > 0:
             raise ValueError('The trapezoid must have positive effective duration')
-        peak_amplitude = as_float64(area) / effective
+        peak_amplitude = area_t / effective
     elif flat_area is not None:
         if flat_time is None:
             raise ValueError('With flat_area, give flat_time (not duration)')
-        if not flat_time > 0:
+        if not number(flat_time) > 0:
             raise ValueError('With flat_area, flat_time must be positive')
         flat = flat_time
         peak_amplitude = as_float64(flat_area) / flat
@@ -180,9 +200,9 @@ def make_trapezoid(
             ramp = shortest_ramp(peak_amplitude)
             ramps = (ramp, ramp)
         if duration is not None:
-            if duration < sum(ramps) - EPS:
+            if number(duration) < number(ramps[0] + ramps[1]) - EPS:
                 raise ValueError('The duration is too short for the rise and fall times')
-            flat = max(duration - sum(ramps), 0.0)
+            flat = torch.clamp_min(duration - ramps[0] - ramps[1], 0.0)
         elif flat_time is not None:
             flat = flat_time
         else:
@@ -191,14 +211,7 @@ def make_trapezoid(
     if ramps is None:
         ramp = shortest_ramp(peak_amplitude)
         ramps = (ramp, ramp)
-    grad = TrapezoidGradient(
-        peak_amplitude,
-        as_float64(ramps[0]),
-        as_float64(flat),
-        as_float64(ramps[1]),
-        delay=as_float64(delay),
-        channel=channel,
-    )
+    grad = TrapezoidGradient(peak_amplitude, ramps[0], flat, ramps[1], delay=delay, channel=channel)
     check_gradient_limits(grad, system, max_grad, max_slew, 'make_trapezoid')
     return grad
 
@@ -234,8 +247,8 @@ def make_arbitrary_grad(
     oversampling
         Samples at every half raster step.
     """
-    delay = float(delay)
-    if not delay >= 0:
+    delay = as_float64(delay)
+    if not float(delay.detach()) >= 0:
         raise ValueError('The delay must be nonnegative')
     system = system or Opts()
     wave = torch.as_tensor(waveform, dtype=torch.float64).flatten()
@@ -257,7 +270,7 @@ def make_arbitrary_grad(
         last_value,
         oversampled=oversampling,
         dwell=as_float64(system.grad_raster_time / 2 if oversampling else system.grad_raster_time),
-        delay=as_float64(delay),
+        delay=delay,
         channel=channel,
     )
     check_gradient_limits(grad, system, max_grad, max_slew, 'make_arbitrary_grad')
@@ -294,18 +307,19 @@ def make_extended_trapezoid(
     corners = torch.as_tensor(times, dtype=torch.float64).flatten()
     if len(values) != len(corners) or len(corners) < 2:
         raise ValueError('An extended trapezoid needs matching amplitudes and times, at least two of each')
-    if bool((corners.diff() <= 0).any()) or float(corners[0]) < 0:
+    fixed = corners.detach()
+    if bool((fixed.diff() <= 0).any()) or float(fixed[0]) < 0:
         raise ValueError('The times must be nonnegative and increasing')
-    if bool(((corners / raster).round() * raster - corners).abs().max() > EPS):
+    if raster is not None and bool(((fixed / raster).round() * raster - fixed).abs().max() > EPS):
         raise ValueError('All times must lie on the gradient raster')
-    delay = round(float(corners[0]) / raster) * raster
+    delay = round_to_raster(corners[0], raster)
     grad = ArbitraryGradient(
         values,
         values[0],
         values[-1],
         time=corners - delay,
-        dwell=as_float64(raster),
-        delay=as_float64(delay),
+        dwell=as_float64(raster or 0.0),
+        delay=delay,
         channel=channel,
     )
     check_gradient_limits(grad, system, max_grad, max_slew, 'make_extended_trapezoid')
@@ -347,11 +361,14 @@ def make_extended_trapezoid_area(
     area_t, first_t, last_t = as_float64(area), as_float64(first), as_float64(last)
     area_val = float(area_t.detach())
     grad_start, grad_end = float(first_t.detach()), float(last_t.detach())  # the search runs on numbers
-    duration = None if duration is None else float(as_float64(duration).detach())
+    duration_t = None if duration is None else as_float64(duration)
+    duration = None if duration_t is None else float(duration_t.detach())
     system = system or Opts()
     max_grad = system.max_grad if max_grad is None else max_grad
     max_slew = system.max_slew if max_slew is None else max_slew
-    raster = system.grad_raster_time
+    if system.grad_raster_time is None:
+        raise ValueError('make_extended_trapezoid_area searches whole gradient raster steps and needs a raster')
+    raster: float = system.grad_raster_time
     if not all(math.isfinite(v) for v in (area_val, grad_start, grad_end)):
         raise ValueError('area, first and last must be finite')
     if abs(grad_start) > max_grad + EPS or abs(grad_end) > max_grad + EPS:
@@ -416,13 +433,19 @@ def make_extended_trapezoid_area(
             raise ValueError(f'No extended trapezoid of area {area_val} fits the duration {duration}')
     assert solution is not None
     up, flat, down, _ = solution
-    amplitude_t = -(up * raster * first_t + down * raster * last_t - 2 * area_t) / ((up + 2 * flat + down) * raster)
+    # The step: the raster, or with a duration the rounded duration over the steps, so it follows the duration.
+    step = as_float64(raster)
+    if duration_t is not None:  # exactly the raster, with the derivative of the duration over the steps
+        follows = round_to_raster(duration_t, raster, 'ceil') / (up + flat + down)
+        step = step + (follows - follows.detach())
+    amplitude_t = -(up * step * first_t + down * step * last_t - 2 * area_t) / ((up + 2 * flat + down) * step)
     device = amplitude_t.device
+    step = step.to(device)
     if flat > 0:
-        times = torch.tensor([0, up, up + flat, up + flat + down], dtype=torch.float64, device=device) * raster
+        times = torch.tensor([0, up, up + flat, up + flat + down], dtype=torch.float64, device=device) * step
         amplitudes = torch.stack((first_t.to(device), amplitude_t, amplitude_t, last_t.to(device)))
     else:
-        times = torch.tensor([0, up, up + down], dtype=torch.float64, device=device) * raster
+        times = torch.tensor([0, up, up + down], dtype=torch.float64, device=device) * step
         amplitudes = torch.stack((first_t.to(device), amplitude_t, last_t.to(device)))
     reached = float(torch.trapezoid(amplitudes.detach(), times.detach()))  # exact on the corners
     if abs(reached - area_val) > 1e-6 * max(abs(area_val), 1.0):
@@ -432,13 +455,13 @@ def make_extended_trapezoid_area(
 
 def raise_delay_to_dead_time(event: RF | ADC) -> None:
     """Raise the delay of an RF pulse or ADC to its dead time with a warning, as pypulseq does."""
-    if float(event.delay) < float(event.dead_time):
+    if float(event.delay.detach()) < float(event.dead_time.detach()):
         name = 'RF' if isinstance(event, RF) else 'ADC'
         warn(
-            f'{name} delay {float(event.delay) * 1e6:.2f} us is less than the dead time '
-            f'{float(event.dead_time) * 1e6:.0f} us; the delay was increased to the dead time'
+            f'{name} delay {float(event.delay.detach()) * 1e6:.2f} us is less than the dead time '
+            f'{float(event.dead_time.detach()) * 1e6:.0f} us; the delay was increased to the dead time'
         )
-        event.delay = event.dead_time
+        event.delay = torch.maximum(event.delay, event.dead_time.to(event.delay.device))
 
 
 def make_adc(
@@ -471,26 +494,25 @@ def make_adc(
     phase_modulation
         Additional phase of each sample [rad].
     """
-    delay = float(delay)
-    if not delay >= 0:
+    delay = as_float64(delay)
+    if not float(delay.detach()) >= 0:
         raise ValueError('The delay must be nonnegative')
-    duration = None if duration is None else float(duration)
-    dwell = None if dwell is None else float(dwell)
     system = system or Opts()
     if isinstance(num_samples, bool) or int(num_samples) != num_samples or num_samples <= 0:
         raise ValueError('num_samples must be a positive integer')
     if duration is not None and dwell is None:
-        dwell = duration / num_samples
+        dwell = as_float64(duration) / num_samples
     elif dwell is None or duration is not None:
         raise ValueError('Give either dwell or duration')
-    if not 0 < dwell < math.inf:
+    dwell = as_float64(dwell)
+    if not 0 < float(dwell.detach()) < math.inf:
         raise ValueError('The dwell time and duration must be finite and positive')
     if phase_modulation is not None and len(phase_modulation) != num_samples:
         raise ValueError('The phase modulation needs one value per sample')
     adc = ADC(
         num_samples=int(num_samples),
-        dwell=as_float64(dwell),
-        delay=as_float64(delay),
+        dwell=dwell,
+        delay=delay,
         dead_time=as_float64(system.adc_dead_time),
         freq_offset=as_float64(freq_offset),
         phase_offset=as_float64(phase_offset),
@@ -542,14 +564,16 @@ def make_trigger(
     system
         System limits.
     """
-    delay = float(delay)
-    if not delay >= 0:
+    delay = as_float64(delay)
+    if not float(delay.detach()) >= 0:
         raise ValueError('The delay must be nonnegative')
-    duration = None if duration is None else float(duration)
     kind: Literal['input', 'output'] = 'input' if channel in TRIGGER_CHANNELS['input'] else 'output'
-    raster = (system or Opts()).grad_raster_time
-    duration = (raster if kind == 'input' else 4e-3) if duration is None else max(duration, raster)
-    return Trigger(channel, delay=as_float64(delay), duration=as_float64(duration), kind=kind)
+    raster = (system or Opts()).grad_raster_time or 0.0
+    if duration is None:
+        duration = as_float64(raster if kind == 'input' else 4e-3)
+    else:
+        duration = torch.clamp_min(as_float64(duration), raster)
+    return Trigger(channel, delay=delay, duration=duration, kind=kind)
 
 
 def make_soft_delay(

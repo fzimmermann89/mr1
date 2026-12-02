@@ -18,7 +18,7 @@ import numpy as np
 import torch
 
 from mr1.seq.analysis import effective_system, soft_delay_numbers
-from mr1.seq.events import ADC, RF, TRIGGER_CHANNELS, ArbitraryGradient, TrapezoidGradient
+from mr1.seq.events import ADC, RF, TRIGGER_CHANNELS, ArbitraryGradient, TrapezoidGradient, to_float
 from mr1.seq.pulseq.format import EXTENSIONS, RASTERS, USE_LETTERS
 from mr1.seq.pulseq.shapes import compress
 from mr1.seq.rotation import rotation_to_quaternion
@@ -35,18 +35,18 @@ def _number(value: float) -> str:
 
 def _microseconds(value: torch.Tensor | float, what: str) -> int:
     """Time in integer microseconds, as the file stores delays and trapezoid times."""
-    us = float(value) * 1e6
+    us = to_float(value) * 1e6
     if abs(us - round(us)) > 1e-3:
-        raise ValueError(f'{what} {float(value)} s is not a whole number of microseconds')
+        raise ValueError(f'{what} {to_float(value)} s is not a whole number of microseconds')
     return round(us)
 
 
 def _integer(value: torch.Tensor | float, what: str) -> int:
     """Get a number that the file stores as an integer."""
-    number = float(value)
-    if abs(number - round(number)) > 1e-6:
-        raise ValueError(f'{what} {number} is not an integer')
-    return round(number)
+    exact = to_float(value)
+    if abs(exact - round(exact)) > 1e-6:
+        raise ValueError(f'{what} {exact} is not an integer')
+    return round(exact)
 
 
 class _Writer:
@@ -54,12 +54,12 @@ class _Writer:
         self.blocks = seq.blocks
         self.definitions: dict[str, Any] = dict(seq.definitions)
         if 'TotalDuration' in self.definitions:  # e.g. from a read file: the duration that is written
-            self.definitions['TotalDuration'] = float(seq.duration)
+            self.definitions['TotalDuration'] = to_float(seq.duration)
         system = effective_system(seq)
         for name, attribute in RASTERS.items():
-            self.definitions[name] = float(getattr(system, attribute))
+            self.definitions[name] = to_float(getattr(system, attribute))
         self.grad_raster, self.rf_raster, self.adc_raster, self.block_raster = (
-            float(self.definitions[name]) for name in RASTERS
+            to_float(self.definitions[name]) for name in RASTERS
         )
         self.shapes: dict[tuple, int] = {}
         self.shape_ids: dict[bytes, int] = {}  # by sample values
@@ -85,19 +85,19 @@ class _Writer:
         if id(rf) in self.event_ids:
             return self.event_ids[id(rf)]
         signal = rf.signal.detach().cpu().to(torch.complex128)
-        amplitude = float(signal.abs().max())
+        amplitude = to_float(signal.abs().max())
         magnitude_id = self.shape(signal.abs() / amplitude if amplitude else signal.abs())
         phase_id = self.shape(torch.remainder(signal.angle() / (2 * math.pi), 1.0))
         if rf.time is not None:
             time_id = self.shape(rf.time.detach().cpu() / self.rf_raster)
-        elif math.isclose(float(rf.dwell), self.rf_raster):
+        elif math.isclose(to_float(rf.dwell), self.rf_raster):
             time_id = 0
         else:  # samples every dwell, each held for one dwell: explicit times at the centers
             time_id = self.shape(rf.sample_times.detach().cpu() / self.rf_raster)
         row = (
-            _number(amplitude), magnitude_id, phase_id, time_id, _number(float(rf.center) * 1e6),
-            _microseconds(rf.delay, 'The RF delay'), _number(float(rf.freq_ppm)), _number(float(rf.phase_ppm)),
-            _number(float(rf.freq_offset)), _number(float(rf.phase_offset)), _LETTERS[rf.use],
+            _number(amplitude), magnitude_id, phase_id, time_id, _number(to_float(rf.center) * 1e6),
+            _microseconds(rf.delay, 'The RF delay'), _number(to_float(rf.freq_ppm)), _number(to_float(rf.phase_ppm)),
+            _number(to_float(rf.freq_offset)), _number(to_float(rf.phase_offset)), _LETTERS[rf.use],
         )  # fmt: skip
         self.event_ids[id(rf)] = self.rf.setdefault(row, len(self.rf) + 1)
         return self.event_ids[id(rf)]
@@ -109,22 +109,24 @@ class _Writer:
             times = (grad.rise_time, grad.flat_time, grad.fall_time, grad.delay)
             row: tuple = (
                 't',
-                _number(float(grad.amplitude)),
+                _number(to_float(grad.amplitude)),
                 *(_microseconds(t, 'A trapezoid time') for t in times),
             )
         else:
             waveform = grad.waveform.detach().cpu().to(torch.float64)
-            amplitude = float(waveform.abs().max())
+            amplitude = to_float(waveform.abs().max())
             shape_id = self.shape(waveform / amplitude if amplitude else waveform)
             if grad.time is not None:
                 time_id = self.shape(grad.time.detach().cpu() / self.grad_raster)
-            elif math.isclose(float(grad.dwell) * (2 if grad.oversampled else 1), self.grad_raster):
+            elif math.isclose(to_float(grad.dwell) * (2 if grad.oversampled else 1), self.grad_raster):
                 time_id = -1 if grad.oversampled else 0
             else:
                 spacing = 'half the file raster' if grad.oversampled else 'the file raster'
-                raise ValueError(f'A gradient dwell of {float(grad.dwell)} s is not {spacing}; snap it to the raster')
+                raise ValueError(
+                    f'A gradient dwell of {to_float(grad.dwell)} s is not {spacing}; snap it to the raster'
+                )
             row = (
-                'g', _number(amplitude), _number(float(grad.first)), _number(float(grad.last)), shape_id, time_id,
+                'g', _number(amplitude), _number(to_float(grad.first)), _number(to_float(grad.last)), shape_id, time_id,
                 _microseconds(grad.delay, 'A gradient delay'),
             )  # fmt: skip
         self.event_ids[id(grad)] = self.gradients.setdefault(row, len(self.gradients) + 1)
@@ -135,10 +137,10 @@ class _Writer:
             return self.event_ids[id(adc)]
         modulation = adc.phase_modulation
         row = (
-            adc.num_samples, _integer(float(adc.dwell) * 1e9, 'The ADC dwell [ns]'),
+            adc.num_samples, _integer(to_float(adc.dwell) * 1e9, 'The ADC dwell [ns]'),
             _microseconds(adc.delay, 'The ADC delay'),
-            _number(float(adc.freq_ppm)), _number(float(adc.phase_ppm)), _number(float(adc.freq_offset)),
-            _number(float(adc.phase_offset)), self.shape(modulation) if modulation is not None else 0,
+            _number(to_float(adc.freq_ppm)), _number(to_float(adc.phase_ppm)), _number(to_float(adc.freq_offset)),
+            _number(to_float(adc.phase_offset)), self.shape(modulation) if modulation is not None else 0,
         )  # fmt: skip
         self.event_ids[id(adc)] = self.adc.setdefault(row, len(self.adc) + 1)
         return self.event_ids[id(adc)]
@@ -193,7 +195,7 @@ def _definition(value: object) -> str:
         value = np.asarray(value, dtype=np.float64).reshape(-1).tolist()
     if not isinstance(value, Iterable):
         raise TypeError(f'A definition is a string, a number or numbers, got {value!r}')
-    return ' '.join(v if isinstance(v, str) else _number(float(v)) for v in value)
+    return ' '.join(v if isinstance(v, str) else _number(to_float(v)) for v in value)
 
 
 def _section(comments: list[str], header: str, rows: Iterable[tuple[int, tuple]]) -> list[str]:

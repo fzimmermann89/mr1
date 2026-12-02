@@ -21,6 +21,10 @@ small, local edit.
   `Block(gx=g, min_duration=t)`; `add_block(..., min_duration=t)` is the same. `block.duration` follows the
   current events, so a block grows when an event gets longer. A file's block durations are read as minimum
   durations; a file whose events do not fit its blocks is refused.
+- **Differentiable times.** The makers keep tensor arguments as tensors: times, areas and flip angles,
+  e.g. `make_trapezoid('x', area=a, duration=d)` or `make_sinc_pulse(..., duration=d)`. Rounding to a raster
+  (`mr1.seq.round_to_raster`, shortest ramps, slice-select delays) passes gradients straight through; only
+  counts such as the number of samples stay numbers, and the sample spacing of a pulse follows its duration.
 - **Sample spacing.** RF pulses and arbitrary gradients keep their sample spacing as `dwell`, a tensor
   independent of the rasters, so `n · dwell` is a differentiable duration; an oversampled gradient's dwell is
   half the gradient raster. An RF pulse at explicit times (`rf.time`) ends at its last sample, not on the

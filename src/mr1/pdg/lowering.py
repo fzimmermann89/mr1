@@ -181,7 +181,7 @@ def _rf_shapes(
     for rf in rfs:
         if rf.explicit:
             assert rf.time is not None
-            dwell = float(rf.dwell)
+            dwell = float(rf.dwell.detach())
             steps = rf.time.detach().diff().tolist()
             cells = tuple(max(1, round(step / dwell)) if step > 0 else 0 for step in steps)
             if not any(cells):  # all samples at one time: one cell of zero length
@@ -189,7 +189,7 @@ def _rf_shapes(
             grid = ('times', id(rf.time)) if rf.time.requires_grad else tuple(rf.time.tolist())
             key: tuple = ('explicit', cells, grid)
         else:
-            dwell_key = ('dwell', id(rf.dwell)) if rf.dwell.requires_grad else float(rf.dwell)
+            dwell_key = ('dwell', id(rf.dwell)) if rf.dwell.requires_grad else float(rf.dwell.detach())
             key = ('dwell', dwell_key, len(rf.signal))
         groups.setdefault(key, []).append(rf)
     shapes = {}

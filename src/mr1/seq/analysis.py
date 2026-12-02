@@ -24,6 +24,7 @@ from mr1.seq.events import (
     interp,
     pulse_role,
     rf_integrals,
+    to_float,
 )
 from mr1.seq.system import Opts
 from mr1.seq.timing import Timing
@@ -61,10 +62,10 @@ def effective_system(seq: Sequence) -> Opts:
         return seq.system
     defaults, definitions = Opts(), seq.definitions
     return Opts(
-        grad_raster_time=float(definitions.get('GradientRasterTime', defaults.grad_raster_time)),
-        rf_raster_time=float(definitions.get('RadiofrequencyRasterTime', defaults.rf_raster_time)),
-        adc_raster_time=float(definitions.get('AdcRasterTime', defaults.adc_raster_time)),
-        block_duration_raster=float(definitions.get('BlockDurationRaster', defaults.block_duration_raster)),
+        grad_raster_time=to_float(definitions.get('GradientRasterTime', defaults.grad_raster_time)),
+        rf_raster_time=to_float(definitions.get('RadiofrequencyRasterTime', defaults.rf_raster_time)),
+        adc_raster_time=to_float(definitions.get('AdcRasterTime', defaults.adc_raster_time)),
+        block_duration_raster=to_float(definitions.get('BlockDurationRaster', defaults.block_duration_raster)),
     )
 
 
@@ -126,19 +127,19 @@ def check_timing(seq: Sequence) -> list[Issue]:
 
     soft_defaults: dict[str, float] = {}
     for i, block in enumerate(seq.blocks):
-        duration = float(block.duration)
+        duration = to_float(block.duration)
         nonnegative(i, 'block', 'duration', duration)
         raster(i, 'block', 'duration', duration, system.block_duration_raster, 'block duration raster')
         if block.min_duration is not None:
-            nonnegative(i, 'block', 'min_duration', float(block.min_duration))
+            nonnegative(i, 'block', 'min_duration', to_float(block.min_duration))
         if (rf := block.rf) is not None:
-            nonnegative(i, 'rf', 'delay', float(rf.delay))
-            raster(i, 'rf', 'delay', float(rf.delay), system.rf_raster_time, 'RF raster')
-            raster(i, 'rf', 'duration', float(rf.duration), system.rf_raster_time, 'RF raster')
-            if float(rf.delay) < system.rf_dead_time - EPS:
-                message = f'delay {float(rf.delay) * 1e6:.3f} us < RF dead time {system.rf_dead_time * 1e6:.0f} us'
+            nonnegative(i, 'rf', 'delay', to_float(rf.delay))
+            raster(i, 'rf', 'delay', to_float(rf.delay), system.rf_raster_time, 'RF raster')
+            raster(i, 'rf', 'duration', to_float(rf.duration), system.rf_raster_time, 'RF raster')
+            if to_float(rf.delay) < system.rf_dead_time - EPS:
+                message = f'delay {to_float(rf.delay) * 1e6:.3f} us < RF dead time {system.rf_dead_time * 1e6:.0f} us'
                 errors.append(Issue(i, 'rf', 'delay', message))
-            end = float(rf.delay + rf.duration)
+            end = to_float(rf.delay + rf.duration)
             if end + system.rf_ringdown_time > duration + EPS:
                 message = (
                     f'the pulse ends at {end * 1e6:.3f} us, less than the RF ringdown time '
@@ -149,56 +150,58 @@ def check_timing(seq: Sequence) -> list[Issue]:
             grad = getattr(block, name)
             if grad is None:
                 continue
-            nonnegative(i, name, 'delay', float(grad.delay))
-            raster(i, name, 'delay', float(grad.delay), system.grad_raster_time, 'gradient raster')
+            nonnegative(i, name, 'delay', to_float(grad.delay))
+            raster(i, name, 'delay', to_float(grad.delay), system.grad_raster_time, 'gradient raster')
             if isinstance(grad, TrapezoidGradient):
                 for field in ('rise_time', 'flat_time', 'fall_time'):
-                    value = float(getattr(grad, field))
+                    value = to_float(getattr(grad, field))
                     nonnegative(i, name, field, value)
                     raster(i, name, field, value, system.grad_raster_time, 'gradient raster')
             elif isinstance(grad, ArbitraryGradient):
-                raster(i, name, 'duration', float(grad.duration), system.grad_raster_time, 'gradient raster')
+                raster(i, name, 'duration', to_float(grad.duration), system.grad_raster_time, 'gradient raster')
                 if grad.time is not None:
                     for t in grad.time.detach().tolist():
-                        nonnegative(i, name, 'time', float(t))
-                        raster(i, name, 'time', float(t), system.grad_raster_time, 'gradient raster')
-                elif not math.isclose(float(grad.dwell) * (2 if grad.oversampled else 1), system.grad_raster_time):
-                    message = f'dwell {float(grad.dwell) * 1e6:g} us, not on the gradient raster'
+                        nonnegative(i, name, 'time', to_float(t))
+                        raster(i, name, 'time', to_float(t), system.grad_raster_time, 'gradient raster')
+                elif not math.isclose(to_float(grad.dwell) * (2 if grad.oversampled else 1), system.grad_raster_time):
+                    message = f'dwell {to_float(grad.dwell) * 1e6:g} us, not on the gradient raster'
                     errors.append(Issue(i, name, 'dwell', f'{message} {system.grad_raster_time * 1e6:g} us'))
         if (adc := block.adc) is not None:
-            nonnegative(i, 'adc', 'delay', float(adc.delay))
-            raster(i, 'adc', 'delay', float(adc.delay), system.rf_raster_time, 'RF raster')
-            if float(adc.dwell) <= 0:
-                errors.append(Issue(i, 'adc', 'dwell', f'non-positive dwell {float(adc.dwell) * 1e6:.3f} us'))
+            nonnegative(i, 'adc', 'delay', to_float(adc.delay))
+            raster(i, 'adc', 'delay', to_float(adc.delay), system.rf_raster_time, 'RF raster')
+            if to_float(adc.dwell) <= 0:
+                errors.append(Issue(i, 'adc', 'dwell', f'non-positive dwell {to_float(adc.dwell) * 1e6:.3f} us'))
             else:
-                raster(i, 'adc', 'dwell', float(adc.dwell), system.adc_raster_time, 'ADC raster')
-            if float(adc.delay) < system.adc_dead_time - EPS:
-                message = f'delay {float(adc.delay) * 1e6:.3f} us < ADC dead time {system.adc_dead_time * 1e6:.0f} us'
+                raster(i, 'adc', 'dwell', to_float(adc.dwell), system.adc_raster_time, 'ADC raster')
+            if to_float(adc.delay) < system.adc_dead_time - EPS:
+                message = (
+                    f'delay {to_float(adc.delay) * 1e6:.3f} us < ADC dead time {system.adc_dead_time * 1e6:.0f} us'
+                )
                 errors.append(Issue(i, 'adc', 'delay', message))
-            end = float(adc.delay) + adc.num_samples * float(adc.dwell)
+            end = to_float(adc.delay) + adc.num_samples * to_float(adc.dwell)
             if end + system.adc_dead_time > duration + EPS:
                 message = f'the samples end at {end * 1e6:.3f} us, within the ADC dead time of the block end'
                 errors.append(Issue(i, 'adc', 'duration', message))
         for trigger in block.triggers:
-            nonnegative(i, 'trigger', 'delay', float(trigger.delay))
-            nonnegative(i, 'trigger', 'duration', float(trigger.duration))
-            raster(i, 'trigger', 'delay', float(trigger.delay), system.grad_raster_time, 'gradient raster')
-            raster(i, 'trigger', 'duration', float(trigger.duration), system.grad_raster_time, 'gradient raster')
+            nonnegative(i, 'trigger', 'delay', to_float(trigger.delay))
+            nonnegative(i, 'trigger', 'duration', to_float(trigger.duration))
+            raster(i, 'trigger', 'delay', to_float(trigger.delay), system.grad_raster_time, 'gradient raster')
+            raster(i, 'trigger', 'duration', to_float(trigger.duration), system.grad_raster_time, 'gradient raster')
         if (soft := block.soft_delay) is not None:
             if any(e is not None for e in (block.rf, block.gx, block.gy, block.gz, block.adc)):
                 errors.append(Issue(i, 'soft_delay', 'block', 'a soft delay needs a block without events'))
             if block.min_duration is not None:
                 message = 'a soft delay sets the block duration; the block cannot have a minimum duration'
                 errors.append(Issue(i, 'soft_delay', 'block', message))
-            if duration <= 0 or float(soft.end) <= 0:
+            if duration <= 0 or to_float(soft.end) <= 0:
                 errors.append(Issue(i, 'soft_delay', 'duration', 'soft delay duration must be positive'))
-            elif any(float(trigger.end) > float(soft.end) + EPS for trigger in block.triggers):
+            elif any(to_float(trigger.end) > to_float(soft.end) + EPS for trigger in block.triggers):
                 message = 'the triggers end after the soft delay, so the soft delay does not set the duration'
                 errors.append(Issue(i, 'soft_delay', 'duration', message))
-            if float(soft.factor) == 0:
+            if to_float(soft.factor) == 0:
                 errors.append(Issue(i, 'soft_delay', 'factor', 'the factor is zero'))
             else:
-                default = (duration - float(soft.offset)) * float(soft.factor)
+                default = (duration - to_float(soft.offset)) * to_float(soft.factor)
                 if abs(soft_defaults.setdefault(soft.hint, default) - default) > 1e-7:
                     message = f'soft delay {soft.hint}: the default input differs from that of earlier blocks'
                     errors.append(Issue(i, 'soft_delay', 'duration', message))
@@ -256,7 +259,7 @@ def _check_gradients(seq: Sequence, system: Opts) -> list[Issue]:
     axes = ('z', 'y', 'x')  # the order of mr2 rotation matrices
     previous, previous_block = torch.zeros(3, dtype=torch.float64), -1
     for i, block in enumerate(seq.blocks):
-        duration = float(block.duration)
+        duration = to_float(block.duration)
         grads = [block.gz, block.gy, block.gx]
         if duration <= EPS and all(g is None for g in grads):
             continue  # an empty block, e.g. labels only: interpreters skip it
@@ -284,36 +287,36 @@ def _check_gradients(seq: Sequence, system: Opts) -> list[Issue]:
             if points is None:
                 continue
             times, values = points
-            if float(times[0]) <= EPS:
+            if to_float(times[0]) <= EPS:
                 start[k] = values[0]
-            elif abs(float(values[0])) > step:
-                message = f'starts at {float(values[0]):.6g} Hz/m after the block start, not at 0'
+            elif abs(to_float(values[0])) > step:
+                message = f'starts at {to_float(values[0]):.6g} Hz/m after the block start, not at 0'
                 issues.append(Issue(i, f'g{axes[k]}', 'first', message))
-            if float(times[-1]) >= duration - EPS:
+            if to_float(times[-1]) >= duration - EPS:
                 end[k] = values[-1]
-            elif abs(float(values[-1])) > step:
-                message = f'ends at {float(values[-1]):.6g} Hz/m before the block end, not at 0'
+            elif abs(to_float(values[-1])) > step:
+                message = f'ends at {to_float(values[-1]):.6g} Hz/m before the block end, not at 0'
                 issues.append(Issue(i, f'g{axes[k]}', 'last', message))
         if matrix is not None:
             start, end = matrix @ start, matrix @ end
         for k in range(3):
-            if abs(float(start[k] - previous[k])) > jump:
-                message = f'jumps from {float(previous[k]):.6g} to {float(start[k]):.6g} Hz/m at the block start'
+            if abs(to_float(start[k] - previous[k])) > jump:
+                message = f'jumps from {to_float(previous[k]):.6g} to {to_float(start[k]):.6g} Hz/m at the block start'
                 issues.append(Issue(i, 'gradients', axes[k], message))
         previous, previous_block = end, i
         if all(points is None for points in corners):
             continue
         peak, slew = _peak_and_slew(corners, matrix, system)
         for k in range(3):
-            if float(peak[k]) > system.max_grad * (1 + 1e-6):
-                message = f'{float(peak[k]):.6g} Hz/m exceeds the maximum gradient {system.max_grad:.6g} Hz/m'
+            if to_float(peak[k]) > system.max_grad * (1 + 1e-6):
+                message = f'{to_float(peak[k]):.6g} Hz/m exceeds the maximum gradient {system.max_grad:.6g} Hz/m'
                 issues.append(Issue(i, 'gradients', axes[k], message))
-            if float(slew[k]) > system.max_slew * (1 + 1e-6):
-                message = f'{float(slew[k]):.6g} Hz/m/s exceeds the maximum slew rate {system.max_slew:.6g} Hz/m/s'
+            if to_float(slew[k]) > system.max_slew * (1 + 1e-6):
+                message = f'{to_float(slew[k]):.6g} Hz/m/s exceeds the maximum slew rate {system.max_slew:.6g} Hz/m/s'
                 issues.append(Issue(i, 'gradients', axes[k], message))
     for k in range(3):
-        if abs(float(previous[k])) > jump:
-            message = f'the sequence ends at {float(previous[k]):.6g} Hz/m, not at 0'
+        if abs(to_float(previous[k])) > jump:
+            message = f'the sequence ends at {to_float(previous[k]):.6g} Hz/m, not at 0'
             issues.append(Issue(previous_block, 'gradients', axes[k], message))
     return issues
 
@@ -390,15 +393,15 @@ def _check_siemens(seq: Sequence, system: Opts) -> list[Issue]:
     unknown_labels: set[str] = set()
     arbitrary_reported = rotation_reported = False
     for i, block in enumerate(seq.blocks):
-        duration = float(block.duration)
+        duration = to_float(block.duration)
         if not on_raster(system.block_duration_raster, _SIEMENS_RASTER) and not on_raster(duration, _SIEMENS_RASTER):
             message = f'{duration * 1e6:.3f} us is not a multiple of 10 us, the raster of the interpreter'
             issues.append(Issue(i, 'block', 'duration', message))
         if (adc := block.adc) is not None:
-            n, dwell = adc.num_samples, float(adc.dwell)
+            n, dwell = adc.num_samples, to_float(adc.dwell)
             if not on_raster(dwell, 1e-9):
                 issues.append(Issue(i, 'adc', 'dwell', f'{dwell * 1e9:.3f} ns is not a whole number of ns'))
-            end = _SIEMENS_RASTER + float(adc.delay) + n * dwell
+            end = _SIEMENS_RASTER + to_float(adc.delay) + n * dwell
             finite = math.isfinite(end) and math.isfinite(duration)  # else reported by check_timing
             if finite and math.ceil(end / _SIEMENS_RASTER - 1e-6) > math.ceil(duration / _SIEMENS_RASTER - 1e-6):
                 message = 'the samples plus 10 us, on the 10 us raster, end after the block'
@@ -448,10 +451,10 @@ def _check_siemens(seq: Sequence, system: Opts) -> list[Issue]:
             if not soft.hint or len(soft.hint.encode()) > 31 or any(c.isspace() for c in soft.hint):
                 message = f'{soft.hint!r}: the interpreter needs 1 to 31 bytes (UTF-8) without white space'
                 issues.append(Issue(i, 'soft_delay', 'hint', message))
-            if not on_raster(float(soft.offset), 1e-6):
-                message = f'{float(soft.offset) * 1e6:.3f} us is not a whole number of us'
+            if not on_raster(to_float(soft.offset), 1e-6):
+                message = f'{to_float(soft.offset) * 1e6:.3f} us is not a whole number of us'
                 issues.append(Issue(i, 'soft_delay', 'offset', message))
-            factor = float(soft.factor)
+            factor = to_float(soft.factor)
             if not math.isfinite(factor) or factor == 0 or factor != round(factor):
                 issues.append(Issue(i, 'soft_delay', 'factor', f'{factor:g} is not a nonzero integer'))
     for hint, number in soft_delay_numbers(seq)[0].items():
@@ -485,7 +488,7 @@ def rf_times(seq: Sequence) -> RFTimes:
     integral = rf_integrals(rfs).detach() if rfs else torch.zeros(0)
     groups: dict[str, list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = {'excitation': [], 'refocusing': []}
     for p, (index, rf) in enumerate(rf_entries):
-        kind = pulse_role(rf.use, float(2 * math.pi * integral[p].abs()))
+        kind = pulse_role(rf.use, to_float(2 * math.pi * integral[p].abs()))
         if kind in groups:
             frequency, phase = rf.offsets(seq.larmor_frequency)  # phase at the center, in pypulseq's sense of rotation
             groups[kind].append(
@@ -594,7 +597,7 @@ def calculate_kspace(
         return shifted + offset * times[:, None]
 
     events = sorted(
-        [(float(t), 'excitation') for t in rf.excitation] + [(float(t), 'refocusing') for t in rf.refocusing]
+        [(to_float(t), 'excitation') for t in rf.excitation] + [(to_float(t), 'refocusing') for t in rf.refocusing]
     )
     queries = torch.cat((t_adc, t_k))
     order = torch.argsort(queries, stable=True)

@@ -31,7 +31,7 @@ from mr1.seq.events import (
     as_float64,
 )
 from mr1.seq.make import check_gradient_limits, make_extended_trapezoid
-from mr1.seq.system import Opts
+from mr1.seq.system import Opts, round_to_raster
 
 
 def scale_grad(grad: Gradient, scale: Scalar, *, system: Opts | None = None) -> Gradient:
@@ -127,17 +127,18 @@ def add_gradients(
             (_raster(g) for g in grads if isinstance(g, ArbitraryGradient) and g.time is None), system.grad_raster_time
         )
         device = first.delay.device
-        delay = min(float(g.delay) for g in grads)
-        end = max(float(g.end) for g in grads)
+        delay = torch.stack([g.delay.to(device) for g in grads]).min()
+        end = torch.stack([g.end.to(device) for g in grads]).max()
+        span = float((end - delay).detach())
         if oversampled:
-            n = round(2 * (end - delay) / raster) - 1
+            n = round(2 * span / raster) - 1
             sample = (torch.arange(n, dtype=torch.float64, device=device) + 1) * raster / 2
         else:
-            n = round((end - delay) / raster)
+            n = round(span / raster)
             sample = (torch.arange(n, dtype=torch.float64, device=device) + 0.5) * raster
         # As above, a sample on the boundary of two gradients counts once: from the left inside, from the right at
         # the start.
-        times = torch.cat((delay + sample, torch.tensor([delay, end], dtype=torch.float64, device=device)))
+        times = torch.cat((delay + sample, delay[None], end[None]))
         left = torch.zeros_like(times)
         right = torch.zeros_like(times)
         for grad in grads:
@@ -154,7 +155,7 @@ def add_gradients(
             last_value,
             oversampled=oversampled,
             dwell=as_float64(raster / 2 if oversampled else raster),
-            delay=as_float64(delay).to(device),
+            delay=delay,
             channel=channel,
         )
     check_gradient_limits(result, system, max_grad, max_slew, 'add_gradients')
@@ -268,28 +269,29 @@ def align(**alignments: EventT | list[EventT] | tuple[EventT, ...]) -> list[Even
         for name, events in alignments.items()
         for event in (events if isinstance(events, list | tuple) else [events])
     ]
-    duration = max((float(event.end) for _, event in pairs if not isinstance(event, Label)), default=0.0)
+    ends = [event.end for _, event in pairs if not isinstance(event, Label)]
+    duration = torch.stack([e.to(ends[0].device) for e in ends]).max() if ends else as_float64(0.0)
     aligned: list[EventT] = []
     for name, event in pairs:
         if isinstance(event, Delay | Label | SoftDelay):
             aligned.append(event)
             continue
-        own = float(event.end)
+        own = event.end.to(duration.device)
         if name == 'left':
-            delay = 0.0
+            delay = torch.zeros_like(duration)
         elif name == 'center':
-            delay = (duration - (own - float(event.delay))) / 2
+            delay = (duration - (own - event.delay.to(duration.device))) / 2
         else:
-            delay = duration - own + float(event.delay)
-            if delay < 0:
+            delay = duration - own + event.delay.to(duration.device)
+            if float(delay.detach()) < 0:
                 raise ValueError('align() would set a negative delay')
-        aligned.append(cast(EventT, event.replace(delay=as_float64(delay))))  # narrowing drops EventT
+        aligned.append(cast(EventT, event.replace(delay=delay)))  # narrowing drops EventT
     return aligned
 
 
 def _raster(grad: ArbitraryGradient) -> float:
     """Get the raster of a sampled gradient [s]: its dwell, or twice that when it is oversampled."""
-    return float(grad.dwell) * (2 if grad.oversampled else 1)
+    return float(grad.dwell.detach()) * (2 if grad.oversampled else 1)
 
 
 def split_gradient_at(grad: Gradient, time: Scalar, *, system: Opts | None = None) -> tuple[Gradient, Gradient]:
@@ -310,8 +312,9 @@ def split_gradient_at(grad: Gradient, time: Scalar, *, system: Opts | None = Non
     """
     system = system or Opts()
     raster = _raster(grad) if isinstance(grad, ArbitraryGradient) and grad.time is None else system.grad_raster_time
-    index = round(float(as_float64(time).detach()) / raster)
-    split_time = index * raster
+    time = as_float64(time)
+    index = round(float(time.detach()) / raster)
+    split_time = round_to_raster(time, raster)
     if isinstance(grad, ArbitraryGradient) and grad.time is None:
         split = index - round(float(grad.delay.detach()) / raster)
         if grad.oversampled:
@@ -334,14 +337,15 @@ def split_gradient_at(grad: Gradient, time: Scalar, *, system: Opts | None = Non
         keep = torch.ones(len(corners), dtype=torch.bool, device=corners.device)
         keep[1:] = corners[1:].detach() > corners[:-1].detach()
         corners, values = corners[keep], values[keep]
-    delay = round(float(grad.delay.detach()) / raster) * raster
-    times = (corners - grad.delay).detach()
-    local = split_time - delay
-    if not 0 < local < float(times[-1]) - EPS:
+    delay = round_to_raster(grad.delay, raster)
+    times = corners - grad.delay
+    local = (split_time - delay).to(times.device)
+    fixed, at = times.detach(), float(local.detach())
+    if not 0 < at < float(fixed[-1]) - EPS:
         raise ValueError('The time point lies outside the gradient')
-    value = grad.sample(torch.tensor([split_time], dtype=torch.float64, device=values.device))[0]
-    before, after = times < local - 1e-10, times > local + 1e-10
-    point = torch.tensor([local], dtype=torch.float64, device=times.device)
+    value = grad.sample(split_time.reshape(1).to(values.device))[0]
+    before, after = fixed < at - 1e-10, fixed > at + 1e-10
+    point = local.reshape(1)
     first = make_extended_trapezoid(
         grad.channel, torch.cat((values[before], value[None])), torch.cat((times[before], point)) + delay, system=system
     )

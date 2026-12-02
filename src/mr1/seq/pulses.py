@@ -1,6 +1,7 @@
 """RF pulse constructors and calculations with the names and arguments of pypulseq's, returning `RF` events.
 
-Shapes are computed in torch from the arguments, so a tensor flip angle stays differentiable.
+Shapes and times are computed in torch from the arguments, so tensor flip angles, durations and delays stay
+differentiable; the number of samples is a number, and the sample spacing follows the duration.
 """
 
 from __future__ import annotations
@@ -17,12 +18,18 @@ from mr1.seq.make import make_trapezoid, raise_delay_to_dead_time
 from mr1.seq.system import Opts, round_to_raster
 
 
+def _following(duration: torch.Tensor, dwell: float, n: int) -> torch.Tensor:
+    """Get `dwell` with the derivative of ``duration / n``: n samples that stretch with the duration."""
+    follows = duration / n
+    return torch.tensor(dwell, dtype=torch.float64, device=duration.device) + (follows - follows.detach())
+
+
 def _rf(
     signal: torch.Tensor,
-    dwell: float,
+    dwell: Scalar,
     center: Scalar,
     *,
-    delay: float,
+    delay: Scalar,
     system: Opts,
     freq_offset: Scalar,
     phase_offset: Scalar,
@@ -31,13 +38,14 @@ def _rf(
     use: str,
 ) -> RF:
     """Make an RF event of samples every ``dwell``, each held for one dwell time."""
-    if not delay >= 0:
+    delay = as_float64(delay)
+    if not float(delay.detach()) >= 0:
         raise ValueError('The delay must be nonnegative')
     return RF(
         signal=signal.to(torch.complex128),
         center=as_float64(center),
         dwell=as_float64(dwell),
-        delay=as_float64(delay),
+        delay=delay,
         dead_time=as_float64(system.rf_dead_time),
         ringdown_time=as_float64(system.rf_ringdown_time),
         freq_offset=as_float64(freq_offset),
@@ -50,10 +58,10 @@ def _rf(
 
 def _slice_select(
     rf: RF,
-    bandwidth: float,
+    bandwidth: Scalar,
     slice_thickness: float | None,
-    duration: float,
-    center_pos: float,
+    duration: torch.Tensor,
+    center_pos: Scalar,
     system: Opts,
     max_grad: float | None,
     max_slew: float | None,
@@ -69,16 +77,15 @@ def _slice_select(
     gz = make_trapezoid('z', flat_time=duration, flat_area=area, max_grad=max_grad, max_slew=max_slew, system=system)
     rephaser = make_trapezoid(
         'z',
-        area=-area * (1 - center_pos) - 0.5 * (float(gz.area) - area),
+        area=-area * (1 - center_pos) - 0.5 * (gz.area - area),
         max_grad=max_grad,
         max_slew=max_slew,
         system=system,
     )
-    rise = float(gz.rise_time)
-    if float(rf.delay) > rise:
-        gz.delay = as_float64(round_to_raster(float(rf.delay) - rise, system.grad_raster_time, 'ceil'))
-    if float(rf.delay) < rise + float(gz.delay):
-        rf.delay = as_float64(rise + float(gz.delay))
+    if float(rf.delay.detach()) > float(gz.rise_time.detach()):
+        gz.delay = round_to_raster(rf.delay - gz.rise_time, system.grad_raster_time, 'ceil')
+    if float(rf.delay.detach()) < float((gz.rise_time + gz.delay).detach()):
+        rf.delay = gz.rise_time + gz.delay
     return gz, rephaser
 
 
@@ -87,11 +94,11 @@ def _windowed_pulse(
     *,
     flip_angle: Scalar,
     apodization: float,
-    bandwidth: float,
+    bandwidth: Scalar,
     center_pos: float,
-    delay: float,
+    delay: Scalar,
     dwell: float | None,
-    duration: float,
+    duration: torch.Tensor,
     freq_offset: Scalar,
     max_grad: float | None,
     max_slew: float | None,
@@ -110,16 +117,17 @@ def _windowed_pulse(
     dwell = system.rf_raster_time if dwell is None else dwell
     if not 0 < dwell < math.inf:
         raise ValueError('The dwell time must be finite and positive')
-    n = round(duration / dwell)
+    n = round(float(duration.detach()) / dwell)
     if n < 1:
         raise ValueError('The pulse needs at least one sample: the duration is shorter than the dwell time')
-    t = (torch.arange(n, dtype=torch.float64) + 0.5) * dwell - duration * center_pos
+    spacing = _following(duration, dwell, n)
+    t = (torch.arange(n, dtype=torch.float64, device=duration.device) + 0.5) * spacing - duration * center_pos
     window = 1 - apodization + apodization * torch.cos(2 * math.pi * t / duration)
     profile = torch.sinc(bandwidth * t) if shape == 'sinc' else torch.exp(-math.pi * (bandwidth * t) ** 2)
-    normalized = window * profile / ((window * profile).sum() * dwell * 2 * math.pi)
+    normalized = window * profile / ((window * profile).sum() * spacing * 2 * math.pi)
     rf = _rf(
         normalized * as_float64(flip_angle),
-        dwell,
+        spacing,
         duration * center_pos,
         delay=delay,
         system=system,
@@ -170,8 +178,7 @@ def make_block_pulse(
     use
         RF use, see `mr1.seq.events.RF_USES`.
     """
-    delay = float(delay)
-    duration = None if duration is None else float(duration)
+    delay = as_float64(delay)
     system = system or Opts()
     if duration is not None and bandwidth is not None:
         raise ValueError('Give either the duration or the bandwidth of a block pulse, not both')
@@ -183,14 +190,14 @@ def make_block_pulse(
         if not bandwidth > 0:
             raise ValueError('The bandwidth of a block pulse must be positive')
         duration = time_bw_product / bandwidth if time_bw_product else 1 / (4 * bandwidth)
-    if not duration > 0:
+    duration = as_float64(duration)
+    if not float(duration.detach()) > 0:
         raise ValueError('The duration of a block pulse must be positive')
-    if delay < 0:
+    if float(delay.detach()) < 0:
         raise ValueError('The delay must be nonnegative')
-    n_samples = round(duration / system.rf_raster_time)
-    if n_samples < 1:
+    shape_dur = round_to_raster(duration, system.rf_raster_time)  # the corners of the rectangle, on the raster
+    if not float(shape_dur.detach()) > 0:
         raise ValueError('The duration of a block pulse must be at least half an RF raster step')
-    shape_dur = n_samples * system.rf_raster_time
     amplitude = as_float64(flip_angle) / (2 * math.pi * shape_dur)
     rf = _rf(
         amplitude * torch.ones(2, dtype=torch.float64),
@@ -204,7 +211,7 @@ def make_block_pulse(
         phase_ppm=phase_ppm,
         use=use,
     )
-    rf.time = torch.tensor([0.0, shape_dur], dtype=torch.float64)  # the two corners of the rectangle
+    rf.time = torch.stack((torch.zeros_like(shape_dur), shape_dur))  # the two corners of the rectangle
     raise_delay_to_dead_time(rf)
     return rf
 
@@ -302,10 +309,9 @@ def make_sinc_pulse(
     use
         RF use, see `mr1.seq.events.RF_USES`.
     """
-    delay = float(delay)
-    duration = float(duration)
+    duration = as_float64(duration)
     dwell = None if dwell is None else float(dwell)
-    if not 0 < duration < math.inf:
+    if not 0 < float(duration.detach()) < math.inf:
         raise ValueError('The duration of a pulse must be finite and positive')
     return _windowed_pulse(
         'sinc', flip_angle=flip_angle, apodization=apodization, bandwidth=time_bw_product / duration,
@@ -385,14 +391,13 @@ def make_gauss_pulse(
     The arguments are those of `make_sinc_pulse`; `bandwidth` [Hz], if given, replaces
     ``time_bw_product / duration``.
     """
-    delay = float(delay)
-    duration = float(duration)
+    duration = as_float64(duration)
     dwell = None if dwell is None else float(dwell)
-    if not 0 < duration < math.inf:
+    if not 0 < float(duration.detach()) < math.inf:
         raise ValueError('The duration of a pulse must be finite and positive')
-    bandwidth = time_bw_product / duration if bandwidth is None else bandwidth
+    bandwidth_t = time_bw_product / duration if bandwidth is None else as_float64(bandwidth)
     return _windowed_pulse(
-        'gauss', flip_angle=flip_angle, apodization=apodization, bandwidth=bandwidth,
+        'gauss', flip_angle=flip_angle, apodization=apodization, bandwidth=bandwidth_t,
         center_pos=center_pos, delay=delay, dwell=dwell, duration=duration, freq_offset=freq_offset,
         max_grad=max_grad, max_slew=max_slew, phase_offset=phase_offset, return_gz=return_gz,
         slice_thickness=slice_thickness, system=system, use=use, freq_ppm=freq_ppm, phase_ppm=phase_ppm,
@@ -490,11 +495,9 @@ def make_arbitrary_rf(
     center
         Time of the pulse center [s]; None: at the peak.
     """
-    delay = float(delay)
-    dwell = None if dwell is None else float(dwell)
     system = system or Opts()
-    dwell = system.rf_raster_time if dwell is None else dwell
-    if not 0 < dwell < math.inf:
+    dwell = as_float64(system.rf_raster_time if dwell is None else dwell)
+    if not 0 < float(dwell.detach()) < math.inf:
         raise ValueError('The dwell time must be finite and positive')
     samples = torch.as_tensor(signal).flatten().to(torch.complex128)
     if len(samples) == 0:
@@ -504,7 +507,10 @@ def make_arbitrary_rf(
     samples = samples / (samples.sum() * dwell).abs() * as_float64(flip_angle) / (2 * math.pi)
     duration = len(samples) * dwell
     times = (torch.arange(len(samples), dtype=torch.float64) + 0.5) * dwell
-    middle = peak_center(samples, times) if center is None else as_float64(min(max(float(center), 0.0), duration))
+    if center is None:
+        middle = peak_center(samples, times)
+    else:
+        middle = torch.minimum(torch.clamp_min(as_float64(center), 0.0), duration)
     rf = _rf(
         samples,
         dwell,
@@ -520,12 +526,10 @@ def make_arbitrary_rf(
     raise_delay_to_dead_time(rf)
     if not return_gz:
         return rf
-    if time_bw_product is not None:
-        bandwidth = time_bw_product / duration
-    if bandwidth is None:
+    sweep: Scalar | None = bandwidth if time_bw_product is None else time_bw_product / duration
+    if sweep is None:
         raise ValueError('The slice-select gradient needs bandwidth or time_bw_product')
-    center_pos = float(middle) / duration
-    gz, gzr = _slice_select(rf, bandwidth, slice_thickness, duration, center_pos, system, max_grad, max_slew)
+    gz, gzr = _slice_select(rf, sweep, slice_thickness, duration, middle / duration, system, max_grad, max_slew)
     return rf, gz, gzr
 
 
@@ -630,49 +634,50 @@ def make_adiabatic_pulse(
     use
         RF use, see `mr1.seq.events.RF_USES`.
     """
-    delay = float(delay)
-    duration = float(duration)
+    duration = as_float64(duration)
     dwell = None if dwell is None else float(dwell)
     system = system or Opts()
     if pulse_type not in ('hypsec', 'wurst'):
         raise ValueError(f"The adiabatic pulse type is 'hypsec' or 'wurst', got {pulse_type!r}")
-    if not duration > 0 or not adiabaticity > 0:
+    if not float(duration.detach()) > 0 or not adiabaticity > 0:
         raise ValueError('The duration and adiabaticity must be positive')
     dwell = system.rf_raster_time if dwell is None else dwell
     if not 0 < dwell < math.inf:
         raise ValueError('The dwell time must be finite and positive')
-    n_raw = round(duration / dwell + EPS)
+    n_raw = round(float(duration.detach()) / dwell + EPS)
     n = n_raw // 4 * 4
     if n < 4:
         raise ValueError('An adiabatic pulse needs at least 4 samples')
+    spacing = _following(duration, dwell, n_raw)
     if pulse_type == 'hypsec':
-        t = torch.arange(-(n // 2), n // 2, dtype=torch.float64) / n * duration
+        t = torch.arange(-(n // 2), n // 2, dtype=torch.float64, device=duration.device) / n * duration
         amplitude_mod, frequency_mod = 1 / torch.cosh(beta * t), -mu * beta * torch.tanh(beta * t)
     else:
-        t = torch.arange(n, dtype=torch.float64) * duration / n
+        t = torch.arange(n, dtype=torch.float64, device=duration.device) * duration / n
         amplitude_mod = 1 - torch.cos(math.pi * t / duration).abs() ** n_fac
-        frequency_mod = torch.linspace(-bandwidth / 2, bandwidth / 2, n, dtype=torch.float64) * 2 * math.pi
-    phase_mod = torch.cumsum(frequency_mod, 0) * dwell
+        frequencies = torch.linspace(-bandwidth / 2, bandwidth / 2, n, dtype=torch.float64, device=duration.device)
+        frequency_mod = frequencies * 2 * math.pi
+    phase_mod = torch.cumsum(frequency_mod, 0) * spacing
     # Amplitude, phase and sweep rate where the frequency crosses zero set the scaling and the phase origin.
-    i = int(frequency_mod.abs().argmin())
-    if float(frequency_mod[i]) == 0:
+    i = int(frequency_mod.detach().abs().argmin())
+    if float(frequency_mod[i].detach()) == 0:
         phase_zero, amplitude_zero = phase_mod[i], amplitude_mod[i]
-        rate = abs(float(frequency_mod[i + 1] - frequency_mod[i - 1])) / (2 * dwell)
+        rate = (frequency_mod[i + 1] - frequency_mod[i - 1]).abs() / (2 * spacing)
     else:
-        b = 1 if float(frequency_mod[i] * frequency_mod[i + 1]) < 0 else -1
+        b = 1 if float((frequency_mod[i] * frequency_mod[i + 1]).detach()) < 0 else -1
         f0, f1 = frequency_mod[i], frequency_mod[i + b]
         phase_zero = (phase_mod[i] * f1 - phase_mod[i + b] * f0) / (f1 - f0)
         amplitude_zero = (amplitude_mod[i] * f1 - amplitude_mod[i + b] * f0) / (f1 - f0)
-        rate = abs(float(f0 - f1)) / dwell
-    scale = math.sqrt(rate * adiabaticity) / (2 * math.pi * float(amplitude_zero))
+        rate = (f0 - f1).abs() / spacing
+    scale = torch.sqrt(rate * adiabaticity) / (2 * math.pi * amplitude_zero)
     samples = scale * torch.polar(amplitude_mod, phase_mod - phase_zero)
     if n != n_raw:
         left = (n_raw - n) // 2
         samples = torch.nn.functional.pad(samples, (left, n_raw - n - left))
-    times = (torch.arange(len(samples), dtype=torch.float64) + 0.5) * dwell
+    times = (torch.arange(len(samples), dtype=torch.float64, device=duration.device) + 0.5) * spacing
     rf = _rf(
         samples,
-        dwell,
+        spacing,
         peak_center(samples, times),
         delay=delay,
         system=system,
@@ -686,9 +691,7 @@ def make_adiabatic_pulse(
     if not return_gz:
         return rf
     sweep = mu * beta / math.pi if pulse_type == 'hypsec' else bandwidth
-    gz, gzr = _slice_select(
-        rf, sweep, slice_thickness, duration, float(rf.center) / duration, system, max_grad, max_slew
-    )
+    gz, gzr = _slice_select(rf, sweep, slice_thickness, duration, rf.center / duration, system, max_grad, max_slew)
     return rf, gz, gzr
 
 
@@ -708,7 +711,7 @@ def calc_rf_bandwidth(rf: RF, cutoff: float = 0.5, df: float = 10.0, dt: float |
     dt
         Sampling of the pulse for the spectrum [s]; None: its raster time.
     """
-    dt = float(rf.dwell) if dt is None else dt
+    dt = float(rf.dwell.detach()) if dt is None else dt
     n = round(1 / df / dt)
     grid = torch.arange(-(n // 2), (n + 1) // 2, dtype=torch.float64) * dt
     times = rf.sample_times.detach().to(torch.float64)
