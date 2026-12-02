@@ -8,7 +8,8 @@ from mr1.library.parts.pulses import rf_spoiling_phases, slice_selective_pulse
 from mr1.library.parts.readouts import echo_train, multi_echo_readout, noise_scan
 from mr1.library.parts.sampling import cartesian_phase_encoding
 from mr1.library.parts.system import SYSTEM
-from mr1.library.parts.timing import cardiac_trigger, echo_time, fill_delay, wait
+from mr1.library.parts.timing import Time, cardiac_trigger, echo_time, fill_delay, wait
+from mr1.seq.events import to_float
 from mr1.seq.system import round_to_raster
 
 
@@ -87,7 +88,7 @@ def t2star_multi_echo_flash(
 
     echo_times = echo_train(readout, n_echoes, system, delta_te=delta_te)[1]
 
-    def repetition(line: int, phase: float = 0.0, te_delay: float = 0.0, tr_delay: float = 0.0) -> pp.Sequence:
+    def repetition(line: int, phase: float = 0.0, te_delay: Time = 0.0, tr_delay: Time = 0.0) -> pp.Sequence:
         """Excite at `phase` [rad] and read the echoes of one line; with a TE, the slice rewinder plays first."""
         labels = pp.make_label('LIN', int(line - lines.min())), pp.make_label('IMA', line in center)
         gy_pre = pp.make_trapezoid('y', area=1 / fov * line, duration=pre_duration, system=system)
@@ -101,7 +102,7 @@ def t2star_multi_echo_flash(
         rephase = pp.Block(gx=readout.gx_post, gy=pp.scale_grad(gy_pre, -1), gz=gz_spoil)
         return pp.Sequence([*excitation, prephase, *train, rephase, *wait(tr_delay)])
 
-    min_te, min_tr = echo_time(repetition(0), readout.n_pre_echo), float(repetition(0).duration)
+    min_te, min_tr = echo_time(repetition(0), readout.n_pre_echo), repetition(0).duration
     te_delay = fill_delay(te, min_te, system, 'TE')
     tr_delay = fill_delay(tr, min_tr + te_delay, system, 'TR')
     min_cardiac_trigger_delay = round_to_raster(min_cardiac_trigger_delay, system.block_duration_raster, 'ceil')
@@ -124,8 +125,8 @@ def t2star_multi_echo_flash(
         FOV=[fov, fov, slice_thickness],
         ReconMatrix=(n_readout, n_readout, 1),
         SliceThickness=slice_thickness,
-        TE=[min_te + te_delay + echo - echo_times[0] for echo in echo_times],
-        TR=min_tr + te_delay + tr_delay,
+        TE=[to_float(min_te + te_delay + echo - echo_times[0]) for echo in echo_times],
+        TR=to_float(min_tr + te_delay + tr_delay),
         ReadoutOversamplingFactor=oversampling,
     )
     return seq

@@ -8,7 +8,8 @@ import mr1.seq as pp
 from mr1.library.parts.epi import epi_navigator, epi_noise_scan, epi_readout
 from mr1.library.parts.pulses import slice_selective_pulse
 from mr1.library.parts.system import SYSTEM
-from mr1.library.parts.timing import fill_delay, wait
+from mr1.library.parts.timing import Time, fill_delay, wait
+from mr1.seq.events import to_float
 
 
 def epi2d_fid(
@@ -90,16 +91,16 @@ def epi2d_fid(
         navigators = pp.Sequence()
         phase_encode = pp.Block.from_events(*pp.align(left=[gzr], right=[epi.gx_pre, epi.gy_pre]))
 
-    def excitation(slice_: int, te_delay: float = 0.0) -> pp.Sequence:
+    def excitation(slice_: int, te_delay: Time = 0.0) -> pp.Sequence:
         """Excite slice `slice_`, then the navigators, the TE delay, and the pre-phasers of the EPI readout."""
         offset = gz.amplitude * slice_thickness * (slice_ - (n_slices - 1) / 2)
         excite = pp.Block(rf=rf.replace(freq_offset=offset), gz=gz, labels=(pp.make_label('SLC', slice_),))
         return pp.Sequence([excite, *navigators, *wait(te_delay), phase_encode])
 
     shortest = excitation(0)
-    min_te = float(shortest.duration - shortest.rf_times().excitation[0]) + epi.time_to_center
+    min_te = shortest.duration - shortest.rf_times().excitation[0] + epi.time_to_center
     te_delay = fill_delay(te, min_te, system, 'TE')
-    min_tr = float(shortest.duration + epi.train.duration) + te_delay
+    min_tr = shortest.duration + epi.train.duration + te_delay
     tr_delay = fill_delay(tr, min_tr, system, 'TR')
 
     seq = pp.Sequence(system=system)
@@ -113,8 +114,8 @@ def epi2d_fid(
         FOV=[fov, fov, slice_thickness * n_slices],
         ReconMatrix=(n_readout, n_phase_encoding, n_slices),
         SliceThickness=slice_thickness,
-        TE=min_te + te_delay,
-        TR=min_tr + tr_delay,
+        TE=to_float(min_te + te_delay),
+        TR=to_float(min_tr + tr_delay),
         ReadoutOversamplingFactor=oversampling,
     )
     return seq

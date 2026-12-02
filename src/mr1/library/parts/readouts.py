@@ -15,7 +15,7 @@ import mr1.seq as pp
 from mr1.library.parts.pulses import slice_selective_pulse
 from mr1.library.parts.sampling import variable_density_spiral
 from mr1.library.parts.system import rasters
-from mr1.library.parts.timing import echo_time, fill_delay, readout_flat_time, wait
+from mr1.library.parts.timing import Time, echo_time, fill_delay, readout_flat_time, wait
 from mr1.seq.system import round_to_raster
 
 
@@ -89,7 +89,7 @@ def spin_echo_lines(
     contrast: int = 0,
     adc_dwell: float | None = None,
     spoiler_duration: float | None = None,
-) -> tuple[list[pp.Sequence], float]:
+) -> tuple[list[pp.Sequence], Time]:
     """Get slice-selective spin echoes, one per phase encoding line, labelled ``LIN`` and ``ECO`` (`contrast`).
 
     Each line is a 90° sinc pulse, a 180° sinc pulse between two crushers, a Cartesian readout of
@@ -119,7 +119,7 @@ def spin_echo_lines(
 
     # without delays: from the center of the excitation to the center of the refocusing, and on to the k-space center
     shortest = excitation + refocusing + encoding(0)
-    excitation_to_refocusing = float(shortest.rf_times().refocusing[0] - shortest.rf_times().excitation[0])
+    excitation_to_refocusing = shortest.rf_times().refocusing[0] - shortest.rf_times().excitation[0]
     refocusing_to_center = echo_time(shortest) - excitation_to_refocusing
     min_te = 2 * max(excitation_to_refocusing, refocusing_to_center)
     target = min_te if te is None else te
@@ -196,7 +196,7 @@ def echo_train(
     delta_te: float | None = None,
     sign: int = 1,
     phase: float = 0.0,
-) -> tuple[pp.Sequence, list[float]]:
+) -> tuple[pp.Sequence, list[Time]]:
     """Get `n_echoes` bipolar readouts, labelled ``ECO`` and ``REV``, without pre- and re-phaser.
 
     Parameters
@@ -227,8 +227,8 @@ def echo_train(
             train += [*wait(te_delay), pp.Block(gx=pp.scale_grad(readout.gx_between, gx_sign))]
         labels = pp.make_label('REV', gx_sign == -1), pp.make_label('ECO', echo)
         train.append(pp.Block(gx=pp.scale_grad(readout.gx, gx_sign), adc=adc, labels=labels))
-    first = float(adc.delay + (readout.n_pre_echo + 0.5) * adc.dwell)
-    spacing = float(readout.gx.end + readout.gx_between.end) + te_delay
+    first = adc.delay + (readout.n_pre_echo + 0.5) * adc.dwell
+    spacing = readout.gx.end + readout.gx_between.end + te_delay
     return train, [first + echo * spacing for echo in range(n_echoes)]
 
 
@@ -239,7 +239,7 @@ class SpiralReadout:
     arms: list[pp.Block]
     """The gradients, one block per arm, each as long as the longest arm."""
     adc: pp.ADC
-    time_to_echo: float
+    time_to_echo: Time
     """Time from the start of an arm block to the k-space center [s]."""
 
 
@@ -302,4 +302,4 @@ def spiral_readout(
     gradients = [(with_rewinder('x', (grad * r).real), with_rewinder('y', (grad * r).imag)) for r in rotations]
     duration = max(max(gx.end, gy.end) for gx, gy in gradients)
     arms = [pp.Block(gx=gx, gy=gy, min_duration=duration) for gx, gy in gradients]
-    return SpiralReadout(arms, adc, float(adc.delay + 0.5 * oversampling * adc.dwell))
+    return SpiralReadout(arms, adc, adc.delay + 0.5 * oversampling * adc.dwell)

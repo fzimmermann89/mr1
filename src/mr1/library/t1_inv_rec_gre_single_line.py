@@ -9,6 +9,7 @@ from mr1.library.parts.pulses import slice_selective_pulse
 from mr1.library.parts.readouts import line_readout
 from mr1.library.parts.system import SYSTEM, rasters
 from mr1.library.parts.timing import echo_time, fill_delay, wait
+from mr1.seq.events import to_float
 from mr1.seq.system import round_to_raster
 
 
@@ -66,7 +67,7 @@ def t1_inv_rec_gre_single_line(
     min_te = echo_time(excitation + line(0, 0))
     te_delay = fill_delay(te, min_te, system, 'TE')
     excitation += wait(te_delay)
-    excitation_center = float(excitation.rf_times().excitation[0])
+    excitation_center = excitation.rf_times().excitation[0]
 
     seq = pp.Sequence(system=system)
     for contrast, ti in enumerate(inversion_times):
@@ -82,8 +83,8 @@ def t1_inv_rec_gre_single_line(
         FOV=[fov, fov, slice_thickness],
         ReconMatrix=(n_readout, n_phase_encoding, 1),
         SliceThickness=slice_thickness,
-        TE=min_te + te_delay,
-        TR=tr,
+        TE=to_float(min_te + te_delay),
+        TR=to_float(tr),
         TI=list(inversion_times),
     )
     return seq

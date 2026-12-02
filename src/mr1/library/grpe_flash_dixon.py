@@ -15,6 +15,7 @@ from mr1.library.parts.readouts import echo_train, multi_echo_readout, noise_sca
 from mr1.library.parts.sampling import GOLDEN_ANGLE_HALF_CIRCLE
 from mr1.library.parts.system import SYSTEM
 from mr1.library.parts.timing import echo_time, fill_delay, wait
+from mr1.seq.events import to_float
 
 
 def grpe_flash_dixon(
@@ -93,7 +94,7 @@ def grpe_flash_dixon(
         pre_duration=1e-3,
     )
     gx_pre = readout.gx_pre
-    pre_duration = float(gx_pre.end)
+    pre_duration = gx_pre.end
     gx_spoil = pp.make_trapezoid('x', area=oversampling * n_readout * 1 / fov_x, duration=1.9e-3, system=system)
     excitation = pp.Block(rf=rf, gz=gz)
 
@@ -108,7 +109,7 @@ def grpe_flash_dixon(
     # the slice rewinder plays with the pre-phasers
     train, echo_times = echo_train(readout, n_echoes, system, delta_te=delta_te)
     shortest = pp.Sequence([excitation, pp.Block(gx=gx_pre, gz=gzr), *train, pp.Block(gx=gx_spoil)])
-    min_te, min_tr = echo_time(shortest, readout.n_pre_echo), float(shortest.duration)
+    min_te, min_tr = echo_time(shortest, readout.n_pre_echo), shortest.duration
     te_delay = fill_delay(te, min_te, system, 'TE')
     tr_delay = fill_delay(tr, min_tr + te_delay, system, 'TR')
     skip_train = pp.Block(min_duration=train.duration)  # dummy spokes: no readout
@@ -159,8 +160,8 @@ def grpe_flash_dixon(
         FOV=[fov_x, fov_y, fov_z],
         ReconMatrix=(n_readout, n_rpe_points, n_rpe_points),
         SliceThickness=fov_z,
-        TE=[min_te + te_delay + echo - echo_times[0] for echo in echo_times],
-        TR=min_tr + te_delay + tr_delay,
+        TE=[to_float(min_te + te_delay + echo - echo_times[0]) for echo in echo_times],
+        TR=to_float(min_tr + te_delay + tr_delay),
         ReadoutOversamplingFactor=oversampling,
     )
     return seq

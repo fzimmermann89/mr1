@@ -10,7 +10,7 @@ import torch
 import mr1.seq as pp
 from mr1.library.parts.pulses import slice_selective_pulse
 from mr1.library.parts.readouts import LineReadout, line_readout
-from mr1.library.parts.timing import echo_time, fill_delay, readout_flat_time, wait
+from mr1.library.parts.timing import Time, echo_time, fill_delay, readout_flat_time, wait
 
 
 @dataclass(frozen=True)
@@ -23,12 +23,12 @@ class RadialFlash:
     gzr: pp.TrapezoidGradient
     readout: LineReadout
     gz_spoil: pp.TrapezoidGradient
-    te_delay: float | None
+    te_delay: Time | None
     """Delay between the slice rewinder and the pre-phaser [s]; None: they play together, for the shortest TE."""
-    tr_delay: float = 0.0
-    te: float = 0.0
+    tr_delay: Time = 0.0
+    te: Time = 0.0
     """Echo time [s]."""
-    tr: float = 0.0
+    tr: Time = 0.0
     """Repetition time [s]."""
 
     def spoke(
@@ -91,7 +91,7 @@ def radial_flash_kernel(
     gz_spoil = pp.make_trapezoid('z', area=4 / slice_thickness, duration=0.8e-3, system=system)
 
     shortest = RadialFlash(system, rf, gz, gzr, readout, gz_spoil, te_delay=None if te is None else 0.0)
-    min_te, min_tr = echo_time(shortest.spoke(0.0)), float(shortest.spoke(0.0).duration)
+    min_te, min_tr = echo_time(shortest.spoke(0.0)), shortest.spoke(0.0).duration
     te_delay = fill_delay(te, min_te, system, 'TE')
     tr_delay = fill_delay(tr, min_tr + te_delay, system, 'TR')
     return dataclasses.replace(

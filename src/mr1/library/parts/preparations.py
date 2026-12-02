@@ -8,7 +8,7 @@ import math
 
 import mr1.seq as pp
 from mr1.library.parts.system import GYROMAGNETIC_RATIO
-from mr1.library.parts.timing import wait
+from mr1.library.parts.timing import Time, wait
 from mr1.seq.system import round_to_raster
 
 
@@ -26,7 +26,7 @@ def inversion_prep(
     mu: float = 4.9,
     spoiler_ramp_time: float = 6e-4,
     spoiler_flat_time: float = 8.4e-3,
-) -> tuple[pp.Sequence, float]:
+) -> tuple[pp.Sequence, Time]:
     """Get an adiabatic (hyperbolic secant) inversion followed by a spoiler.
 
     Returns the preparation and the time from the center of the inversion pulse to the end of the spoiler [s].
@@ -42,7 +42,7 @@ def inversion_prep(
         use='inversion',
     )
     prep = pp.Sequence([pp.Block(rf=rf), pp.Block(gz=_spoiler(system, spoiler_ramp_time, spoiler_flat_time))])
-    return prep, float(prep.duration - rf.delay - rf.duration / 2)
+    return prep, prep.duration - rf.delay - rf.duration / 2
 
 
 def _block_pulse(system: pp.Opts, flip_angle: float, duration: float, phase_offset: float = 0.0) -> pp.Block:
@@ -87,7 +87,7 @@ def t2_prep(
     """
     refocusing, time_since_refocusing = _composite_refocusing(system, duration_180)
     refocusing_negative, _ = _composite_refocusing(system, duration_180, negative=True)
-    refocusing_duration = float(refocusing.duration)
+    refocusing_duration = refocusing.duration
     tau1 = (
         echo_time / 8
         - duration_180 / 4  # second half of the 90° excitation

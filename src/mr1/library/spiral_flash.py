@@ -8,6 +8,7 @@ from mr1.library.parts.pulses import rf_spoiling_phases, slice_selective_pulse
 from mr1.library.parts.readouts import noise_scan, spiral_readout
 from mr1.library.parts.system import SYSTEM
 from mr1.library.parts.timing import fill_delay, wait
+from mr1.seq.events import to_float
 
 
 def spiral_flash(
@@ -67,9 +68,9 @@ def spiral_flash(
     dummy = pp.Block(min_duration=spiral.arms[0].duration)  # no gradients and no ADC
 
     excitation = pp.Sequence([pp.Block(rf=rf, gz=gz), pp.Block(gz=gzr)])
-    min_te = float(excitation.duration - excitation.rf_times().excitation[0]) + spiral.time_to_echo
+    min_te = excitation.duration - excitation.rf_times().excitation[0] + spiral.time_to_echo
     te_delay = fill_delay(te, min_te, system, 'TE')
-    min_tr = float(excitation.duration + dummy.duration + spoil.duration)
+    min_tr = excitation.duration + dummy.duration + spoil.duration
     tr_delay = fill_delay(tr, min_tr + te_delay, system, 'TR')
 
     seq = pp.Sequence(system=system)
@@ -89,7 +90,7 @@ def spiral_flash(
         FOV=[fov, fov, slice_thickness * n_slices],
         ReconMatrix=(n_readout, n_readout, 1),
         SliceThickness=slice_thickness,
-        TE=min_te + te_delay,
-        TR=min_tr + te_delay + tr_delay,
+        TE=to_float(min_te + te_delay),
+        TR=to_float(min_tr + te_delay + tr_delay),
     )
     return seq

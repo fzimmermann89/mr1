@@ -14,6 +14,7 @@ from mr1.library.parts.pulses import slice_selective_pulse
 from mr1.library.parts.readouts import noise_scan, spiral_readout
 from mr1.library.parts.system import SYSTEM
 from mr1.library.parts.timing import cardiac_trigger
+from mr1.seq.events import to_float
 from mr1.seq.system import round_to_raster
 
 
@@ -69,10 +70,10 @@ def t1_t2_spiral_cmrf(
     spoil = pp.Block(gz=pp.make_trapezoid('z', area=4 / slice_thickness - gz.area / 2, system=system))
     excitation = pp.Sequence([pp.Block(rf=rf, gz=gz), pp.Block(gz=gzr)])
     te = round_to_raster(
-        float(excitation.duration - excitation.rf_times().excitation[0]) + spiral.time_to_echo, system.grad_raster_time
+        excitation.duration - excitation.rf_times().excitation[0] + spiral.time_to_echo, system.grad_raster_time
     )
     min_tr = round_to_raster(
-        float(excitation.duration + spiral.arms[0].duration + spoil.duration) + label_time, system.grad_raster_time
+        excitation.duration + spiral.arms[0].duration + spoil.duration + label_time, system.grad_raster_time
     )
     tr_delay = round_to_raster(tr - min_tr + label_time, system.grad_raster_time)
     if tr_delay < 0:
@@ -98,16 +99,16 @@ def t1_t2_spiral_cmrf(
     seq.append(pp.Block(min_duration=label_time, labels=(pp.make_label('LIN', 0),)))
     for heartbeat in range(n_heartbeats):
         prep = preparations[heartbeat % 5]
-        seq += cardiac_trigger(min_cardiac_trigger_delay - float(prep.duration), soft_delay) + prep
+        seq += cardiac_trigger(min_cardiac_trigger_delay - prep.duration, soft_delay) + prep
         for index in range(heartbeat * n_shots_per_heartbeat, (heartbeat + 1) * n_shots_per_heartbeat):
             seq += shot(index)
 
     seq.definitions.update(
         Name='cMRF_spiral',
         FOV=[fov, fov, slice_thickness],
-        TE=te,
-        TI=time_since_inversion,
-        TR=min_tr - label_time + tr_delay,  # as played, on the raster
+        TE=to_float(te),
+        TI=to_float(time_since_inversion),
+        TR=to_float(min_tr - label_time + tr_delay),  # as played, on the raster
         t2prep_te=[0, 0, *t2_prep_echo_times],
         t1prep_ti=[time_since_inversion, 0, 0, 0, 0],
         slice_thickness=slice_thickness,

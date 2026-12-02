@@ -9,7 +9,8 @@ from mr1.library.parts.pulses import rf_spoiling_phases, slice_selective_pulse
 from mr1.library.parts.readouts import line_readout, noise_scan
 from mr1.library.parts.sampling import cartesian_phase_encoding
 from mr1.library.parts.system import SYSTEM
-from mr1.library.parts.timing import cardiac_trigger, echo_time, fill_delay, readout_flat_time, wait
+from mr1.library.parts.timing import Time, cardiac_trigger, echo_time, fill_delay, readout_flat_time, wait
+from mr1.seq.events import to_float
 from mr1.seq.system import round_to_raster
 
 
@@ -81,7 +82,7 @@ def t2_t2prep_flash(
     gz_spoil = pp.make_trapezoid('z', area=4 / slice_thickness, duration=0.8e-3, system=system)
 
     def repetition(
-        line: int, contrast: int, phase: float = 0.0, te_delay: float = 0.0, tr_delay: float = 0.0
+        line: int, contrast: int, phase: float = 0.0, te_delay: Time = 0.0, tr_delay: Time = 0.0
     ) -> pp.Sequence:
         """Excite and read one phase encoding line at `phase` [rad]; with a TE, the slice rewinder plays first."""
         labels = (
@@ -97,7 +98,7 @@ def t2_t2prep_flash(
             excitation, gz_pre = pp.Sequence([excite, pp.Block(gz=gzr)]) + wait(te_delay), None
         return excitation + readout.line(gy_pre, gz_spoil, labels, gz_pre, phase) + wait(tr_delay)
 
-    min_te, min_tr = echo_time(repetition(0, 0)), float(repetition(0, 0).duration)
+    min_te, min_tr = echo_time(repetition(0, 0)), repetition(0, 0).duration
     te_delay = fill_delay(te, min_te, system, 'TE')
     tr_delay = fill_delay(tr, min_tr + te_delay, system, 'TR')
     soft_delay = pp.make_soft_delay(
@@ -111,7 +112,7 @@ def t2_t2prep_flash(
     for contrast, t2_prep_echo_time in enumerate(t2_prep_echo_times):
         prep = t2_prep(system, t2_prep_echo_time) if t2_prep_echo_time > 0 else pp.Sequence()
         # the k-space center comes `min_cardiac_trigger_delay` after the trigger
-        trigger_delay = min_cardiac_trigger_delay - float(prep.duration) - (min_te + te_delay) / 2
+        trigger_delay = min_cardiac_trigger_delay - prep.duration - (min_te + te_delay) / 2
         trigger_delay = round_to_raster(trigger_delay, system.block_duration_raster)
         if trigger_delay < 0:
             raise ValueError('The minimum trigger delay is too short for the T2 preparation and the echo time.')
@@ -127,8 +128,8 @@ def t2_t2prep_flash(
         FOV=[fov, fov, slice_thickness],
         ReconMatrix=(n_readout, n_readout, 1),
         SliceThickness=slice_thickness,
-        TE=min_te + te_delay,
-        TR=min_tr + te_delay + tr_delay,
+        TE=to_float(min_te + te_delay),
+        TR=to_float(min_tr + te_delay + tr_delay),
         ReadoutOversamplingFactor=oversampling,
     )
     return seq

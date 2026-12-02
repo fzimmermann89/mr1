@@ -5,6 +5,7 @@ import mr1.seq as pp
 from mr1.library.parts.readouts import spin_echo_lines
 from mr1.library.parts.system import SYSTEM
 from mr1.library.parts.timing import fill_delay, wait
+from mr1.seq.events import to_float
 
 
 def t2_multi_echo_se_single_line(
@@ -65,7 +66,7 @@ def t2_multi_echo_se_single_line(
         FOV=[fov, fov, slice_thickness],
         ReconMatrix=(n_readout, n_phase_encoding, 1),
         SliceThickness=slice_thickness,
-        TE=played_echo_times,
-        TR=tr,
+        TE=[to_float(t) for t in played_echo_times],
+        TR=to_float(tr),
     )
     return seq

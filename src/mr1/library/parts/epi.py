@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 import mr1.seq as pp
+from mr1.library.parts.timing import Time
 from mr1.seq.system import round_to_raster
 
 
@@ -19,7 +20,7 @@ class EpiReadout:
     gy_pre: pp.TrapezoidGradient
     train: pp.Sequence
     """The readouts after the pre-phasers, labelled ``LIN``, ``REV`` and ``SEG``, and a spoiler."""
-    time_to_center: float
+    time_to_center: Time
     """Time from the start of `train` to the k-space center [s]."""
     definitions: pp.Definitions
     """With ramp sampling: the Pulseq definitions for regridding the samples."""
@@ -111,7 +112,7 @@ def epi_readout(
         definitions['TargetGriddedSamples'] = n_readout * oversampling
         parameters = gx.rise_time, gx.flat_time, gx.fall_time, adc.delay - gx.delay, adc.num_samples * adc.dwell
         definitions['TrapezoidGriddingParameters'] = [float(p) for p in parameters]
-    return EpiReadout(gx, adc, gx_pre, gy_pre, train, float(time_to_center), definitions)
+    return EpiReadout(gx, adc, gx_pre, gy_pre, train, time_to_center, definitions)
 
 
 def epi_noise_scan(adc: pp.ADC, system: pp.Opts) -> pp.Sequence:

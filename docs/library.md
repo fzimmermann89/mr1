@@ -41,6 +41,11 @@ like lists, `seq += inversion + wait(ti_delay) + excitation + line`, and the par
 A sequence builds one repetition once without delays and measures it: its `duration` is the
 shortest TR, and `echo_time` (from `rf_times` and `adc_times`) is the shortest TE.
 
+Times stay tensors through the parts: a TE or TR given as a tensor, `radial_flash(tr=torch.tensor(...,
+requires_grad=True))`, reaches the delays with its gradient, and the rounding to the block raster passes it
+straight through. The definitions (`TE`, `TR`, `TI`) are numbers. The sequences need raster times, not
+`Opts.continuous()`.
+
 | Module | Contents |
 |---|---|
 | `preparations.py` | `inversion_prep`, `t2_prep`, `t1rho_prep` |

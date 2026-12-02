@@ -8,6 +8,7 @@ from mr1.library.parts.radial import radial_flash_kernel
 from mr1.library.parts.readouts import noise_scan
 from mr1.library.parts.sampling import GOLDEN_ANGLE_HALF_CIRCLE
 from mr1.library.parts.system import SYSTEM
+from mr1.seq.events import to_float
 
 
 def t1_radial_look_locker(
@@ -75,10 +76,10 @@ def t1_radial_look_locker(
         FOV=[fov, fov, slice_thickness],
         ReconMatrix=(n_readout, n_readout, 1),
         SliceThickness=slice_thickness,
-        TE=kernel.te,
-        TR=kernel.tr,
+        TE=to_float(kernel.te),
+        TR=to_float(kernel.tr),
         # from the center of the inversion to the center of the first excitation
-        TI=float(time_since_inversion + kernel.rf.duration / 2 + kernel.rf.delay),
+        TI=to_float(time_since_inversion + kernel.rf.duration / 2 + kernel.rf.delay),
         ReadoutOversamplingFactor=oversampling,
     )
     return seq

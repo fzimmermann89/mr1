@@ -7,6 +7,7 @@ from mr1.library.parts.radial import radial_flash_kernel
 from mr1.library.parts.readouts import noise_scan
 from mr1.library.parts.sampling import GOLDEN_ANGLE_HALF_CIRCLE
 from mr1.library.parts.system import SYSTEM
+from mr1.seq.events import to_float
 
 
 def radial_flash(
@@ -84,8 +85,8 @@ def radial_flash(
         FOV=[fov, fov, slice_thickness * n_slices],
         ReconMatrix=(n_readout, n_readout, 1),
         SliceThickness=slice_thickness,
-        TE=kernel.te,
-        TR=kernel.tr,
+        TE=to_float(kernel.te),
+        TR=to_float(kernel.tr),
         ReadoutOversamplingFactor=oversampling,
     )
     return seq

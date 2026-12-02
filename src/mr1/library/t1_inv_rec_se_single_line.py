@@ -6,6 +6,7 @@ from mr1.library.parts.preparations import inversion_prep
 from mr1.library.parts.readouts import spin_echo_lines
 from mr1.library.parts.system import SYSTEM
 from mr1.library.parts.timing import fill_delay, wait
+from mr1.seq.events import to_float
 from mr1.seq.system import round_to_raster
 
 
@@ -62,7 +63,7 @@ def t1_inv_rec_se_single_line(
             spoiler_duration=0.8e-3,
         )
         # TI: from the center of the inversion to the center of the excitation
-        excitation_center = float(lines[0].rf_times().excitation[0])
+        excitation_center = lines[0].rf_times().excitation[0]
         ti_delay = round_to_raster(ti - time_since_inversion - excitation_center, system.block_duration_raster)
         if ti_delay < 0:
             raise ValueError(f'TI {ti * 1000:.1f} ms is shorter than the inversion with its spoiler.')
@@ -74,8 +75,8 @@ def t1_inv_rec_se_single_line(
         FOV=[fov, fov, slice_thickness],
         ReconMatrix=(n_readout, n_phase_encoding, 1),
         SliceThickness=slice_thickness,
-        TE=echo_time,
-        TR=tr,
+        TE=to_float(echo_time),
+        TR=to_float(tr),
         TI=list(inversion_times),
     )
     return seq

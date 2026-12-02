@@ -10,7 +10,8 @@ import mr1.seq as pp
 from mr1.library.parts.epi import epi_navigator, epi_noise_scan, epi_readout
 from mr1.library.parts.pulses import slice_selective_pulse
 from mr1.library.parts.system import SYSTEM
-from mr1.library.parts.timing import fill_delay, wait
+from mr1.library.parts.timing import Time, fill_delay, wait
+from mr1.seq.events import to_float
 from mr1.seq.system import round_to_raster
 
 
@@ -90,7 +91,7 @@ def epi2d_se(
         system, math.pi, slice_thickness, duration=1.28e-3 * 2, phase_offset=math.pi / 2, use='refocusing'
     )
     # crushers merged into the ramps of the refocusing slice gradient
-    crusher_area, slice_amplitude = float(1.5 * gz.area), float(gz_slice.amplitude)
+    crusher_area, slice_amplitude = 1.5 * gz.area, gz_slice.amplitude
     ramp_up = pp.make_extended_trapezoid_area('z', area=crusher_area, first=0, last=slice_amplitude, system=system)
     ramp_down = pp.make_extended_trapezoid_area('z', area=crusher_area, first=slice_amplitude, last=0, system=system)
     up_end = ramp_up.sample_times[-1]
@@ -111,7 +112,7 @@ def epi2d_se(
         navigators = pp.Sequence()
         phase_encode = pp.Block(gx=pp.scale_grad(epi.gx_pre, -1), gy=pp.scale_grad(epi.gy_pre, -1), gz=gzr)
 
-    def spin_echo(slice_: int, te_delay1: float = 0.0, te_delay2: float = 0.0) -> pp.Sequence:
+    def spin_echo(slice_: int, te_delay1: Time = 0.0, te_delay2: Time = 0.0) -> pp.Sequence:
         """Excite slice `slice_`, the navigators, the pre-phasers, and the refocusing between the TE delays."""
         position = slice_thickness * (slice_ - (n_slices - 1) / 2)
         excite = pp.Block(
@@ -123,8 +124,8 @@ def epi2d_se(
     # from the center of the excitation to the center of the refocusing, and from there to the k-space center
     shortest = spin_echo(0)
     centers = shortest.rf_times()
-    excitation_to_refocusing = float(centers.refocusing[0] - centers.excitation[0])
-    refocusing_to_center = float(shortest.duration - centers.refocusing[0]) + epi.time_to_center
+    excitation_to_refocusing = centers.refocusing[0] - centers.excitation[0]
+    refocusing_to_center = shortest.duration - centers.refocusing[0] + epi.time_to_center
     min_te = 2 * round_to_raster(max(excitation_to_refocusing, refocusing_to_center), system.block_duration_raster)
     te_delay1 = round_to_raster(min_te / 2 - excitation_to_refocusing, system.block_duration_raster)
     te_delay2 = round_to_raster(min_te / 2 - refocusing_to_center, system.block_duration_raster)
@@ -134,7 +135,7 @@ def epi2d_se(
         extra = round_to_raster((te - min_te) / 2, system.block_duration_raster)
         te_delay1 += extra
         te_delay2 += extra
-    min_tr = float(spin_echo(0, te_delay1, te_delay2).duration + epi.train.duration)
+    min_tr = spin_echo(0, te_delay1, te_delay2).duration + epi.train.duration
     tr_delay = fill_delay(tr, min_tr, system, 'TR')
 
     seq = pp.Sequence(system=system)
@@ -148,8 +149,8 @@ def epi2d_se(
         FOV=[fov, fov, slice_thickness * n_slices],
         ReconMatrix=(n_readout, n_phase_encoding, n_slices),
         SliceThickness=slice_thickness,
-        TE=(excitation_to_refocusing + te_delay1) + (refocusing_to_center + te_delay2),
-        TR=min_tr + tr_delay,
+        TE=to_float((excitation_to_refocusing + te_delay1) + (refocusing_to_center + te_delay2)),
+        TR=to_float(min_tr + tr_delay),
         ReadoutOversamplingFactor=oversampling,
     )
     return seq

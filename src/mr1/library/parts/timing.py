@@ -7,35 +7,36 @@ import torch
 
 import mr1.seq as pp
 from mr1.library.parts.system import rasters
+from mr1.seq.events import to_float
 from mr1.seq.system import round_to_raster
 
 Time = float | torch.Tensor
 """A time [s]: a number, or a 0-d tensor such as ``event.end`` or ``seq.duration``."""
 
 
-def fill_delay(target: float | None, minimum: Time, system: pp.Opts, name: str) -> float:
+def fill_delay(target: Time | None, minimum: Time, system: pp.Opts, name: str) -> Time:
     """Get the delay on the block raster that extends `minimum` to `target` [s]; 0 without a target."""
     if target is None:
         return 0.0
-    delay = round_to_raster(target - float(minimum), system.block_duration_raster)
-    if delay < 0:
-        raise ValueError(f'{name} must be at least {float(minimum) * 1000:.3f} ms.')
+    delay = round_to_raster(target - minimum, system.block_duration_raster)
+    if to_float(delay) < 0:
+        raise ValueError(f'{name} must be at least {to_float(minimum) * 1000:.3f} ms.')
     return delay
 
 
 def wait(duration: Time) -> pp.Sequence:
     """Get a delay block of `duration` [s]; no block for 0."""
-    return pp.Sequence([pp.Block(min_duration=duration)] if duration > 0 else [])
+    return pp.Sequence([pp.Block(min_duration=duration)] if to_float(duration) > 0 else [])
 
 
-def echo_time(part: pp.Sequence, sample: int | None = None) -> float:
+def echo_time(part: pp.Sequence, sample: int | None = None) -> torch.Tensor:
     """Get the time from the center of the first excitation to an ADC sample of `part` [s].
 
     `sample` counts the samples of all ADCs in `part`; None: the center sample ``n / 2`` of the first ADC.
     """
     if sample is None:
         sample = next(block.adc.num_samples // 2 for block in part if block.adc is not None)
-    return float(part.adc_times().samples[sample] - part.rf_times().excitation[0])
+    return part.adc_times().samples[sample] - part.rf_times().excitation[0]
 
 
 def readout_flat_time(n_samples: int, dwell: float, system: pp.Opts) -> float:

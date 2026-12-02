@@ -3,6 +3,7 @@
 import hashlib
 
 import pytest
+import torch
 
 import mr1.library
 from mr1.seq.pulseq import format_sequence
@@ -74,3 +75,23 @@ def test_cmrf_reports_the_played_tr() -> None:
 def test_empty_contrast_lists_are_refused(name: str, parameter: str) -> None:
     with pytest.raises(ValueError, match='at least one'):
         getattr(mr1.library, name)(**{parameter: ()})
+
+
+@pytest.mark.parametrize(('name', 'tr', 'repetitions'), [('radial_flash', 10e-3, 148), ('epi2d_fid', 0.05, 1)])
+def test_a_tensor_tr_is_differentiable(name: str, tr: float, repetitions: int) -> None:
+    leaf = torch.tensor(tr, dtype=torch.float64, requires_grad=True)
+    seq = getattr(mr1.library, name)(tr=leaf)
+    assert isinstance(seq.definitions['TR'], float)  # definitions are numbers
+    (gradient,) = torch.autograd.grad(seq.duration, leaf)
+    assert float(gradient) == repetitions  # each repetition lasts one TR
+
+
+def test_a_tensor_te_moves_the_samples() -> None:
+    leaf = torch.tensor(3e-3, dtype=torch.float64, requires_grad=True)
+    seq = mr1.library.spiral_flash(te=leaf)
+    assert isinstance(seq.definitions['TE'], float)
+    samples, excitations = seq.adc_times().samples, seq.rf_times().excitation
+    first = samples[samples.detach() > excitations[0].detach()][0]  # the first sample after the noise scan
+    excitation = excitations[excitations.detach() < first.detach()][-1]  # its excitation, after the dummies
+    (gradient,) = torch.autograd.grad(first - excitation, leaf)
+    assert float(gradient) == 1.0  # the time from the excitation to the sample grows with the echo time
