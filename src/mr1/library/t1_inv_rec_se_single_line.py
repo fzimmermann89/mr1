@@ -45,6 +45,8 @@ def t1_inv_rec_se_single_line(
     -------
         The sequence, with the ``FOV``, ``TE`` and ``TR`` definitions.
     """
+    if not inversion_times:
+        raise ValueError('Give at least one inversion time.')
     inversion, time_since_inversion = inversion_prep(system)
     seq = pp.Sequence(system=system)
     for contrast, ti in enumerate(inversion_times):

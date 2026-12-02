@@ -126,13 +126,11 @@ def check_timing(seq: Sequence) -> list[Issue]:
 
     soft_defaults: dict[str, float] = {}
     for i, block in enumerate(seq.blocks):
-        content = float(block.end)
         duration = float(block.duration)
         nonnegative(i, 'block', 'duration', duration)
         raster(i, 'block', 'duration', duration, system.block_duration_raster, 'block duration raster')
-        if content > duration + EPS:
-            message = f'the events end at {content * 1e6:.3f} us, after the block duration {duration * 1e6:.3f} us'
-            errors.append(Issue(i, 'block', 'duration', message))
+        if block.min_duration is not None:
+            nonnegative(i, 'block', 'min_duration', float(block.min_duration))
         if (rf := block.rf) is not None:
             nonnegative(i, 'rf', 'delay', float(rf.delay))
             raster(i, 'rf', 'delay', float(rf.delay), system.rf_raster_time, 'RF raster')
@@ -189,11 +187,14 @@ def check_timing(seq: Sequence) -> list[Issue]:
         if (soft := block.soft_delay) is not None:
             if any(e is not None for e in (block.rf, block.gx, block.gy, block.gz, block.adc)):
                 errors.append(Issue(i, 'soft_delay', 'block', 'a soft delay needs a block without events'))
-            if block.delay is not None or block.fixed_duration is not None:
-                message = 'a soft delay sets the block duration; the block cannot have a delay or fixed duration'
+            if block.min_duration is not None:
+                message = 'a soft delay sets the block duration; the block cannot have a minimum duration'
                 errors.append(Issue(i, 'soft_delay', 'block', message))
-            if duration <= 0:
+            if duration <= 0 or float(soft.end) <= 0:
                 errors.append(Issue(i, 'soft_delay', 'duration', 'soft delay duration must be positive'))
+            elif any(float(trigger.end) > float(soft.end) + EPS for trigger in block.triggers):
+                message = 'the triggers end after the soft delay, so the soft delay does not set the duration'
+                errors.append(Issue(i, 'soft_delay', 'duration', message))
             if float(soft.factor) == 0:
                 errors.append(Issue(i, 'soft_delay', 'factor', 'the factor is zero'))
             else:

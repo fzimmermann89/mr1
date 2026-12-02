@@ -63,6 +63,8 @@ def t2_t2prep_flash(
     -------
         The sequence, with the ``FOV``, ``TE`` and ``TR`` definitions.
     """
+    if not t2_prep_echo_times:
+        raise ValueError('Give at least one T2 preparation echo time.')
     oversampling = 2
     # the longest T2 preparation and its spoiler, on the block raster
     min_cardiac_trigger_delay = ceil_raster(max(t2_prep_echo_times) + 0.05, system.block_duration_raster)

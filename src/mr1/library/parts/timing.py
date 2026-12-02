@@ -34,7 +34,7 @@ def fill_delay(target: float | None, minimum: Time, system: pp.Opts, name: str) 
 
 def wait(duration: Time) -> pp.Sequence:
     """Get a delay block of `duration` [s]; no block for 0."""
-    return pp.Sequence([pp.Block(delay=pp.make_delay(duration))] if duration > 0 else [])
+    return pp.Sequence([pp.Block(min_duration=duration)] if duration > 0 else [])
 
 
 def echo_time(part: pp.Sequence, sample: int | None = None) -> float:

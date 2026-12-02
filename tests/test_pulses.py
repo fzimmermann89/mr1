@@ -173,7 +173,7 @@ def test_equal_leaf_pulses_receive_distinct_gradients() -> None:
     rf1.amplitude = angles[1] / (2 * math.pi * 1e-4)
     adc = make_adc(4, dwell=1e-5, system=SYSTEM)
     seq = Sequence(
-        [Block.from_events(rf0), Block.from_events(duration=5e-3), Block.from_events(rf1), Block.from_events(adc)]
+        [Block.from_events(rf0), Block.from_events(min_duration=5e-3), Block.from_events(rf1), Block.from_events(adc)]
     )
     voxels = point_voxels(
         torch.zeros((1, 3), dtype=torch.float64),
@@ -202,7 +202,7 @@ def test_equal_leaf_pulses_receive_distinct_gradients() -> None:
                     Sequence(
                         [
                             Block.from_events(r0),
-                            Block.from_events(duration=5e-3),
+                            Block.from_events(min_duration=5e-3),
                             Block.from_events(r1),
                             Block.from_events(adc),
                         ]
@@ -248,7 +248,7 @@ def test_opposite_slice_gradients_are_distinct_shapes() -> None:
     )  # fmt: skip
     events = lower(
         Sequence(
-            [Block.from_events(rf, gz), Block.from_events(duration=1e-3), Block.from_events(rf, scale_grad(gz, -1))]
+            [Block.from_events(rf, gz), Block.from_events(min_duration=1e-3), Block.from_events(rf, scale_grad(gz, -1))]
         )
     )
     assert events.pulses is not None
@@ -268,7 +268,7 @@ def test_shapes_are_distinct_when_positions_require_gradients() -> None:
     )
     events = lower(
         Sequence(
-            [Block.from_events(rf, gz), Block.from_events(duration=1e-3), Block.from_events(rf, scale_grad(gz, -1))]
+            [Block.from_events(rf, gz), Block.from_events(min_duration=1e-3), Block.from_events(rf, scale_grad(gz, -1))]
         )
     )
     assert events.pulses is not None

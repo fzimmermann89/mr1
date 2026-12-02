@@ -48,6 +48,8 @@ def t1_inv_rec_gre_single_line(
     -------
         The sequence, with the ``FOV``, ``TE`` and ``TR`` definitions.
     """
+    if not inversion_times:
+        raise ValueError('Give at least one inversion time.')
     inversion, time_since_inversion = inversion_prep(system)
 
     rf, gz, gzr = slice_selective_pulse(system, math.radians(12), slice_thickness)

@@ -1,7 +1,7 @@
 """Timing of block sequences: block starts and durations, and gradient moments at any time.
 
-Differentiable with respect to all event tensors and block durations. Checks only what it relies on: block
-durations, and events that end within their block.
+Differentiable with respect to all event tensors and block durations. Checks only what it relies on: finite,
+nonnegative block durations.
 """
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from mr1.seq.events import EPS, GRADIENT_SLOTS, ZYX, ArbitraryGradient, TrapezoidGradient, trapezoid_corners
+from mr1.seq.events import GRADIENT_SLOTS, ZYX, ArbitraryGradient, TrapezoidGradient, as_float64, trapezoid_corners
 
 if TYPE_CHECKING:
     from mr1.seq.sequence import Block, Sequence
@@ -117,26 +117,30 @@ class _Waveforms:
 
 
 def _block_durations(
-    blocks: list[Block], ends: list[tuple[str, torch.Tensor, torch.Tensor]], device: torch.device
+    blocks: list[Block],
+    ends: list[tuple[str, torch.Tensor, torch.Tensor]],
+    minimum: list[tuple[int, torch.Tensor]],
+    device: torch.device,
 ) -> torch.Tensor:
-    """Get the fixed block durations, or the end of the last event; raise if an event ends after its block."""
-    fixed = [b.fixed_duration for b in blocks]
-    has_fixed = torch.tensor([d is not None for d in fixed], device=device)
-    zero = torch.zeros((), dtype=torch.float64, device=device)
-    duration = stack_scalars([d if d is not None else zero for d in fixed], device)
-    derived = torch.zeros(len(blocks), dtype=torch.float64, device=device)
+    """Get the block durations: the end of the last event, at least the minimum duration.
+
+    Where the last event ends exactly at the minimum duration, the derivative goes to the minimum duration.
+    """
+    duration = torch.zeros(len(blocks), dtype=torch.float64, device=device)
     if ends:
         index = torch.cat([i for _, i, _ in ends])
         end = torch.cat([e for _, _, e in ends])
-        derived = derived.scatter_reduce(0, index, end, reduce='amax', include_self=True)
-    duration = torch.where(has_fixed, duration, derived)
+        duration = duration.scatter_reduce(0, index, end, reduce='amax', include_self=True)
+    if minimum:
+        index = torch.tensor([i for i, _ in minimum], device=device)
+        value = stack_scalars([v for _, v in minimum], device)
+        bad = (~(torch.isfinite(value.detach()) & (value.detach() >= 0))).nonzero()
+        if len(bad):
+            raise ValueError(f'Block {minimum[int(bad[0, 0])][0]} needs a finite, nonnegative minimum duration')
+        duration = duration.index_put((index,), value + torch.relu(duration[index] - value))
     bad = (~(torch.isfinite(duration.detach()) & (duration.detach() >= 0))).nonzero()
     if len(bad):
         raise ValueError(f'Block {int(bad[0, 0])} needs a finite, nonnegative duration')
-    for name, block_index, event_end in ends:
-        late = (event_end.detach() > duration.detach()[block_index] + EPS).nonzero()
-        if len(late):
-            raise ValueError(f'The {name} of block {int(block_index[late[0, 0]])} ends after the block')
     return duration
 
 
@@ -148,7 +152,7 @@ class Timing:
         first_event = next((e for b in blocks for e in b.events()), None)
         first_tensor = next(iter(first_event.tensors()))[1] if first_event is not None else None
         if first_tensor is None:
-            first_tensor = next((b.fixed_duration for b in blocks if b.fixed_duration is not None), None)
+            first_tensor = next((as_float64(b.min_duration) for b in blocks if b.min_duration is not None), None)
         self.device = device = first_tensor.device if first_tensor is not None else torch.device('cpu')
 
         rfs = [(i, b.rf) for i, b in enumerate(blocks) if b.rf is not None]
@@ -176,17 +180,14 @@ class Timing:
             index = torch.tensor([i for i, _ in triggers], device=device)
             ends.append(('trigger', index, stack_scalars([t.end for _, t in triggers], device)))
         for i, b in enumerate(blocks):
-            others = (b.rf, b.gx, b.gy, b.gz, b.adc, b.delay, b.fixed_duration)
+            others = (b.rf, b.gx, b.gy, b.gz, b.adc, b.min_duration)
             if b.soft_delay is not None and any(other is not None for other in others):
                 raise ValueError(
-                    f'Block {i} has a soft delay, which sets the block duration, together with events, a delay '
-                    'or a fixed duration'
+                    f'Block {i} has a soft delay, which sets the block duration, together with events '
+                    'or a minimum duration'
                 )
-        for name, slot in (('delay', 'delay'), ('soft delay', 'soft_delay')):
-            present = [(i, getattr(b, slot)) for i, b in enumerate(blocks) if getattr(b, slot) is not None]
-            if present:
-                index = torch.tensor([i for i, _ in present], device=device)
-                ends.append((name, index, stack_scalars([e.end for _, e in present], device)))
+        minimum = [(i, b.soft_delay.end) for i, b in enumerate(blocks) if b.soft_delay is not None]
+        minimum += [(i, as_float64(b.min_duration)) for i, b in enumerate(blocks) if b.min_duration is not None]
 
         self.waveforms = {axis: _Waveforms(blocks, axis, device) for axis in _AXES}
         rotated = [(i, b.rotation) for i, b in enumerate(blocks) if b.rotation is not None]
@@ -199,7 +200,9 @@ class Timing:
         for axis, waveforms in self.waveforms.items():
             if (axis_ends := waveforms.ends()) is not None:
                 ends.append((f'{axis} gradient', *axis_ends))
-        self.duration = _block_durations(blocks, ends, device) if blocks else torch.zeros(0, dtype=torch.float64)
+        self.duration = (
+            _block_durations(blocks, ends, minimum, device) if blocks else torch.zeros(0, dtype=torch.float64)
+        )
         self.start = torch.cumsum(self.duration, 0) - self.duration
 
     def moments(self, query: torch.Tensor) -> torch.Tensor:

@@ -64,7 +64,7 @@ def spiral_flash(
         max_arm_duration=max_arm_duration,
     )
     spoil = pp.Block(gz=pp.make_trapezoid('z', area=4 / slice_thickness, duration=0.8e-3, system=system))
-    dummy = pp.Block(delay=pp.make_delay(spiral.arms[0].duration))  # no gradients and no ADC
+    dummy = pp.Block(min_duration=spiral.arms[0].duration)  # no gradients and no ADC
 
     excitation = pp.Sequence([pp.Block(rf=rf, gz=gz), pp.Block(gz=gzr)])
     min_te = float(excitation.duration - excitation.rf_times().excitation[0]) + spiral.time_to_echo

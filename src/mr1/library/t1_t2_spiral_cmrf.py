@@ -77,7 +77,7 @@ def t1_t2_spiral_cmrf(
     tr_delay = round_to_raster(tr - min_tr + label_time, system.grad_raster_time)
     if tr_delay < 0:
         raise ValueError(f'TR must be at least {min_tr * 1000:.3f} ms.')
-    next_line = pp.Block(delay=pp.make_delay(tr_delay), labels=(pp.make_label('LIN', 1, 'INC'),))
+    next_line = pp.Block(min_duration=tr_delay, labels=(pp.make_label('LIN', 1, 'INC'),))
     golden_angle = 2 * math.pi * (1 - 2 / (1 + math.sqrt(5)))
     arm_angles = 2 * np.pi / len(spiral.arms) * np.arange(len(spiral.arms))
 
@@ -95,7 +95,7 @@ def t1_t2_spiral_cmrf(
 
     seq = pp.Sequence(system=system)
     seq += noise_scan(spiral.adc, system)
-    seq.append(pp.Block(delay=pp.make_delay(label_time), labels=(pp.make_label('LIN', 0),)))
+    seq.append(pp.Block(min_duration=label_time, labels=(pp.make_label('LIN', 0),)))
     for heartbeat in range(n_heartbeats):
         prep = preparations[heartbeat % 5]
         seq += cardiac_trigger(min_cardiac_trigger_delay - float(prep.duration), soft_delay) + prep

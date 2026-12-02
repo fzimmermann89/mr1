@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import math
 import numbers
 import operator
 from collections.abc import Callable, Iterable, Mapping, MutableSequence
@@ -56,8 +57,8 @@ class Block:
     """One block of a sequence, as in a Pulseq file: events that play during one time slot.
 
     The block holds the given events themselves; `from_events` builds a block from loose events
-    like ``pypulseq.Sequence.add_block``. Without `fixed_duration`, the block lasts until its last
-    event ends; a `delay` is an event that only sets a minimum duration.
+    like ``pypulseq.Sequence.add_block``. The block lasts until its last event ends, at least `min_duration`:
+    its `duration` follows the current events, e.g. after ``block.replace(gx=longer_gradient)``.
     """
 
     rf: RF | None = None
@@ -65,8 +66,6 @@ class Block:
     gy: Gradient | None = None
     gz: Gradient | None = None
     adc: ADC | None = None
-    delay: Delay | None = None
-    """Minimum duration of the block."""
     soft_delay: SoftDelay | None = None
     """Duration the scanner operator can adjust; only in blocks without RF, gradient or ADC events."""
     rotation: Rotation | None = None
@@ -75,33 +74,37 @@ class Block:
     labels: tuple[Label, ...] = ()
     """Label operations, applied in order (all ``'SET'`` before ``'INC'``) at the start of the block."""
     triggers: tuple[Trigger, ...] = ()
-    fixed_duration: torch.Tensor | None = None
-    """Exact block duration [s]; None: until the last event ends. A number becomes a float64 tensor."""
+    min_duration: Scalar | None = None
+    """Minimum block duration [s], e.g. a delay; None: until the last event ends. A number becomes a float64 tensor."""
 
     def __setattr__(self, name: str, value: Any) -> None:
-        """Set a field; a `fixed_duration` given as a number becomes a 0-d float64 tensor."""
-        if name == 'fixed_duration' and value is not None:
+        """Set a field; a `min_duration` given as a number becomes a 0-d float64 tensor."""
+        if name == 'min_duration' and value is not None:
+            if isinstance(value, bool) or not isinstance(value, torch.Tensor | numbers.Real):
+                raise TypeError(f'A minimum block duration is a number or a tensor, got {value!r}')
             value = as_float64(value)
             if value.ndim != 0:
                 raise ValueError(f'A block duration must be a scalar, got shape {tuple(value.shape)}')
+            if not 0 <= float(value.detach()) < math.inf:
+                raise ValueError(f'A minimum block duration must be finite and nonnegative, got {float(value)}')
         object.__setattr__(self, name, value)
 
     @classmethod
-    def from_events(cls, *events: BlockItem | Block | None, duration: Scalar | None = None) -> Block:
+    def from_events(cls, *events: BlockItem | Block | None, min_duration: Scalar | None = None) -> Block:
         """Create a block from events, like ``pypulseq.Sequence.add_block``.
 
         The block holds copies of the events (`Event.snapshot`), so changing an event afterwards, also
         in place, does not change the block; tensors that require gradients stay shared. Gradients go to
-        the slot of their `channel`. `Delay`s and numbers are minimum durations; a `Block` adds its events,
-        labels and triggers, and its fixed duration or delay as a minimum duration. None is skipped.
+        the slot of their `channel`. `Delay`s, numbers and `min_duration` are minimum durations, of which the
+        longest counts; a `Block` adds its events, labels, triggers and minimum duration. None is skipped.
 
         Parameters
         ----------
         events
             RF pulse, gradients, ADC, labels, triggers, a soft delay, a rotation (`mr2.data.Rotation`),
             delays and blocks; at most one RF pulse, ADC, soft delay, rotation and gradient per channel.
-        duration
-            Exact block duration [s]. None: until the last event ends, at least the minimum durations.
+        min_duration
+            Minimum block duration [s], like a delay among the events.
         """
         from mr2.data import Rotation
 
@@ -115,6 +118,10 @@ class Block:
                 raise ValueError(f'A block has only one {slot} event')
             setattr(block, slot, value)
 
+        if min_duration is not None:
+            checked = cls(min_duration=min_duration).min_duration  # validated
+            assert checked is not None
+            minimum.append(as_float64(checked))
         for event in events:
             if event is None:
                 continue
@@ -126,10 +133,8 @@ class Block:
                     put('rotation', event.rotation)
                 triggers += [trigger.snapshot() for trigger in event.triggers]
                 labels += event.labels
-                if event.fixed_duration is not None:
-                    minimum.append(event.fixed_duration)
-                elif event.delay is not None:
-                    minimum.append(event.delay.delay)
+                if event.min_duration is not None:
+                    minimum.append(as_float64(event.min_duration))
             elif isinstance(event, bool):
                 raise TypeError(f'Not an event: {event!r}')
             elif isinstance(event, torch.Tensor | numbers.Real):
@@ -166,23 +171,14 @@ class Block:
         if block.soft_delay is not None:
             if any(e is not None for e in (block.rf, block.gx, block.gy, block.gz, block.adc)):
                 raise ValueError('A soft delay cannot be combined with RF, gradient or ADC events')
-            if minimum or duration is not None:
-                raise ValueError('A soft delay sets its own duration; do not give delays or duration=')
-        if duration is not None and minimum:
-            raise ValueError('Give either a duration or minimum durations (delays), not both')
+            if minimum:
+                raise ValueError('A soft delay sets its own duration; do not give delays or min_duration=')
         if any(float(m.detach()) < 0 for m in minimum):
             raise ValueError('A block delay must be nonnegative')
         if len(minimum) == 1:
-            block.delay = Delay(minimum[0] if minimum[0].requires_grad else minimum[0].clone())
+            block.min_duration = minimum[0] if minimum[0].requires_grad else minimum[0].clone()
         elif minimum:
-            block.delay = Delay(torch.stack([m.to(minimum[0].device) for m in minimum]).max())
-        if duration is not None:
-            fixed = as_float64(duration)
-            if fixed.ndim != 0:
-                raise ValueError(f'A block duration must be a scalar, got shape {tuple(fixed.shape)}')
-            if float(fixed.detach()) < 0:
-                raise ValueError('A block duration must be nonnegative')
-            block.fixed_duration = fixed if fixed.requires_grad else fixed.clone()
+            block.min_duration = torch.stack([m.to(minimum[0].device) for m in minimum]).max()
         return block
 
     def replace(self, **changes: Any) -> Block:
@@ -228,16 +224,15 @@ class Block:
             gy=convert(self.gy),
             gz=convert(self.gz),
             adc=convert(self.adc),
-            delay=convert(self.delay),
             soft_delay=convert(self.soft_delay),
             rotation=convert(self.rotation),
             triggers=tuple(convert(t) for t in self.triggers),
-            fixed_duration=convert(self.fixed_duration, True),
+            min_duration=convert(self.min_duration, True),
         )
 
     def events(self) -> list[Event]:
-        """Get the events that are present: RF, gradients, ADC, delay, soft delay and triggers."""
-        slots = (self.rf, self.gx, self.gy, self.gz, self.adc, self.delay, self.soft_delay, *self.triggers)
+        """Get the events that are present: RF, gradients, ADC, soft delay and triggers."""
+        slots = (self.rf, self.gx, self.gy, self.gz, self.adc, self.soft_delay, *self.triggers)
         return [event for event in slots if event is not None]
 
     @property
@@ -250,14 +245,20 @@ class Block:
 
     @property
     def duration(self) -> torch.Tensor:
-        """Block duration [s]: `fixed_duration`, or the end of the last event."""
-        return self.end if self.fixed_duration is None else self.fixed_duration
+        """Block duration [s]: the end of the last event, at least `min_duration`.
+
+        Where the last event ends exactly at `min_duration`, the derivative goes to `min_duration`.
+        """
+        if self.min_duration is None:
+            return self.end
+        minimum = as_float64(self.min_duration)
+        return minimum + torch.relu(self.end.to(minimum.device) - minimum)
 
     def __repr__(self) -> str:
         """Show the events that are present."""
         present = [(f.name, getattr(self, f.name)) for f in dataclasses.fields(self)]
         names = [name for name, value in present if value is not None and not (isinstance(value, tuple) and not value)]
-        return f'Block({", ".join(names)})'.replace('fixed_duration', 'duration')
+        return f'Block({", ".join(names)})'
 
 
 @dataclass(eq=False)
@@ -286,14 +287,14 @@ class Sequence(MutableSequence[Block]):
         if self.larmor_frequency is None and self.system is not None:
             self.larmor_frequency = self.system.larmor_frequency
 
-    def add_block(self, *events: BlockItem | Block | None, duration: Scalar | None = None) -> None:
+    def add_block(self, *events: BlockItem | Block | None, min_duration: Scalar | None = None) -> None:
         """Append a block of events, ``seq.append(Block.from_events(*events))``, like ``pypulseq.Sequence.add_block``.
 
         The block holds copies of the events (see `Block.from_events`), so changing an event afterwards does
         not change blocks that were added before. A block among the events adds its events, e.g.
         to label one block of a part: ``seq.add_block(readout[0], make_label('LIN', 3))``.
         """
-        self.append(Block.from_events(*events, duration=duration))
+        self.append(Block.from_events(*events, min_duration=min_duration))
 
     @property
     def duration(self) -> torch.Tensor:
@@ -538,7 +539,9 @@ class Sequence(MutableSequence[Block]):
             for event in self.unique_events()
             for name, tensor in event.tensors()
         ]
-        fields += [('Block.fixed_duration', b.fixed_duration) for b in self.blocks if b.fixed_duration is not None]
+        fields += [
+            ('Block.min_duration', as_float64(b.min_duration)) for b in self.blocks if b.min_duration is not None
+        ]
         seen: dict[int, torch.Tensor] = {}
         for name, tensor in fields:
             if tensor.requires_grad:

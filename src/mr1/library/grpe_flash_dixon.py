@@ -111,7 +111,7 @@ def grpe_flash_dixon(
     min_te, min_tr = echo_time(shortest, readout.n_pre_echo), float(shortest.duration)
     te_delay = fill_delay(te, min_te, system, 'TE')
     tr_delay = fill_delay(tr, min_tr + te_delay, system, 'TR')
-    skip_train = pp.Block(delay=pp.make_delay(train.duration))  # dummy spokes: no readout
+    skip_train = pp.Block(min_duration=train.duration)  # dummy spokes: no readout
 
     seq = pp.Sequence(system=system)
     seq += noise_scan(readout.adc, system, partition_label='PAR')

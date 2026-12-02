@@ -107,7 +107,7 @@ def bssfp(
     prep_delay = round((tr / 2 - RF_DURATION) / raster) * raster
     preparation = [
         Block.from_events(_pulse(flip_angle / 2, math.pi, use='preparation')),
-        Block.from_events(duration=prep_delay),
+        Block.from_events(min_duration=prep_delay),
     ]
     return Sequence(preparation + blocks, definitions={'FOV': [fov, fov, slice_thickness]})
 

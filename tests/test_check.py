@@ -68,7 +68,7 @@ def test_gradient_and_slew_limits_on_the_physical_axes() -> None:
 def test_siemens_adc_rules() -> None:
     def adc_issues(num_samples: int, dwell: float = 1e-6, **definitions: float) -> set[tuple[str, str]]:
         adc = make_adc(num_samples, dwell=dwell, system=SYSTEM)
-        seq = Sequence([Block(adc=adc, fixed_duration=math.ceil(float(adc.end) / 1e-5 + 2) * 1e-5)], system=SYSTEM)
+        seq = Sequence([Block(adc=adc, min_duration=math.ceil(float(adc.end) / 1e-5 + 2) * 1e-5)], system=SYSTEM)
         seq.definitions.update(definitions)  # type: ignore[call-arg]
         return issues(seq)
 
@@ -83,9 +83,9 @@ def test_siemens_adc_rules() -> None:
 
 def test_siemens_block_and_extension_rules() -> None:
     assert ('block', 'duration') in issues(
-        Sequence([Block(fixed_duration=15e-6)], system=Opts(block_duration_raster=1e-6))
+        Sequence([Block(min_duration=15e-6)], system=Opts(block_duration_raster=1e-6))
     )
-    assert issues(Sequence([Block(fixed_duration=15e-6)], system=Opts(block_duration_raster=1e-6)), None) == set()
+    assert issues(Sequence([Block(min_duration=15e-6)], system=Opts(block_duration_raster=1e-6)), None) == set()
     labelled = Sequence([Block(labels=(make_label('TRID', 1),)), Block(labels=(make_label('TRID', 2),))])
     assert [issue.field for issue in labelled.check()] == ['TRID']  # reported once
     triggers = Block(triggers=(make_trigger('physio1', duration=1e-4), make_trigger('physio2', duration=1e-4)))
@@ -117,7 +117,7 @@ def test_steps_in_zero_time_break_the_limits() -> None:
 def test_spikes_at_one_instant_break_the_limits() -> None:
     peak = 100 * SYSTEM.max_grad
     spike = TrapezoidGradient(amplitude=peak, rise_time=0.0, flat_time=0.0, fall_time=0.0, delay=1e-4, channel='x')
-    found = issues(Sequence([Block(gx=spike, fixed_duration=2e-4)], system=SYSTEM))
+    found = issues(Sequence([Block(gx=spike, min_duration=2e-4)], system=SYSTEM))
     assert ('gradients', 'x') in found
 
 
@@ -126,9 +126,9 @@ def test_a_gradient_ending_early_ends_at_zero() -> None:
     early = ArbitraryGradient(
         waveform=torch.tensor([0.0, small]), first=0.0, last=small, time=torch.tensor([0.0, 1e-4]), channel='y'
     )
-    alone = issues(Sequence([Block(gy=early, fixed_duration=2e-4)], system=SYSTEM))
+    alone = issues(Sequence([Block(gy=early, min_duration=2e-4)], system=SYSTEM))
     zero = make_arbitrary_grad('x', torch.zeros(20), first=0, last=0, system=SYSTEM)
-    together = issues(Sequence([Block(gx=zero, gy=early, fixed_duration=2e-4)], system=SYSTEM))
+    together = issues(Sequence([Block(gx=zero, gy=early, min_duration=2e-4)], system=SYSTEM))
     assert ('gy', 'last') in alone and ('gy', 'last') in together  # the same verdict either way
 
 
@@ -148,7 +148,7 @@ def test_more_siemens_adc_rules() -> None:
     def adc_issues(num_samples: int, dwell: float = 1e-6, system: Opts = SYSTEM, **definitions: float) -> set:
         adc = make_adc(num_samples, dwell=dwell, system=system)
         duration = math.ceil(float(adc.end) / 1e-5 + 2) * 1e-5
-        seq = Sequence([Block(adc=adc, fixed_duration=duration)], system=system)
+        seq = Sequence([Block(adc=adc, min_duration=duration)], system=system)
         seq.definitions.update(definitions)  # type: ignore[call-arg]
         return issues(seq)
 
@@ -157,7 +157,7 @@ def test_more_siemens_adc_rules() -> None:
     assert ('adc', 'num_samples') in adc_issues(10004, MaxAdcSegmentLength=5002)  # segments of 5.002 ms
     tight = Opts(adc_dead_time=0)
     adc = make_adc(100, dwell=1e-6, system=tight)
-    assert ('adc', 'duration') in issues(Sequence([Block(adc=adc, fixed_duration=1e-4)], system=tight))
+    assert ('adc', 'duration') in issues(Sequence([Block(adc=adc, min_duration=1e-4)], system=tight))
 
 
 def test_more_siemens_extension_rules() -> None:
@@ -192,15 +192,15 @@ def test_check_on_cuda_with_rotations() -> None:
 
 def test_rules_from_the_third_review() -> None:
     nan = ArbitraryGradient(waveform=torch.full((2,), math.nan), first=math.nan, last=math.nan, channel='x')
-    assert ('gx', 'waveform') in issues(Sequence([Block(gx=nan, fixed_duration=1e-4)], system=SYSTEM), None)
-    rotated = Sequence([Block(fixed_duration=1e-4, rotation=make_rotation(phi=1.0))], system=SYSTEM)
+    assert ('gx', 'waveform') in issues(Sequence([Block(gx=nan, min_duration=1e-4)], system=SYSTEM), None)
+    rotated = Sequence([Block(min_duration=1e-4, rotation=make_rotation(phi=1.0))], system=SYSTEM)
     assert ('block', 'rotation') in issues(rotated) and ('block', 'rotation') not in issues(rotated, None)
     adc = make_adc(120, dwell=1e-6, system=SYSTEM)
     modulated = adc.replace(phase_modulation=torch.tensor([0.0, 1.0] * 60))
-    assert ('adc', 'phase_modulation') in issues(Sequence([Block(adc=modulated, fixed_duration=2e-4)], system=SYSTEM))
+    assert ('adc', 'phase_modulation') in issues(Sequence([Block(adc=modulated, min_duration=2e-4)], system=SYSTEM))
 
     def oversampled(factor: float) -> set[tuple[str, str]]:
-        seq = Sequence([Block(adc=adc, fixed_duration=2e-4)], system=SYSTEM)
+        seq = Sequence([Block(adc=adc, min_duration=2e-4)], system=SYSTEM)
         seq.definitions['ReadoutOversamplingFactor'] = factor
         return issues(seq)
 
@@ -211,7 +211,7 @@ def test_rules_from_the_third_review() -> None:
 
 
 def test_rules_from_the_fourth_review() -> None:
-    off_raster = Sequence([Block(fixed_duration=15e-6)])  # off the 10 us block raster of the system
+    off_raster = Sequence([Block(min_duration=15e-6)])  # off the 10 us block raster of the system
     assert [issue.field for issue in off_raster.check()] == ['duration']  # once, from check_timing
     for value in ([1.0, 2.0], math.nan, 'two'):
         seq = Sequence()
@@ -252,3 +252,9 @@ def test_siemens_definitions_take_any_real_scalar() -> None:
     seq = Sequence()
     seq.definitions['ReadoutOversamplingFactor'] = True  # type: ignore[typeddict-item]
     assert ('definitions', 'ReadoutOversamplingFactor') in issues(seq)
+
+
+def test_triggers_ending_after_a_soft_delay_are_issues() -> None:
+    soft = make_soft_delay('TE', default_duration=1e-4)
+    block = Block(soft_delay=soft, triggers=(make_trigger('physio1', duration=5e-4),))
+    assert ('soft_delay', 'duration') in issues(Sequence([block], system=SYSTEM), None)

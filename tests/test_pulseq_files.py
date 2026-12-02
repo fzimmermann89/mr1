@@ -167,17 +167,17 @@ def test_versions_rasters_and_signature() -> None:
 
 
 def test_writing_checks_rasters() -> None:
-    seq = Sequence([Block.from_events(duration=1.5e-5)])
+    seq = Sequence([Block.from_events(min_duration=1.5e-5)])
     with pytest.raises(ValueError, match='block duration raster'):
         format_sequence(seq)
     gradient = ms.make_trapezoid('x', area=10.0, duration=1e-3)
     gradient.delay = torch.tensor(1.5e-6, dtype=torch.float64)
     with pytest.raises(ValueError, match='whole number of microseconds'):
-        format_sequence(Sequence([Block.from_events(gradient, duration=2e-3)]))
+        format_sequence(Sequence([Block.from_events(gradient, min_duration=2e-3)]))
 
 
 def test_definitions_keep_their_precision() -> None:
-    seq = Sequence([Block.from_events(duration=1e-3)], system=SYSTEM)
+    seq = Sequence([Block.from_events(min_duration=1e-3)], system=SYSTEM)
     seq.definitions['TE'] = torch.tensor(2.5e-3, dtype=torch.float64)  # a 0-d tensor, as scripts compute it
     seq.definitions['FOV'] = [0.256, 0.256, 0.003]
     text = format_sequence(seq)
@@ -300,13 +300,31 @@ def test_writer_refuses_values_an_interpreter_would_misread() -> None:
             format_sequence(soft(**fields))
     adc = ms.make_adc(10, dwell=2e-6)
     with pytest.raises(ValueError, match='dwell'):
-        format_sequence(Sequence([Block(adc=adc.replace(dwell=2e-6 + 5e-10), fixed_duration=1e-4)]))
+        format_sequence(Sequence([Block(adc=adc.replace(dwell=2e-6 + 5e-10), min_duration=1e-4)]))
     triggers = (ms.make_trigger('physio1', duration=1e-4), ms.make_trigger('osc0', duration=1e-4))
     assert len(parse(format_sequence(Sequence([Block(triggers=triggers)])))[0].triggers) == 2  # the format allows it
 
 
 def test_writer_updates_a_total_duration() -> None:
-    seq = Sequence([Block(fixed_duration=1e-3)] * 3)
+    seq = Sequence([Block(min_duration=1e-3)] * 3)
     seq.definitions['TotalDuration'] = 1.0  # e.g. from a file that was then shortened
     assert parse(format_sequence(seq)).definitions['TotalDuration'] == pytest.approx(3e-3)
-    assert 'TotalDuration' not in parse(format_sequence(Sequence([Block(fixed_duration=1e-3)]))).definitions
+    assert 'TotalDuration' not in parse(format_sequence(Sequence([Block(min_duration=1e-3)]))).definitions
+
+
+def test_reader_refuses_events_that_do_not_fit_the_block() -> None:
+    text = format_sequence(Sequence([Block(gx=ms.make_trapezoid('x', area=100.0, duration=1e-3))]))
+    shortened = re.sub(r'(\[BLOCKS\]\n(?:#.*\n)*1 )100 ', r'\g<1>50 ', text)
+    assert shortened != text
+    with warnings.catch_warnings(), pytest.raises(PulseqError, match='after the block duration'):
+        warnings.simplefilter('ignore')  # the signature no longer matches
+        parse(shortened)
+    trigger = ms.make_trigger('physio1', duration=5e-4)
+    soft = ms.make_soft_delay('TE', default_duration=5e-4)
+    text = format_sequence(Sequence([Block(soft_delay=soft, triggers=(trigger,))]))
+    for ticks, match in (('10', 'after the block duration'), ('-10', 'negative')):
+        changed = re.sub(r'(\[BLOCKS\]\n(?:#.*\n)*1 )50 ', rf'\g<1>{ticks} ', text)
+        assert changed != text
+        with warnings.catch_warnings(), pytest.raises(PulseqError, match=match):
+            warnings.simplefilter('ignore')
+            parse(changed)

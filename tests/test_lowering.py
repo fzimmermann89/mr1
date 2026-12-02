@@ -9,7 +9,7 @@ from mr2.data import Rotation
 
 from mr1.pdg import lower
 from mr1.seq import ADC, RF, ArbitraryGradient, Block, Label, Sequence, TrapezoidGradient
-from tests.helper import excitation, pulse, trapezoid
+from tests.helper import excitation, pulse
 
 
 def test_events_split_at_pulse_centers_and_adc_samples() -> None:
@@ -17,7 +17,7 @@ def test_events_split_at_pulse_centers_and_adc_samples() -> None:
     slice_selection = TrapezoidGradient(amplitude=1e4, rise_time=0.0, flat_time=2e-4, fall_time=0.0, channel='z')
     seq = Sequence(
         [
-            Block.from_events(duration=1.0),  # before the first pulse: dropped
+            Block.from_events(min_duration=1.0),  # before the first pulse: dropped
             Block.from_events(rf, slice_selection),
             Block.from_events(ADC(num_samples=2, dwell=1e-4), Label('LIN', 3)),
             Block.from_events(pulse(math.pi, 2e-4)),
@@ -40,7 +40,7 @@ def test_pulse_at_the_sequence_end_starts_the_last_repetition() -> None:
     end_pulse = RF(signal=1.0 * torch.ones(2, dtype=torch.complex128), center=1e-3, time=[0.0, 1e-3])
     blocks = [
         Block.from_events(pulse(0.1, 1e-3)),
-        *(Block.from_events(duration=1e-3) for _ in range(8)),
+        *(Block.from_events(min_duration=1e-3) for _ in range(8)),
         Block.from_events(end_pulse),
     ]
     events = lower(Sequence(blocks))
@@ -123,7 +123,7 @@ def test_lowering_is_differentiable() -> None:
     duration = torch.tensor(1e-3, dtype=torch.float64, requires_grad=True)
     rise = torch.tensor(0.0, dtype=torch.float64, requires_grad=True)
     gradient = TrapezoidGradient(amplitude, rise_time=rise, flat_time=5e-4, fall_time=1e-4, channel='x')
-    seq = Sequence([Block.from_events(pulse(1.0, 1e-4)), Block.from_events(gradient, duration=duration)])
+    seq = Sequence([Block.from_events(pulse(1.0, 1e-4)), Block.from_events(gradient, min_duration=duration)])
     events = lower(seq)
     (events.gradm[:, 2].sum() + events.event_time.sum()).backward()
     torch.testing.assert_close(float(amplitude.grad), 5.5e-4)
@@ -147,13 +147,8 @@ def test_corner_ties_keep_time_derivatives() -> None:
 
 INVALID: dict[str, tuple[Callable[[], list[Block]], type[Exception], str]] = {
     'no RF pulse': (lambda: [Block.from_events(ADC(num_samples=2, dwell=1e-5))], ValueError, 'no RF pulse'),
-    'event after block end': (
-        lambda: [excitation(), Block.from_events(trapezoid(1.0, 1e-3), duration=1e-4)],
-        ValueError,
-        'ends after the block',
-    ),
     'non-finite block duration': (
-        lambda: [Block.from_events(pulse(1.0, 1e-3), duration=float('nan'))],
+        lambda: [Block.from_events(pulse(1.0, 1e-3), min_duration=float('nan'))],
         ValueError,
         'finite',
     ),

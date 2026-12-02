@@ -204,7 +204,7 @@ def _section(comments: list[str], header: str, rows: Iterable[tuple[int, tuple]]
 def format_sequence(seq: Sequence) -> str:
     """Write a sequence as the text of a Pulseq 1.5 file, see `write`."""
     writer = _Writer(seq)
-    durations = Timing(seq).duration.detach().cpu().tolist()  # validated: finite, and no event ends after its block
+    durations = Timing(seq).duration.detach().cpu().tolist()  # validated: finite and nonnegative
     block_rows = []
     for number, (block, duration) in enumerate(zip(seq.blocks, durations, strict=True), start=1):
         ticks = duration / writer.block_raster

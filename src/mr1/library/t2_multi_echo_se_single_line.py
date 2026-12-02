@@ -41,6 +41,8 @@ def t2_multi_echo_se_single_line(
     -------
         The sequence, with the ``FOV``, ``TE`` and ``TR`` definitions.
     """
+    if not echo_times:
+        raise ValueError('Give at least one echo time.')
     seq = pp.Sequence(system=system)
     played_echo_times = []  # on the block raster
     for contrast, te in enumerate(echo_times):

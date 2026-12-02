@@ -45,6 +45,8 @@ def t1rho_se_single_line(
     -------
         The sequence, with the ``FOV``, ``TE`` and ``TR`` definitions.
     """
+    if not spin_lock_times:
+        raise ValueError('Give at least one spin-lock time.')
     spin_lock_times = tuple(round_to_raster(t, system.block_duration_raster) for t in spin_lock_times)
     seq = pp.Sequence(system=system)
     for contrast, spin_lock_time in enumerate(spin_lock_times):

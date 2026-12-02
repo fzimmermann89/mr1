@@ -154,8 +154,8 @@ def test_frequency_offsets_are_a_change_of_frame() -> None:
         rf.freq_offset = offset
         adc = ADC(num_samples=4, dwell=1e-5, delay=2e-5, freq_offset=offset)
         blocks = [
-            Block.from_events(rf, duration=1e-3 + 1e-4),
-            Block.from_events(duration=gap - 1e-3 - 1e-4),
+            Block.from_events(rf, min_duration=1e-3 + 1e-4),
+            Block.from_events(min_duration=gap - 1e-3 - 1e-4),
             Block.from_events(adc),
         ]
         model = mr1.PDGSignalModel(
@@ -267,14 +267,14 @@ def test_voxels_without_m0_do_not_change_the_plan() -> None:
 
 def test_flip_angle_optimization_steps() -> None:
     """The pattern of examples/optimize_flip_angles.py: every step sets the pulses from the leaf angles."""
-    seq = mr1.seq.Sequence([excitation(), Block.from_events(duration=2e-3)])
+    seq = mr1.seq.Sequence([excitation(), Block.from_events(min_duration=2e-3)])
     for _ in range(2):
         seq += [
             Block.from_events(pulse(math.radians(120), 1e-4, use='refocusing')),
-            Block.from_events(duration=4e-3),
+            Block.from_events(min_duration=4e-3),
             Block.from_events(ADC(1, 1e-5)),
         ]
-        seq.append(Block.from_events(duration=4e-3))
+        seq.append(Block.from_events(min_duration=4e-3))
     refocusing = [block.rf for block in seq if block.rf is not None and block.rf.use == 'refocusing']
     model = mr1.PDGSignalModel(seq, fov=FOV)
     unit = refocusing[0].signal.detach() / refocusing[0].signal.detach().abs().max()
@@ -410,7 +410,9 @@ def test_invalid_model_inputs() -> None:
     assert mr1.PDGSignalModel(without_fov, fov=FOV)(**maps())[0].shape == (1, 1, 1, N, N)
     with pytest.raises(ValueError, match='no ADC samples'):
         mr1.PDGSignalModel(
-            mr1.seq.Sequence([excitation(), Block.from_events(duration=1e-3)], definitions={'FOV': [0.2, 0.2, 0.005]})
+            mr1.seq.Sequence(
+                [excitation(), Block.from_events(min_duration=1e-3)], definitions={'FOV': [0.2, 0.2, 0.005]}
+            )
         )(**maps())
 
 
@@ -582,13 +584,13 @@ def test_graph_merge_preserves_emitted_signal_of_all_tissues() -> None:
     seq = mr1.seq.Sequence(
         [
             Block.from_events(p90),
-            Block.from_events(duration=10e-3),
+            Block.from_events(min_duration=10e-3),
             Block.from_events(p90),
-            Block.from_events(duration=10e-3),
+            Block.from_events(min_duration=10e-3),
             Block.from_events(adc),
-            Block.from_events(duration=10e-3),
+            Block.from_events(min_duration=10e-3),
             Block.from_events(p180),
-            Block.from_events(duration=20e-3),
+            Block.from_events(min_duration=20e-3),
             Block.from_events(adc),
         ]
     )

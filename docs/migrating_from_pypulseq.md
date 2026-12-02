@@ -16,6 +16,11 @@ small, local edit.
 
   `seq.duration` sums every block, so call it once, not once per TR. To measure what you
   just added, remember `len(seq)` and use `seq[first:].duration`, which is a slice.
+- **Block durations.** A block lasts until its last event ends, at least `block.min_duration`.
+  `make_delay(t)` among the events of `add_block` sets the minimum duration, as in pypulseq, or write
+  `Block(gx=g, min_duration=t)`; `add_block(..., min_duration=t)` is the same. `block.duration` follows the
+  current events, so a block grows when an event gets longer. A file's block durations are read as minimum
+  durations; a file whose events do not fit its blocks is refused.
 - **A sequence is a list of blocks.** `seq.add_block(*events)` is `seq.append(Block.from_events(*events))`.
   `Block.from_events` copies its events, as pypulseq's event library does: changing an event afterwards
   (`rf.phase_offset = ...`, `gy.amplitude = -gy.amplitude`) affects only blocks built later.
@@ -106,7 +111,7 @@ to add, instead of taking `seq` and adding blocks to it. Its duration is then `p
 |---|---|
 | `seq, duration, t = add_t1_inv_prep(seq, system)` | `prep, t = inversion_prep(system)`, then `seq += prep`; `prep.duration` |
 | `seq, times = readout.add_to_seq(seq, n)` | `train, times = echo_train(readout, n, system)`, then `seq += train` |
-| a dummy sequence, built only to measure a readout | `pp.make_delay(train.duration)` |
+| a dummy sequence, built only to measure a readout | `pp.Block(min_duration=train.duration)` |
 
 Build a part once and add it as often as needed: the repeats share their blocks, and the
 writer stores each event once. `Block.from_events` and `add_block` also take a block among loose events, e.g. to label

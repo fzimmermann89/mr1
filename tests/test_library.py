@@ -39,3 +39,18 @@ def test_preparation_and_trigger_delays_are_on_the_raster(name: str, parameters:
 def test_cmrf_reports_the_played_tr() -> None:
     seq = mr1.library.t1_t2_spiral_cmrf(tr=12.003e-3)
     assert seq.definitions['TR'] == pytest.approx(12.0e-3, abs=1e-12)  # on the 10 us raster
+
+
+@pytest.mark.parametrize(
+    ('name', 'parameter'),
+    [
+        ('t1_inv_rec_gre_single_line', 'inversion_times'),
+        ('t1_inv_rec_se_single_line', 'inversion_times'),
+        ('t1rho_se_single_line', 'spin_lock_times'),
+        ('t2_t2prep_flash', 't2_prep_echo_times'),
+        ('t2_multi_echo_se_single_line', 'echo_times'),
+    ],
+)
+def test_empty_contrast_lists_are_refused(name: str, parameter: str) -> None:
+    with pytest.raises(ValueError, match='at least one'):
+        getattr(mr1.library, name)(**{parameter: ()})

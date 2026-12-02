@@ -119,9 +119,9 @@ def epi_noise_scan(adc: pp.ADC, system: pp.Opts) -> pp.Sequence:
     return pp.Sequence(
         [
             pp.Block(labels=(pp.make_label('LIN', 0), pp.make_label('SLC', 0), pp.make_label('NOISE', True))),
-            pp.Block(adc=adc, delay=pp.make_delay(round_to_raster(adc.end, system.block_duration_raster, 'ceil'))),
+            pp.Block(adc=adc, min_duration=round_to_raster(adc.end, system.block_duration_raster, 'ceil')),
             pp.Block(labels=(pp.make_label('NOISE', False),)),
-            pp.Block(delay=pp.make_delay(system.rf_dead_time)),
+            pp.Block(min_duration=system.rf_dead_time),
         ]
     )
 

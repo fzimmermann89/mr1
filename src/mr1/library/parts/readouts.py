@@ -299,5 +299,5 @@ def spiral_readout(
     rotations = np.exp(1j * (2 * np.pi / n_arms) * np.arange(n_arms))
     gradients = [(with_rewinder('x', (grad * r).real), with_rewinder('y', (grad * r).imag)) for r in rotations]
     duration = max(max(gx.end, gy.end) for gx, gy in gradients)
-    arms = [pp.Block(gx=gx, gy=gy, delay=pp.make_delay(duration)) for gx, gy in gradients]
+    arms = [pp.Block(gx=gx, gy=gy, min_duration=duration) for gx, gy in gradients]
     return SpiralReadout(arms, adc, float(adc.delay + 0.5 * oversampling * adc.dwell))

@@ -516,13 +516,15 @@ def parse(text: str, larmor_frequency: float | None = None) -> Sequence:
         ticks, rf, gx, gy, gz, adc, extension = values[1:]
         ids = [line.integer(v, 'an event ID') for v in (rf, gx, gy, gz, adc, extension)]
         duration = line.integer(ticks, 'the block duration') * reader.block_raster
+        if duration < 0:
+            raise line.error(f'the block duration {duration * 1e6:.3f} us is negative')
         block: dict[str, Any] = {
             'rf': reader.rf(ids[0], line) if ids[0] else None,
             'gx': reader.gradient(ids[1], 'x', line) if ids[1] else None,
             'gy': reader.gradient(ids[2], 'y', line) if ids[2] else None,
             'gz': reader.gradient(ids[3], 'z', line) if ids[3] else None,
             'adc': reader.adc(ids[4], line) if ids[4] else None,
-            'fixed_duration': as_float64(duration),
+            'min_duration': as_float64(duration),
         }
         if ids[5]:
             if ids[5] not in extensions:
@@ -544,9 +546,13 @@ def parse(text: str, larmor_frequency: float | None = None) -> Sequence:
                         if key not in soft_delays:
                             soft_delays[key] = template.replace(default_duration=as_float64(duration))
                         block['soft_delay'] = soft_delays[key]
-                        block['fixed_duration'] = None
+                        block['min_duration'] = None
                     else:
                         block[slot] = found[0]
+        events = [block[slot] for slot in ('rf', 'gx', 'gy', 'gz', 'adc') if block[slot] is not None]
+        end = max((float(e.end) for e in (*events, *block.get('triggers', ()))), default=0.0)
+        if end > duration + 1e-9:
+            raise line.error(f'the events end at {end * 1e6:.3f} us, after the block duration {duration * 1e6:.3f} us')
         blocks.append(block)
         durations.append(duration)
     if reader.minor == 4:

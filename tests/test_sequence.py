@@ -48,7 +48,7 @@ def test_events_and_blocks_have_identity_semantics() -> None:
     assert rf == rf and rf != copy.copy(rf)
     assert len({rf, copy.copy(rf)}) == 2  # hashable
     assert bool(Block.from_events(rf)) and bool(rf)  # no tensor-shaped truthiness
-    assert repr(Block.from_events(rf, duration=torch.tensor(1e-3, requires_grad=True))) == 'Block(rf, duration)'
+    assert repr(Block.from_events(rf, min_duration=torch.tensor(1e-3, requires_grad=True))) == 'Block(rf, min_duration)'
 
 
 def test_block_duration_follows_its_events() -> None:
@@ -58,7 +58,7 @@ def test_block_duration_follows_its_events() -> None:
     block.gx.flat_time = 5e-3  # an event in the block changes: the derived duration follows
     gradient.flat_time = 1.0  # the loose event: the block holds a copy
     torch.testing.assert_close(float(block.duration), 5.4e-3)
-    block.fixed_duration = torch.tensor(1e-2, dtype=torch.float64)
+    block.min_duration = torch.tensor(1e-2, dtype=torch.float64)
     assert float(block.duration) == 1e-2
 
 
@@ -70,34 +70,34 @@ def test_block_holds_its_events_and_from_events_copies_them() -> None:
     assert copied.rf is not rf and copied.gy is not gy and copied.gx is None
     with pytest.raises(TypeError):
         Block(rf)  # type: ignore[misc]  # keyword-only, so a gradient cannot land in the rf slot
-    assert repr(Block.from_events(rf, Label('LIN', 1), 1e-3)) == 'Block(rf, delay, labels)'
-    assert repr(Block.from_events(duration=1e-3)) == 'Block(duration)' and repr(Block()) == 'Block()'
+    assert repr(Block.from_events(rf, Label('LIN', 1), 1e-3)) == 'Block(rf, labels, min_duration)'
+    assert repr(Block.from_events(min_duration=1e-3)) == 'Block(min_duration)' and repr(Block()) == 'Block()'
 
 
 def test_minimum_durations_become_one_delay() -> None:
     gx = make_trapezoid('x', area=100.0, duration=1e-3)
-    inner = Block.from_events(duration=3e-3)
+    inner = Block.from_events(min_duration=3e-3)
     block = Block.from_events(gx, make_delay(2e-3), 1e-3, inner)
-    assert float(block.delay.delay) == pytest.approx(3e-3) and block.fixed_duration is None
+    assert float(block.min_duration) == pytest.approx(3e-3)
     assert float(block.duration) == pytest.approx(3e-3)
     leaf = torch.tensor(1e-3, dtype=torch.float64, requires_grad=True)
-    assert Block.from_events(make_delay(leaf)).delay.delay is leaf
+    assert Block.from_events(make_delay(leaf)).min_duration is leaf
 
 
 def test_from_events_keeps_a_copy_of_the_duration() -> None:
     duration = torch.tensor(2e-3, dtype=torch.float64)
-    block = Block.from_events(make_trapezoid('x', area=100.0, duration=1e-3), duration=duration)
+    block = Block.from_events(make_trapezoid('x', area=100.0, duration=1e-3), min_duration=duration)
     duration += 5e-3
     assert float(block.duration) == pytest.approx(2e-3)
     trainable = torch.tensor(2e-3, dtype=torch.float64, requires_grad=True)
-    assert Block.from_events(duration=trainable).fixed_duration is trainable
+    assert Block.from_events(min_duration=trainable).min_duration is trainable
 
 
-def test_soft_delay_excludes_delays_fixed_durations_and_events() -> None:
+def test_soft_delay_excludes_delays_min_durations_and_events() -> None:
     soft = make_soft_delay('TE', default_duration=2e-3)
     for block in (
-        Block(soft_delay=soft, fixed_duration=torch.tensor(5e-3, dtype=torch.float64)),
-        Block(soft_delay=soft, delay=make_delay(5e-3)),
+        Block(soft_delay=soft, min_duration=torch.tensor(5e-3, dtype=torch.float64)),
+        Block(soft_delay=soft, min_duration=5e-3),
         Block(soft_delay=soft, gx=make_trapezoid('x', area=100.0, duration=1e-3)),
     ):
         seq = Sequence([block])
@@ -136,18 +136,18 @@ def test_raster_and_oversampled_gradients_use_first_and_last() -> None:
 
 
 def test_sequence_is_a_list_of_blocks() -> None:
-    seq = Sequence([excitation(), Block.from_events(duration=1e-3)], definitions={'FOV': [0.2, 0.2, 0.005]})
+    seq = Sequence([excitation(), Block.from_events(min_duration=1e-3)], definitions={'FOV': [0.2, 0.2, 0.005]})
     assert isinstance(seq[0:1], Sequence) and seq[0:1].fov is not None
-    seq.append(Block.from_events(duration=2e-3))
+    seq.append(Block.from_events(min_duration=2e-3))
     del seq[1]
     assert len(seq) == 2
     torch.testing.assert_close(float(seq.duration), 1e-4 + 2e-3)
     assert repr(seq) == 'Sequence(2 blocks, 1 RF, 0 ADC)'
     assert float(
-        Sequence([Block.from_events(duration=1e-3), Block.from_events(duration=2e-3)]).duration
+        Sequence([Block.from_events(min_duration=1e-3), Block.from_events(min_duration=2e-3)]).duration
     ) == pytest.approx(3e-3)
     with pytest.raises(ValueError, match='scalar'):
-        Block.from_events(duration=torch.tensor([0.1]))
+        Block.from_events(min_duration=torch.tensor([0.1]))
 
 
 def test_copies_keep_sharing_and_do_not_share_metadata() -> None:
@@ -155,7 +155,9 @@ def test_copies_keep_sharing_and_do_not_share_metadata() -> None:
     rf = pulse(0.1, 1e-4)
     rf.signal = signal
     block = Block.from_events(rf, Label('LIN', 1))
-    seq = Sequence([block, Block.from_events(duration=1e-3), copy.copy(block)], definitions={'FOV': [0.2, 0.2, 0.005]})
+    seq = Sequence(
+        [block, Block.from_events(min_duration=1e-3), copy.copy(block)], definitions={'FOV': [0.2, 0.2, 0.005]}
+    )
     for copied in (seq.to(torch.float32), seq.clone()):
         assert copied[0].rf is copied[2].rf and copied[0].rf is not rf
     assert seq.to(torch.float32)[0].rf.signal.dtype == torch.complex64
@@ -169,12 +171,36 @@ def test_copies_keep_sharing_and_do_not_share_metadata() -> None:
     assert seq.parameters() == [signal]
 
 
-def test_block_converts_a_fixed_duration() -> None:
-    block = Block(fixed_duration=1e-3)
-    assert isinstance(block.fixed_duration, torch.Tensor) and block.fixed_duration.dtype == torch.float64
-    assert float(Sequence([block, block.replace(fixed_duration=2e-3)]).duration) == pytest.approx(3e-3)
+def test_block_converts_a_min_duration() -> None:
+    block = Block(min_duration=1e-3)
+    assert isinstance(block.min_duration, torch.Tensor) and block.min_duration.dtype == torch.float64
+    assert float(Sequence([block, block.replace(min_duration=2e-3)]).duration) == pytest.approx(3e-3)
     with pytest.raises(ValueError, match='scalar'):
-        Block(fixed_duration=torch.zeros(2))
+        Block(min_duration=torch.zeros(2))
+    for invalid in (-1e-3, math.nan, math.inf):
+        with pytest.raises(ValueError, match='finite and nonnegative'):
+            Block(min_duration=invalid)
+        with pytest.raises(ValueError, match='finite and nonnegative'):
+            Block.from_events(min_duration=invalid)
+    for invalid in (True, Label('LIN', 1), make_trapezoid('x', area=100.0, duration=1e-3)):
+        with pytest.raises(TypeError, match='number or a tensor'):
+            Block(min_duration=invalid)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match='number or a tensor'):
+            Block.from_events(min_duration=invalid)  # type: ignore[arg-type]
+
+
+def test_a_min_duration_at_the_event_end_gets_the_whole_derivative() -> None:
+    """As a fixed duration would: the duration follows min_duration, not the event, where they meet."""
+    for end in (0.0, 1e-3):
+        minimum = torch.tensor(end, dtype=torch.float64, requires_grad=True)
+        flat = torch.tensor(end - 2e-4 if end else 0.0, dtype=torch.float64, requires_grad=True)
+        gx = make_trapezoid('x', amplitude=100.0, flat_time=1e-4, rise_time=1e-4)
+        gx.flat_time = flat
+        block = Block(gx=gx, min_duration=minimum) if end else Block(min_duration=minimum)
+        for duration in (block.duration, Sequence([block]).duration):
+            grads = torch.autograd.grad(duration, [minimum, flat], allow_unused=True)
+            assert float(grads[0]) == 1.0
+            assert grads[1] is None or float(grads[1]) == 0.0
 
 
 def test_sharing_copy_and_replace() -> None:
@@ -215,16 +241,16 @@ def test_parameters_rejects_non_leaf_fields() -> None:
 @pytest.mark.cuda
 def test_durations_with_mixed_devices() -> None:
     seq = Sequence([excitation(), Block.from_events(ADC(num_samples=2, dwell=1e-5))]).to('cuda')
-    seq[1].fixed_duration = torch.tensor(1e-3)  # a CPU tensor assigned after moving
-    seq.append(Block.from_events(duration=1e-3))
+    seq[1].min_duration = torch.tensor(1e-3)  # a CPU tensor assigned after moving
+    seq.append(Block.from_events(min_duration=1e-3))
     torch.testing.assert_close(float(seq.duration), 1e-4 + 2e-3)
     assert Timing(seq).duration.device.type == 'cuda'
-    assert Sequence([Block.from_events(duration=1e-3)]).to('cuda')[0].duration.device.type == 'cuda'
+    assert Sequence([Block.from_events(min_duration=1e-3)]).to('cuda')[0].duration.device.type == 'cuda'
 
 
 def test_add_block_merges_a_block_with_events() -> None:
     gx = make_trapezoid('x', area=100.0, duration=1e-3)
-    readout = Block.from_events(gx, Label('REV', 1), duration=2e-3)
+    readout = Block.from_events(gx, Label('REV', 1), min_duration=2e-3)
     seq = Sequence()
     seq.add_block(readout, make_label('LIN', 3))
     assert seq[0].gx is not gx and float(seq[0].gx.amplitude) == float(gx.amplitude)
@@ -261,7 +287,7 @@ def test_add_block_places_events_and_keeps_a_snapshot() -> None:
 
 
 def test_sequences_combine_into_sequences() -> None:
-    preparation = Sequence([excitation(), Block.from_events(duration=1e-3)], definitions={'FOV': [0.2, 0.2, 0.005]})
+    preparation = Sequence([excitation(), Block.from_events(min_duration=1e-3)], definitions={'FOV': [0.2, 0.2, 0.005]})
     readout = Sequence([Block.from_events(ADC(num_samples=4, dwell=1e-5))])
     seq = preparation + readout + readout.blocks * 2
     assert len(seq) == 5 and seq.definitions == preparation.definitions and seq[2] is seq[4]
@@ -283,7 +309,7 @@ def test_labels_are_operations_replayed() -> None:
 
 def test_to_keeps_distinct_and_shared_rotations() -> None:
     first, second = make_rotation(phi=0.3), make_rotation(phi=1.2)
-    seq = Sequence([Block.from_events(r, duration=1e-3) for r in (first, second, first)])
+    seq = Sequence([Block.from_events(r, min_duration=1e-3) for r in (first, second, first)])
     for copied in (seq.to(torch.float32), seq.clone()):
         matrices = [b.rotation.as_matrix() for b in copied]
         assert not torch.allclose(matrices[0], matrices[1])
@@ -302,7 +328,7 @@ def test_analysis_on_cuda() -> None:
     on_gpu = seq.to('cuda')
     torch.testing.assert_close(on_gpu.calculate_kspace().k_adc.cpu(), seq.calculate_kspace().k_adc)
     torch.testing.assert_close(on_gpu.adc_times().samples.cpu(), seq.adc_times().samples)
-    assert Sequence([Block.from_events(duration=1e-3)]).to('cuda').rf_times().excitation.device.type == 'cuda'
+    assert Sequence([Block.from_events(min_duration=1e-3)]).to('cuda').rf_times().excitation.device.type == 'cuda'
 
 
 def test_align_passes_soft_delays_through() -> None:
@@ -319,7 +345,7 @@ def test_pypulseq_script_idioms() -> None:
     grad.flat_area = 20.0
     torch.testing.assert_close(float(grad.flat_area), 20.0)
     assert float(grad.end) == pytest.approx(1e-3)
-    seq = Sequence([Block.from_events(grad), Block.from_events(duration=2e-3)])
+    seq = Sequence([Block.from_events(grad), Block.from_events(min_duration=2e-3)])
     copy_seq = Sequence()
     for block in seq:
         copy_seq.add_block(block)
@@ -369,13 +395,13 @@ def test_block_validation_and_label_order() -> None:
     with pytest.raises(ValueError, match='nonnegative'):
         Block.from_events(-1e-3)
     with pytest.raises(ValueError, match='nonnegative'):
-        Block.from_events(duration=-1e-3)
+        Block.from_events(min_duration=-1e-3)
     with pytest.raises(ValueError, match='RF, gradient or ADC'):
         Block.from_events(gx, soft)
-    with pytest.raises(ValueError, match='delays or duration='):
+    with pytest.raises(ValueError, match='delays or min_duration='):
         Block.from_events(soft, 5e-3)
-    with pytest.raises(ValueError, match='delays or duration='):
-        Block.from_events(soft, duration=5e-3)
+    with pytest.raises(ValueError, match='delays or min_duration='):
+        Block.from_events(soft, min_duration=5e-3)
     # SET always precedes INC within a block, matching Pulseq semantics.
     block = Block.from_events(Label('LIN', 1, 'INC'), Label('LIN', 5, 'SET'))
     assert block.labels == (Label('LIN', 5, 'SET'), Label('LIN', 1, 'INC'))
@@ -406,11 +432,11 @@ def test_rf_amplitude_assignment_keeps_autograd() -> None:
 
 def test_concatenation_checks_system_and_definitions() -> None:
     t = torch.tensor(1e-3, dtype=torch.float64, requires_grad=True)
-    seq = Sequence([Block.from_events(duration=t)], system=Opts(grad_raster_time=10e-6))
+    seq = Sequence([Block.from_events(min_duration=t)], system=Opts(grad_raster_time=10e-6))
     seq.definitions['TotalDuration'] = seq.duration  # a non-leaf tensor survives slicing and cloning
     assert len(seq[0:1]) == 1 and len(seq.clone()) == 1
-    other_system = Sequence([Block.from_events(duration=1e-3)], system=Opts(grad_raster_time=5e-6))
-    other_definition = Sequence([Block.from_events(duration=1e-3)], definitions={'FOV': [0.1, 0.1, 0.005]})
+    other_system = Sequence([Block.from_events(min_duration=1e-3)], system=Opts(grad_raster_time=5e-6))
+    other_definition = Sequence([Block.from_events(min_duration=1e-3)], definitions={'FOV': [0.1, 0.1, 0.005]})
     seq.definitions['FOV'] = [0.2, 0.2, 0.005]
     for other, match in ((other_system, 'different system limits'), (other_definition, 'Conflicting definition')):
         with pytest.raises(ValueError, match=match):
@@ -418,19 +444,19 @@ def test_concatenation_checks_system_and_definitions() -> None:
         with pytest.raises(ValueError, match=match):
             seq += other
     assert len(seq) == 1
-    seq += Sequence([Block.from_events(duration=1e-3)], definitions={'TE': 5e-3})
+    seq += Sequence([Block.from_events(min_duration=1e-3)], definitions={'TE': 5e-3})
     assert seq.definitions['TE'] == 5e-3 and len(seq) == 2
 
 
 def test_derived_sequences_keep_a_missing_larmor_frequency() -> None:
-    for seq in (parse(format_sequence(flash(4))), Sequence([Block.from_events(duration=1e-3)], system=Opts())):
+    for seq in (parse(format_sequence(flash(4))), Sequence([Block.from_events(min_duration=1e-3)], system=Opts())):
         seq.larmor_frequency = None
         for derived in (seq[:1], seq.clone(), seq.to('cpu'), seq + seq):
             assert derived.larmor_frequency is None and derived.system is seq.system
 
 
 def test_self_concatenation() -> None:
-    seq = Sequence([Block.from_events(duration=1e-3)] * 2)
+    seq = Sequence([Block.from_events(min_duration=1e-3)] * 2)
     seq += seq
     assert len(seq) == 4
     seq.extend(seq)
@@ -439,18 +465,18 @@ def test_self_concatenation() -> None:
 
 def test_concatenation_rejects_different_rasters() -> None:
     fine = Opts(grad_raster_time=5e-6, rf_raster_time=5e-6, adc_raster_time=5e-6, block_duration_raster=5e-6)
-    loaded = parse(format_sequence(Sequence([Block.from_events(duration=1e-3)], system=fine)))
+    loaded = parse(format_sequence(Sequence([Block.from_events(min_duration=1e-3)], system=fine)))
     assert loaded.system is None and loaded.definitions['GradientRasterTime'] == 5e-6
     with pytest.raises(ValueError, match='different raster times'):
-        _ = loaded + Sequence([Block.from_events(duration=1e-3)], system=Opts())
-    assert (loaded + Sequence([Block.from_events(duration=1e-3)], system=fine)).system == fine
+        _ = loaded + Sequence([Block.from_events(min_duration=1e-3)], system=Opts())
+    assert (loaded + Sequence([Block.from_events(min_duration=1e-3)], system=fine)).system == fine
     assert len(Sequence() + loaded) == 1  # no system and no raster definitions: nothing to compare
 
 
 def test_concatenation_merges_the_larmor_frequency() -> None:
-    a = Sequence([Block.from_events(duration=1e-3)], system=Opts())
+    a = Sequence([Block.from_events(min_duration=1e-3)], system=Opts())
     a.larmor_frequency = None
-    b = Sequence([Block.from_events(duration=2e-3)], larmor_frequency=127.7e6)
+    b = Sequence([Block.from_events(min_duration=2e-3)], larmor_frequency=127.7e6)
     in_place = a.clone()
     in_place += b
     for result in (a + b, b + a, in_place):
@@ -458,7 +484,7 @@ def test_concatenation_merges_the_larmor_frequency() -> None:
     assert a.larmor_frequency is None
     assert Sequence(system=Opts(b0=3.0)).larmor_frequency == Opts(b0=3.0).larmor_frequency
     with pytest.raises(ValueError, match='different Larmor frequencies'):
-        _ = b + Sequence([Block.from_events(duration=1e-3)], larmor_frequency=63.9e6)
+        _ = b + Sequence([Block.from_events(min_duration=1e-3)], larmor_frequency=63.9e6)
 
 
 def test_soft_delays_query_and_apply() -> None:
@@ -497,3 +523,12 @@ def test_concatenation_keeps_the_definitions_dict() -> None:
     definitions = seq.definitions
     seq += Sequence([Block()], definitions={'TE': 5e-3})
     assert seq.definitions is definitions and list(definitions) == ['TE', 'FOV']
+
+
+def test_min_duration_follows_the_events() -> None:
+    short = make_trapezoid('x', area=100.0, duration=1e-3)
+    long = make_trapezoid('x', area=100.0, duration=3e-3)
+    block = Block(gx=short, min_duration=2e-3)
+    assert float(block.duration) == pytest.approx(2e-3)  # at least the minimum
+    assert float(block.replace(gx=long).duration) == pytest.approx(3e-3)  # grows with the events
+    assert float(Sequence([block, block.replace(gx=long)]).duration) == pytest.approx(5e-3)
