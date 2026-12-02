@@ -1,11 +1,119 @@
 # mr1
 
-Differentiable MR simulation with phase distribution graphs, and Pulseq sequences on PyTorch
-tensors (`import mr1.seq as pp`), with ready-made sequences in `mr1.library` ([docs/library.md](docs/library.md)).
+A differentiable implementation of [Pulseq](https://pulseq.github.io/) on PyTorch tensors, with a fast
+MR simulation by phase distribution graphs (PDG). mr1 builds on [mr2](https://github.com/fzimmermann89/mr2), the
+PyTorch MR reconstruction framework: the simulation returns mr2 `KData` if asked, takes mr2 `CsmData`,
+and builds phantoms from mr2's Brainweb data.
+
+- **`mr1.seq`**: a new Pulseq implementation with the function names of
+  [pypulseq](https://github.com/imr-framework/pypulseq) (`import mr1.seq as pp`). A sequence is a list of
+  blocks whose times, amplitudes and phases are tensors, so a sequence can be optimized with any PyTorch
+  optimizer. It reads and writes `.seq` files, converts pypulseq sequences, and checks the timing,
+  gradient limits and Siemens interpreter rules.
+- **`mr1.library`**: 14 ready-made sequences (radial, spiral, EPI, T1/T2/T2*/T1rho mapping, cardiac MR
+  fingerprinting), ported from [mrseq](https://github.com/PTB-MR/mrseq) and built from reusable parts.
+- **`mr1.PDGSignalModel`**: simulates a sequence on tissue maps (M0, T1, T2, T2', diffusion, B0, B1,
+  coil sensitivities) with phase distribution graphs ([Endres et al. 2024](https://doi.org/10.1002/mrm.30055)),
+  as introduced by [MRzero](https://github.com/MRsources/MRzero-Core). It returns k-space data, or
+  mr2 `KData` (`model.kdata(...)`) for any mr2 reconstruction. Gradients flow to the sequence and to the
+  maps. The simulation runs on CPU and CUDA with `torch.compile`; the prepass that builds the phase graph
+  is written in Rust.
+
+## Installation
 
 ```bash
-uv pip install -e '.[dev]'
+uv pip install -e .              # builds the Rust extension with maturin; needs a Rust toolchain
+uv pip install -e '.[pypulseq]'  # with Sequence.from_pypulseq
+uv pip install -e '.[dev]'       # with tests, notebooks and linters
 ```
+
+## Example
+
+An inversion-recovery FLASH, composed from the parts of `mr1.library` like lists of blocks. The TE is measured
+on the blocks instead of being computed by hand, and the inversion time is a tensor whose gradient flows through
+the block timing and the simulation (about 30 s on a CPU):
+
+```python
+import math
+
+import torch
+
+import mr1
+import mr1.seq as pp
+from mr1.library.parts.preparations import inversion_prep
+from mr1.library.parts.pulses import slice_selective_pulse
+from mr1.library.parts.readouts import line_readout
+from mr1.library.parts.timing import echo_time, fill_delay, wait
+
+system = pp.Opts(max_grad=30, grad_unit='mT/m', max_slew=120, slew_unit='T/m/s')
+fov, n, thickness, tr = 0.2, 32, 5e-3, 3.0
+ti = torch.tensor(0.4, requires_grad=True)  # inversion time [s], a tensor with a gradient
+
+inversion, since_inversion = inversion_prep(system)  # a part: adiabatic inversion + spoiler, a Sequence
+rf, gz, gz_rewind = slice_selective_pulse(system, math.radians(10), thickness)  # events
+excitation = pp.Sequence([pp.Block(rf=rf, gz=gz), pp.Block(gz=gz_rewind)])
+readout = line_readout(system, fov=fov, n_readout=n, flat_time=3.2e-3)  # readout gradient, ADC, pre-phaser
+spoiler = pp.make_trapezoid('z', area=4 / thickness, system=system)
+
+
+def line(index: int) -> pp.Sequence:
+    """Phase encoding, readout and spoiler of one k-space line."""
+    gy = pp.make_trapezoid('y', area=(index - n // 2) / fov, duration=1e-3, system=system)
+    return readout.line(gy, spoiler, (pp.make_label('LIN', index),))
+
+
+print(f'TE {echo_time(excitation + line(0)) * 1e3:.2f} ms')  # measured on the blocks, no bookkeeping
+center = excitation.rf_times().excitation[0]
+ti_delay = pp.round_to_raster(ti - since_inversion - center, system.block_duration_raster)  # straight-through
+seq = pp.Sequence(system=system)
+for index in range(n):
+    repetition = inversion + wait(ti_delay) + excitation + line(index)  # Sequences compose like lists
+    seq += repetition + wait(fill_delay(tr, repetition.duration, system, 'TR'))
+seq.definitions['FOV'] = [fov, fov, thickness]
+print(seq.check())  # timing, gradient limits and Siemens interpreter rules; [] if all pass
+seq.write('ir_flash.seq')  # the repetitions share their events; the file stores each once
+
+model = mr1.PDGSignalModel(seq)  # shaped pulses: the adiabatic inversion and the slice profile
+(kspace,) = model(torch.ones(1, 1, n, n), torch.tensor(1.0), torch.tensor(0.1))  # m0, T1, T2 [s]
+kspace.abs().square().sum().backward()
+print(ti.grad)  # d signal energy / d TI, through the simulation and the block timing
+```
+
+Compared with pypulseq: there is no event library or block-duration table to keep in sync. Parts are
+`Sequence`s returned by functions and added with `+`, durations (`seq.duration`, `block.duration`) are live
+tensors, and the timing is measured with `seq.rf_times()`, `seq.adc_times()` and `echo_time(...)`. A
+ready-made sequence is one call, e.g. `radial_flash(n_spokes=64, te=4e-3)` from `mr1.library`, and
+`pp.Sequence.read('file.seq')` or `pp.Sequence.from_pypulseq(seq)` bring in existing sequences.
+
+[examples/quickstart.py](examples/quickstart.py) simulates and reconstructs a two-tissue phantom with mr2, and
+[examples/optimize_flip_angles.py](examples/optimize_flip_angles.py) optimizes the refocusing angles of an
+echo train through the simulation.
+
+## Differentiable sequences
+
+Every numeric event field is a tensor, and the event makers keep tensor arguments (times, areas, flip angles) as
+tensors. Rounding to a raster time (`pp.round_to_raster`) passes gradients straight through. A block lasts
+until its last event ends, at least `min_duration`, so timing changes propagate to `seq.duration`.
+
+To optimize timing without raster steps, build the sequence on `pp.Opts.continuous()` (no raster times) and
+put the result on a scanner's rasters with `seq.snap(system)` before writing it. Pulses and arbitrary gradients then
+need an explicit `dwell`, their sample spacing:
+
+```python
+te = torch.tensor(4e-3, requires_grad=True)
+seq = my_sequence(te, system=pp.Opts.continuous())
+# ... optimize te through mr1.PDGSignalModel ...
+seq.snap(pp.Opts()).write('optimized.seq')
+```
+
+The library sequences take their times, such as `te` and `tr`, as tensors, e.g.
+`radial_flash(tr=torch.tensor(8e-3, requires_grad=True))`. They need a system with rasters, and round straight-through.
+
+## Documentation
+
+- [docs/migrating_from_pypulseq.md](docs/migrating_from_pypulseq.md): how `mr1.seq` differs from pypulseq,
+  and a checklist for porting scripts.
+- [docs/library.md](docs/library.md): the sequence library, its building blocks and the differences from mrseq.
 
 ## License
 

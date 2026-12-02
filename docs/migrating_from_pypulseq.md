@@ -107,8 +107,7 @@ small, local edit.
 1. Build the sequence with the ported script and write it with `seq.write(path)`.
 2. If a pypulseq-built `.seq` file exists, compare everything but the comment lines:
    `diff <(grep -v '^#' old.seq) <(grep -v '^#' new.seq)`. In mrseq, all 14 sequences match
-   byte for byte. `validation/build_mrseq.py mr1 OUTDIR [NAME ...]` builds the mrseq
-   sequences.
+   byte for byte.
 3. Run `seq.check()`; it should return an empty list. It checks the timing (`seq.check_timing()`), the played
    gradients (continuity, amplitude and slew rate, after rotations) and the rules of the Siemens interpreter.
 4. Optionally, simulate the sequence: `mr1.PDGSignalModel(seq)`.

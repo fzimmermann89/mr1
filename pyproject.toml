@@ -78,8 +78,6 @@ ignore = [
 "tests/data/*" = ["D", "ANN", "T201", "N813", "E402"]
 "examples/**" = ["D", "T20", "ANN"]
 "src/mr1/library/__main__.py" = ["T20"]  # command-line script
-"validation/**" = ["D103", "T20", "N813"]  # command-line scripts
-"benchmarks/**" = ["D103", "T20"]
 
 [tool.ruff.lint.flake8-quotes]
 docstring-quotes = "double"
