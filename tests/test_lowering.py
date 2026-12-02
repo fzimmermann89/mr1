@@ -176,18 +176,18 @@ def test_rotation_gradient_is_nonzero_at_identity() -> None:
 
 
 def test_split_pulse_keeps_its_role_on_the_segment_of_its_center() -> None:
-    end_rf = RF(signal=torch.ones(10, dtype=torch.complex128) * 1000.0, center=1e-4, raster_time=1e-5, use='excitation')
+    end_rf = RF(signal=torch.ones(10, dtype=torch.complex128) * 1000.0, center=1e-4, dwell=1e-5, use='excitation')
     assert lower(Sequence([Block(rf=end_rf)]), max_segment=5e-5).roles == ('none', 'excitation')
 
 
 def test_max_segment_below_the_raster_makes_no_empty_segments() -> None:
-    rf = RF(signal=torch.ones(2, dtype=torch.complex128) * 1000.0, center=1e-5, raster_time=1e-5)
+    rf = RF(signal=torch.ones(2, dtype=torch.complex128) * 1000.0, center=1e-5, dwell=1e-5)
     events = lower(Sequence([Block(rf=rf)]), max_segment=2e-6)
     assert events.pulses is not None and events.pulses.counts == (1, 1)
 
 
 def test_explicit_rf_shorter_than_half_a_raster_step_keeps_its_flip_angle() -> None:
-    short = RF(signal=torch.ones(2, dtype=torch.complex128) * 1000.0, center=2e-7, time=[0.0, 4e-7], raster_time=1e-6)
+    short = RF(signal=torch.ones(2, dtype=torch.complex128) * 1000.0, center=2e-7, time=[0.0, 4e-7], dwell=1e-6)
     events = lower(Sequence([Block(rf=short)]))
     assert events.pulses is not None
     torch.testing.assert_close(events.pulses.rotation.abs().sum(), events.angle[0])
@@ -201,7 +201,7 @@ def test_explicit_rf_shorter_than_half_a_raster_step_keeps_its_flip_angle() -> N
     ],
 )
 def test_explicit_time_rf_rotation_is_its_flip_angle(signal: list[float], time: list[float]) -> None:
-    rf = RF(signal=torch.tensor(signal, dtype=torch.complex128), center=1.2e-6, time=time, raster_time=1e-6)
+    rf = RF(signal=torch.tensor(signal, dtype=torch.complex128), center=1.2e-6, time=time, dwell=1e-6)
     events = lower(Sequence([Block.from_events(rf)]))
     assert events.pulses is not None
     torch.testing.assert_close(events.pulses.rotation.abs().sum(), rf.flip_angle.to(torch.float64))
@@ -209,7 +209,28 @@ def test_explicit_time_rf_rotation_is_its_flip_angle(signal: list[float], time: 
 
 
 def test_explicit_time_rf_with_one_sample_is_on_the_raster() -> None:
-    rf = RF(signal=torch.tensor([1000.0], dtype=torch.complex128), center=0.0, time=[0.0], raster_time=1e-6)
+    rf = RF(signal=torch.tensor([1000.0], dtype=torch.complex128), center=0.0, time=[0.0], dwell=1e-6)
     events = lower(Sequence([Block.from_events(rf)]))
     assert events.pulses is not None
     torch.testing.assert_close(events.pulses.rotation.abs().sum(), rf.flip_angle.to(torch.float64))
+
+
+def test_rf_dwell_and_explicit_times_are_differentiable() -> None:
+    """The cells follow the dwell and the explicit sample times, so both get derivatives."""
+    dwell = torch.tensor(1e-5, dtype=torch.float64, requires_grad=True)
+    uniform = RF(signal=torch.ones(10, dtype=torch.complex128) * 1000.0, center=5e-5, dwell=dwell, use='excitation')
+    events = lower(Sequence([Block(rf=uniform)]))
+    assert events.pulses is not None
+    (d_angle,) = torch.autograd.grad(events.angle[0], dwell)
+    torch.testing.assert_close(float(d_angle), 2 * math.pi * 1000.0 * 10)  # angle = 2π · amplitude · n · dwell
+    end = torch.tensor(4e-5, dtype=torch.float64, requires_grad=True)
+    time = torch.stack((torch.zeros((), dtype=torch.float64), end))
+    explicit = RF(signal=torch.ones(2, dtype=torch.complex128) * 1000.0, center=2e-5, time=time, dwell=1e-5)
+    events = lower(Sequence([Block(rf=explicit)]))
+    assert events.pulses is not None and len(events.pulses.rotation) == 4  # cells of about one dwell
+    d_angle, d_length = (
+        float(torch.autograd.grad(value, end, retain_graph=True)[0])
+        for value in (events.pulses.rotation.abs().sum(), events.pulses.steps[:, 3].sum())
+    )
+    torch.testing.assert_close(d_angle, 2 * math.pi * 1000.0)
+    torch.testing.assert_close(d_length, 1.0)  # the cells stretch with the last sample time

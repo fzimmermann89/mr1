@@ -103,7 +103,8 @@ def test_adc_arbitrary_and_extended_gradients() -> None:
     )
     sampled = pp.make_extended_trapezoid('z', amplitudes, times=times, convert_to_arbitrary=True, system=THEIRS)
     np.testing.assert_allclose(
-        ms.make_extended_trapezoid('z', amplitudes, times, system=OURS).raster_waveform.numpy(), sampled.waveform
+        ms.make_extended_trapezoid('z', amplitudes, times, system=OURS).resample(OURS.grad_raster_time).numpy(),
+        sampled.waveform,
     )
 
 

@@ -271,22 +271,22 @@ class _Reader:
             raise line.error('the time shape and the magnitude shape differ in length')
         if len(phase_shape) != len(magnitude):
             raise line.error('the phase shape and the magnitude shape differ in length')
-        raster_time = self.rf_raster
+        dwell = self.rf_raster
         if time is not None:
             step = float(time[1] - time[0]) if len(time) >= 2 else 2 * float(time[0])  # one sample: at its center
             if step > 0 and torch.allclose(
                 time, (torch.arange(len(time), dtype=torch.float64) + 0.5) * step, atol=EPS, rtol=0
             ):
-                time, raster_time = None, step
+                time, dwell = None, step
         signal = amplitude * torch.polar(magnitude, phase_shape)
         if math.isnan(center):  # 1.4: the middle of the samples at the peak, as MATLAB
-            times = time if time is not None else (torch.arange(len(signal), dtype=torch.float64) + 0.5) * raster_time
+            times = time if time is not None else (torch.arange(len(signal), dtype=torch.float64) + 0.5) * dwell
             center = float(peak_center(magnitude, times)) * 1e6
         rf = RF(
             signal=signal,
             center=as_float64(center * 1e-6),
             time=time,
-            raster_time=raster_time,
+            dwell=as_float64(dwell),
             delay=as_float64(line.integer(delay, 'the delay') * 1e-6),
             freq_ppm=as_float64(freq_ppm),
             phase_ppm=as_float64(phase_ppm),
@@ -333,7 +333,7 @@ class _Reader:
                 as_float64(last),
                 time=time,
                 oversampled=time_id == -1,
-                raster_time=self.grad_raster,
+                dwell=as_float64(self.grad_raster / 2 if time_id == -1 else self.grad_raster),
                 delay=as_float64(line.integer(delay, 'the delay') * 1e-6),
                 channel=channel,
             )

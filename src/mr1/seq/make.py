@@ -256,7 +256,7 @@ def make_arbitrary_grad(
         first_value,
         last_value,
         oversampled=oversampling,
-        raster_time=system.grad_raster_time,
+        dwell=as_float64(system.grad_raster_time / 2 if oversampling else system.grad_raster_time),
         delay=as_float64(delay),
         channel=channel,
     )
@@ -304,7 +304,7 @@ def make_extended_trapezoid(
         values[0],
         values[-1],
         time=corners - delay,
-        raster_time=raster,
+        dwell=as_float64(raster),
         delay=as_float64(delay),
         channel=channel,
     )

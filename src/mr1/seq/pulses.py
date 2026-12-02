@@ -36,7 +36,7 @@ def _rf(
     return RF(
         signal=signal.to(torch.complex128),
         center=as_float64(center),
-        raster_time=dwell,
+        dwell=as_float64(dwell),
         delay=as_float64(delay),
         dead_time=as_float64(system.rf_dead_time),
         ringdown_time=as_float64(system.rf_ringdown_time),
@@ -708,7 +708,7 @@ def calc_rf_bandwidth(rf: RF, cutoff: float = 0.5, df: float = 10.0, dt: float |
     dt
         Sampling of the pulse for the spectrum [s]; None: its raster time.
     """
-    dt = rf.raster_time if dt is None else dt
+    dt = float(rf.dwell) if dt is None else dt
     n = round(1 / df / dt)
     grid = torch.arange(-(n // 2), (n + 1) // 2, dtype=torch.float64) * dt
     times = rf.sample_times.detach().to(torch.float64)

@@ -112,7 +112,12 @@ def test_rf_integral_flip_angle_and_duration() -> None:
     torch.testing.assert_close(float(raster.integral().abs()), 1000.0 * 10e-6)
     torch.testing.assert_close(float(raster.end), 10e-6)
     off_raster = RF(signal=1.0 * torch.ones(2, dtype=torch.complex128), center=0.0, time=[0, 2.4e-6])
-    torch.testing.assert_close(float(off_raster.end), 3e-6)  # explicit times end on the RF raster
+    torch.testing.assert_close(float(off_raster.end), 2.4e-6)  # explicit times end at the last sample
+    time = torch.tensor([0.0, 2.4e-6], dtype=torch.float64, requires_grad=True)
+    explicit = RF(signal=torch.ones(2, dtype=torch.complex128), center=0.0, time=time)
+    assert torch.autograd.grad(explicit.duration, time)[0].tolist() == [0.0, 1.0]
+    dwell = torch.tensor(1e-6, dtype=torch.float64, requires_grad=True)
+    assert float(torch.autograd.grad(raster.replace(dwell=dwell).duration, dwell)[0]) == 10.0  # 10 samples
 
 
 def test_rf_integral_is_differentiable_in_sample_times() -> None:
@@ -123,12 +128,12 @@ def test_rf_integral_is_differentiable_in_sample_times() -> None:
 
 
 def test_raster_and_oversampled_gradients_use_first_and_last() -> None:
-    raster = ArbitraryGradient(waveform=1e4 * torch.ones(4), first=0.0, last=0.0, raster_time=1e-5, channel='x')
+    raster = ArbitraryGradient(waveform=1e4 * torch.ones(4), first=0.0, last=0.0, dwell=1e-5, channel='x')
     times, _ = raster.corners()
     torch.testing.assert_close(times, torch.tensor([0.0, 0.5e-5, 1.5e-5, 2.5e-5, 3.5e-5, 4e-5], dtype=torch.float64))
     torch.testing.assert_close(float(raster.area), 1e4 * 3.5e-5)
     oversampled = ArbitraryGradient(
-        waveform=1e4 * torch.ones(3), first=0.0, last=0.0, oversampled=True, raster_time=1e-5, channel='x'
+        waveform=1e4 * torch.ones(3), first=0.0, last=0.0, oversampled=True, dwell=5e-6, channel='x'
     )
     times, _ = oversampled.corners()
     torch.testing.assert_close(times, torch.tensor([0.0, 0.5e-5, 1e-5, 1.5e-5, 2e-5], dtype=torch.float64))

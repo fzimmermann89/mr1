@@ -157,7 +157,7 @@ def test_constant_pulse_gradients_match_gradcheck() -> None:
     )
 
     def fn(signal: torch.Tensor) -> torch.Tensor:
-        rf = RF(signal=signal, center=6e-5, raster_time=1e-5)
+        rf = RF(signal=signal, center=6e-5, dwell=1e-5)
         a, b = pulse_rotations(lower(Sequence([Block.from_events(rf, gz)])), voxels)
         return torch.view_as_real(torch.stack((a, b)))
 

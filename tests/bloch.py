@@ -62,7 +62,7 @@ def simulate(
     cell = 0
     for block, pulse, count in zip(timing.rf_blocks, timing.rfs, counts, strict=True):
         first = float(start[block] + pulse.delay) / step
-        assert abs(first - round(first)) < 1e-6 and abs(pulse.raster_time - step) < 1e-12, 'RF off the time grid'
+        assert abs(first - round(first)) < 1e-6 and abs(float(pulse.dwell) - step) < 1e-12, 'RF off the time grid'
         rf[round(first) : round(first) + count] = rotation[cell : cell + count]
         cell += count
 

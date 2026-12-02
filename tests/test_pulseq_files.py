@@ -197,7 +197,7 @@ def test_rf_with_its_own_dwell_roundtrip() -> None:
     """RF with dwell != rf_raster_time preserves duration and flip angle across round-trip."""
     rf = ms.make_arbitrary_rf(np.ones(10), math.pi / 2, dwell=10e-6)
     loaded_rf = parse(format_sequence(Sequence([Block.from_events(rf)])))[0].rf
-    assert loaded_rf is not None and loaded_rf.time is None and loaded_rf.raster_time == pytest.approx(10e-6)
+    assert loaded_rf is not None and loaded_rf.time is None and float(loaded_rf.dwell) == pytest.approx(10e-6)
     assert float(loaded_rf.duration) == pytest.approx(100e-6)
     assert float(loaded_rf.flip_angle) == pytest.approx(math.pi / 2, rel=1e-5)
 
@@ -328,3 +328,14 @@ def test_reader_refuses_events_that_do_not_fit_the_block() -> None:
         with warnings.catch_warnings(), pytest.raises(PulseqError, match=match):
             warnings.simplefilter('ignore')
             parse(changed)
+
+
+def test_gradient_dwell_and_the_file_raster() -> None:
+    oversampled = ms.make_arbitrary_grad('x', [0.0, 2e4, 4e4, 2e4, 0.0], first=0.0, last=0.0, oversampling=True)
+    assert float(oversampled.dwell) == pytest.approx(5e-6)  # half the gradient raster
+    loaded = parse(format_sequence(Sequence([Block(gx=oversampled)])))[0].gx
+    assert isinstance(loaded, ms.ArbitraryGradient) and loaded.oversampled
+    assert float(loaded.dwell) == pytest.approx(5e-6)
+    slow = oversampled.replace(oversampled=False, dwell=torch.tensor(2e-5, dtype=torch.float64))
+    with pytest.raises(ValueError, match='not the file raster'):
+        format_sequence(Sequence([Block(gx=slow)]))

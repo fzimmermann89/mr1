@@ -237,7 +237,7 @@ def test_non_finite_times_are_issues() -> None:
 def test_arbitrary_gradient_times_and_raster() -> None:
     coarse = Opts(grad_raster_time=20e-6, block_duration_raster=20e-6)
     slow = make_arbitrary_grad('x', torch.zeros(10), first=0.0, last=0.0, system=coarse)
-    assert ('gx', 'raster_time') in issues(Sequence([Block(gx=slow)], system=SYSTEM), None)
+    assert ('gx', 'dwell') in issues(Sequence([Block(gx=slow)], system=SYSTEM), None)
     early = ArbitraryGradient(
         waveform=torch.zeros(2), first=0.0, last=0.0, time=torch.tensor([-1e-4, 1e-4]), channel='x'
     )

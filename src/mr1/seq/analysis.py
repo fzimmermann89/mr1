@@ -162,9 +162,9 @@ def check_timing(seq: Sequence) -> list[Issue]:
                     for t in grad.time.detach().tolist():
                         nonnegative(i, name, 'time', float(t))
                         raster(i, name, 'time', float(t), system.grad_raster_time, 'gradient raster')
-                elif not math.isclose(grad.raster_time, system.grad_raster_time):
-                    message = f'raster {grad.raster_time * 1e6:g} us, not the gradient raster'
-                    errors.append(Issue(i, name, 'raster_time', f'{message} {system.grad_raster_time * 1e6:g} us'))
+                elif not math.isclose(float(grad.dwell) * (2 if grad.oversampled else 1), system.grad_raster_time):
+                    message = f'dwell {float(grad.dwell) * 1e6:g} us, not on the gradient raster'
+                    errors.append(Issue(i, name, 'dwell', f'{message} {system.grad_raster_time * 1e6:g} us'))
         if (adc := block.adc) is not None:
             nonnegative(i, 'adc', 'delay', float(adc.delay))
             raster(i, 'adc', 'delay', float(adc.delay), system.rf_raster_time, 'RF raster')

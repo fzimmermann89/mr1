@@ -20,8 +20,6 @@ import torch
 from mr2.data import Rotation
 from typing_extensions import Self
 
-from mr1.seq.system import round_to_raster
-
 Scalar = float | torch.Tensor
 """A number or a 0-d tensor."""
 
@@ -168,11 +166,11 @@ class Event:
 
 @dataclass(eq=False)
 class RF(Event):
-    """An RF pulse: the complex `signal` [Hz], sampled at explicit times or on the RF raster.
+    """An RF pulse: the complex `signal` [Hz], sampled every `dwell` or at explicit times.
 
-    Between explicit sample times the pulse is linear; raster samples hold for one
-    raster step each, centered on ``(i + 0.5) · raster_time``. The PDG model simulates the
-    shape, or with ``pulses='instantaneous'`` a rotation at `center`.
+    Without `time`, each sample holds for one dwell, centered on ``(i + 0.5) · dwell``, and the
+    pulse lasts ``n · dwell``. With `time`, the pulse is linear between the samples and ends at the
+    last one. The PDG model simulates the shape, or with ``pulses='instantaneous'`` a rotation at `center`.
     """
 
     signal: torch.Tensor
@@ -182,10 +180,11 @@ class RF(Event):
     """Time of the pulse center after `delay` [s]."""
 
     time: torch.Tensor | None = None
-    """Sample times `(n,)` after `delay` [s], or None for samples on the RF raster."""
+    """Sample times `(n,)` after `delay` [s], or None for samples every `dwell`."""
 
-    raster_time: float = 1e-6
-    """Sample spacing [s] without `time`: the RF raster time, or a multiple of it."""
+    dwell: torch.Tensor = field(default_factory=lambda: torch.tensor(1e-6, dtype=torch.float64))
+    """Sample spacing [s] without `time`, independent of the RF raster. With `time`, the length of the
+    cells the PDG model splits the pulse into, and the hold time of a single sample."""
 
     delay: torch.Tensor = field(default_factory=_zero)
     """Delay after the start of the block [s]."""
@@ -211,7 +210,7 @@ class RF(Event):
     use: str = 'undefined'
     """Pulseq RF use, see `RF_USES`."""
 
-    _plain: ClassVar[frozenset[str]] = frozenset({'raster_time', 'use'})
+    _plain: ClassVar[frozenset[str]] = frozenset({'use'})
 
     def __post_init__(self) -> None:
         """Check the use."""
@@ -219,20 +218,26 @@ class RF(Event):
             raise ValueError(f'Unknown RF use {self.use!r}, use one of {RF_USES}')
 
     @property
+    def explicit(self) -> bool:
+        """Whether the samples are at explicit times: `time` with at least two samples."""
+        return self.time is not None and len(self.time) > 1
+
+    @property
     def sample_times(self) -> torch.Tensor:
         """Sample times after `delay` [s]."""
         if self.time is not None:
             return self.time
         n = len(self.signal)
-        return (torch.arange(n, dtype=torch.float64, device=self.signal.device) + 0.5) * self.raster_time
+        return (torch.arange(n, dtype=torch.float64, device=self.signal.device) + 0.5) * self.dwell.to(
+            self.signal.device
+        )
 
     @property
     def duration(self) -> torch.Tensor:
-        """Duration of the pulse shape [s]; explicit times end on the RF raster, as in Pulseq."""
-        if self.time is None:
-            return torch.tensor(len(self.signal) * self.raster_time, dtype=torch.float64, device=self.signal.device)
-        duration = round_to_raster(float(self.time[-1].detach()), self.raster_time, 'ceil')
-        return torch.tensor(duration, dtype=torch.float64, device=self.time.device)
+        """Duration of the pulse shape [s]: ``n · dwell``, or the last explicit sample time."""
+        if self.time is not None and self.explicit:
+            return self.time[-1]
+        return len(self.signal) * self.dwell.to(self.signal.device)
 
     @property
     def amplitude(self) -> torch.Tensor:
@@ -393,8 +398,8 @@ class ArbitraryGradient(Event):
     """An arbitrary gradient or extended trapezoid on one channel: `waveform` [Hz/m], played piecewise linearly.
 
     - `time` given (extended trapezoid): samples at these times.
-    - otherwise: samples at the centers of the gradient raster, or with `oversampled`
-      at every half raster step; `first` and `last` are the values at the start and end.
+    - otherwise: samples every `dwell`, at ``(i + 0.5) · dwell``, or with `oversampled` at
+      ``(i + 1) · dwell``; `first` and `last` are the values at the start and end.
     """
 
     waveform: torch.Tensor
@@ -410,10 +415,11 @@ class ArbitraryGradient(Event):
     """Sample times `(n,)` after `delay` [s], or None for samples on the gradient raster."""
 
     oversampled: bool = False
-    """Samples at every half raster step (Pulseq time shape ID -1); only without `time`."""
+    """Samples on the raster step edges and centers (Pulseq time shape ID -1, `dwell` half the raster);
+    only without `time`."""
 
-    raster_time: float = 1e-5
-    """Gradient raster time [s]."""
+    dwell: torch.Tensor = field(default_factory=lambda: torch.tensor(1e-5, dtype=torch.float64))
+    """Sample spacing [s] without `time`, independent of the gradient raster."""
 
     delay: torch.Tensor = field(default_factory=_zero)
     """Delay after the start of the block [s]."""
@@ -421,7 +427,7 @@ class ArbitraryGradient(Event):
     channel: str = field(kw_only=True)
     """Gradient channel ``'x'``, ``'y'`` or ``'z'``, where `Block` places it."""
 
-    _plain: ClassVar[frozenset[str]] = frozenset({'raster_time', 'oversampled', 'channel'})
+    _plain: ClassVar[frozenset[str]] = frozenset({'oversampled', 'channel'})
 
     def __post_init__(self) -> None:
         """Check the channel."""
@@ -434,7 +440,7 @@ class ArbitraryGradient(Event):
         if self.time is not None:
             return self.time
         index = torch.arange(len(self.waveform), dtype=torch.float64, device=self.waveform.device)
-        return (index + 1) * self.raster_time / 2 if self.oversampled else (index + 0.5) * self.raster_time
+        return (index + (1 if self.oversampled else 0.5)) * self.dwell.to(self.waveform.device)
 
     @property
     def duration(self) -> torch.Tensor:
@@ -442,8 +448,7 @@ class ArbitraryGradient(Event):
         if self.time is not None:
             return self.time[-1]
         n = len(self.waveform)
-        duration = (n + 1) / 2 * self.raster_time if self.oversampled else n * self.raster_time
-        return torch.tensor(duration, dtype=torch.float64, device=self.waveform.device)
+        return (n + 1 if self.oversampled else n) * self.dwell.to(self.waveform.device)
 
     @property
     def amplitude(self) -> torch.Tensor:
@@ -468,8 +473,8 @@ class ArbitraryGradient(Event):
         """Get corner times after the start of the block [s] and amplitudes [Hz/m] of the waveform."""
         if self.time is not None:
             return self.delay + self.time, self.waveform
-        edges = torch.tensor([0.0, float(self.duration)], dtype=torch.float64, device=self.waveform.device)
-        times = torch.cat((edges[:1], self.sample_times, edges[1:]))
+        duration = self.duration.reshape(1)
+        times = torch.cat((torch.zeros_like(duration), self.sample_times, duration))
         values = (self.first.reshape(1).to(self.waveform), self.waveform, self.last.reshape(1).to(self.waveform))
         return self.delay + times, torch.cat(values)
 
@@ -477,17 +482,16 @@ class ArbitraryGradient(Event):
         """Get the piecewise-linear waveform at times after the start of the block [Hz/m]; 0 outside."""
         return interp(times, *self.corners())
 
-    @property
-    def raster_waveform(self) -> torch.Tensor:
-        """Samples at the centers of the raster steps after `delay` [Hz/m], e.g. to join waveforms.
+    def resample(self, raster: float) -> torch.Tensor:
+        """Get samples at the centers of the steps of `raster` after `delay` [Hz/m], e.g. to join waveforms.
 
-        The waveform itself for raster gradients; for extended trapezoids and oversampled
-        gradients, the piecewise-linear waveform there (as ``pypulseq.points_to_waveform``).
+        The waveform itself if it is already sampled there; otherwise the piecewise-linear waveform at
+        the step centers (as ``pypulseq.points_to_waveform``).
         """
-        if self.time is None and not self.oversampled:
+        if self.time is None and not self.oversampled and math.isclose(float(self.dwell), raster):
             return self.waveform
-        steps = round(float(self.duration.detach()) / self.raster_time)
-        centers = (torch.arange(steps, dtype=torch.float64, device=self.waveform.device) + 0.5) * self.raster_time
+        steps = round(float(self.duration.detach()) / raster)
+        centers = (torch.arange(steps, dtype=torch.float64, device=self.waveform.device) + 0.5) * raster
         return self.sample(self.delay + centers)
 
     @property
@@ -683,9 +687,9 @@ BlockItem = Event | Label | Scalar | Rotation
 def rf_integrals(rfs: list[RF]) -> torch.Tensor:
     """Get the complex integrals ``∫ signal dt`` of RF pulses, batched.
 
-    Each distinct RF object is integrated once. Raster samples weigh one raster
-    step; explicit sample times use trapezoidal weights, so the integral is
-    differentiable with respect to them.
+    Each distinct RF object is integrated once. Samples without explicit times weigh one
+    dwell; explicit sample times use trapezoidal weights. The integral is differentiable
+    with respect to both.
 
     Parameters
     ----------
@@ -711,8 +715,8 @@ def rf_integrals(rfs: list[RF]) -> torch.Tensor:
     same = segment[1:] == segment[:-1]
     gaps = torch.where(same, times.diff(), 0.0)
     trapezoid = (torch.cat((gaps, gaps.new_zeros(1))) + torch.cat((gaps.new_zeros(1), gaps))) / 2
-    raster = torch.tensor([rf.raster_time for rf in distinct], dtype=torch.float64, device=device)[segment]
-    explicit = torch.tensor([rf.time is not None and len(rf.time) > 1 for rf in distinct], device=device)[segment]
-    weights = torch.where(explicit, trapezoid, raster)
+    dwell = torch.stack([rf.dwell.to(device, torch.float64) for rf in distinct])[segment]
+    explicit = torch.tensor([rf.explicit for rf in distinct], device=device)[segment]
+    weights = torch.where(explicit, trapezoid, dwell)
     integrals = signal.new_zeros(len(distinct)).index_add(0, segment, signal * weights)
     return integrals[torch.tensor([index[id(rf)] for rf in rfs], device=device)]

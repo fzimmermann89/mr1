@@ -90,7 +90,7 @@ class _Writer:
         phase_id = self.shape(torch.remainder(signal.angle() / (2 * math.pi), 1.0))
         if rf.time is not None:
             time_id = self.shape(rf.time.detach().cpu() / self.rf_raster)
-        elif math.isclose(rf.raster_time, self.rf_raster):
+        elif math.isclose(float(rf.dwell), self.rf_raster):
             time_id = 0
         else:  # samples every dwell, each held for one dwell: explicit times at the centers
             time_id = self.shape(rf.sample_times.detach().cpu() / self.rf_raster)
@@ -118,10 +118,11 @@ class _Writer:
             shape_id = self.shape(waveform / amplitude if amplitude else waveform)
             if grad.time is not None:
                 time_id = self.shape(grad.time.detach().cpu() / self.grad_raster)
-            elif not math.isclose(grad.raster_time, self.grad_raster):
-                raise ValueError(f'A gradient on the raster {grad.raster_time} s differs from the file raster')
-            else:
+            elif math.isclose(float(grad.dwell) * (2 if grad.oversampled else 1), self.grad_raster):
                 time_id = -1 if grad.oversampled else 0
+            else:
+                spacing = 'half the file raster' if grad.oversampled else 'the file raster'
+                raise ValueError(f'A gradient dwell of {float(grad.dwell)} s is not {spacing}; snap it to the raster')
             row = (
                 'g', _number(amplitude), _number(float(grad.first)), _number(float(grad.last)), shape_id, time_id,
                 _microseconds(grad.delay, 'A gradient delay'),

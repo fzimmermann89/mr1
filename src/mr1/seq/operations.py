@@ -117,13 +117,15 @@ def add_gradients(
             values[0],
             values[-1],
             time=times - delay,
-            raster_time=system.grad_raster_time,
+            dwell=as_float64(system.grad_raster_time),
             delay=delay,
             channel=channel,
         )
     else:
         oversampled = any(isinstance(g, ArbitraryGradient) and g.oversampled for g in grads)
-        raster = system.grad_raster_time
+        raster = next(  # the raster of the sampled gradients
+            (_raster(g) for g in grads if isinstance(g, ArbitraryGradient) and g.time is None), system.grad_raster_time
+        )
         device = first.delay.device
         delay = min(float(g.delay) for g in grads)
         end = max(float(g.end) for g in grads)
@@ -151,7 +153,7 @@ def add_gradients(
             first_value,
             last_value,
             oversampled=oversampled,
-            raster_time=raster,
+            dwell=as_float64(raster / 2 if oversampled else raster),
             delay=as_float64(delay).to(device),
             channel=channel,
         )
@@ -285,6 +287,11 @@ def align(**alignments: EventT | list[EventT] | tuple[EventT, ...]) -> list[Even
     return aligned
 
 
+def _raster(grad: ArbitraryGradient) -> float:
+    """Get the raster of a sampled gradient [s]: its dwell, or twice that when it is oversampled."""
+    return float(grad.dwell) * (2 if grad.oversampled else 1)
+
+
 def split_gradient_at(grad: Gradient, time: Scalar, *, system: Opts | None = None) -> tuple[Gradient, Gradient]:
     """Split a gradient into two at a time after the start of the block, like ``pypulseq.split_gradient_at``.
 
@@ -302,7 +309,7 @@ def split_gradient_at(grad: Gradient, time: Scalar, *, system: Opts | None = Non
         System limits.
     """
     system = system or Opts()
-    raster = grad.raster_time if isinstance(grad, ArbitraryGradient) else system.grad_raster_time
+    raster = _raster(grad) if isinstance(grad, ArbitraryGradient) and grad.time is None else system.grad_raster_time
     index = round(float(as_float64(time).detach()) / raster)
     split_time = index * raster
     if isinstance(grad, ArbitraryGradient) and grad.time is None:

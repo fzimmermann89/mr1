@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, eq=False)
 class PulseShapes:
-    """Finite-duration RF pulse shapes on their RF rasters, in repetition order."""
+    """Finite-duration RF pulse shapes as cells, in repetition order."""
 
     rotation: torch.Tensor
     """Complex rotation of each RF cell, ``2π · signal · dt`` with carrier phase [rad], `(cells,)`."""
@@ -171,48 +171,48 @@ def _wrap(phase: torch.Tensor) -> torch.Tensor:
 def _rf_shapes(
     rfs: list[RF], larmor: float | None, device: torch.device
 ) -> dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-    """Get ``(rotation, cell_edges, center_phase)`` of each distinct pulse on its RF raster, by id.
+    """Get ``(rotation, cell_edges, center_phase)`` of each distinct pulse, by id.
 
-    Raster samples hold for one raster step; between explicit sample times the signal is linear, and each
-    cell gets its integral. The carrier phase advances as -2π f t from the pulse start, see `RF.carrier`.
+    Without explicit times, each sample is a cell of one dwell. With explicit times, each linear piece
+    between two samples is split into cells of about one dwell, whose edges move with the sample times,
+    and each cell gets its integral. The carrier phase advances as -2π f t from the pulse start, see `RF.carrier`.
     """
     groups: dict[tuple, list[RF]] = {}
     for rf in rfs:
-        cells = max(1, round(float(rf.duration) / rf.raster_time))
-        if rf.time is None or len(rf.time) <= 1:  # one sample: on the raster, as in rf_integrals
-            grid: object = None
-        elif rf.time.requires_grad:  # its own interpolation weights, for gradients with respect to the times
-            grid = ('times', id(rf.time))
+        if rf.explicit:
+            assert rf.time is not None
+            dwell = float(rf.dwell)
+            steps = rf.time.detach().diff().tolist()
+            cells = tuple(max(1, round(step / dwell)) if step > 0 else 0 for step in steps)
+            if not any(cells):  # all samples at one time: one cell of zero length
+                cells = (1, *cells[1:])
+            grid = ('times', id(rf.time)) if rf.time.requires_grad else tuple(rf.time.tolist())
+            key: tuple = ('explicit', cells, grid)
         else:
-            grid = tuple(rf.time.tolist())
-        groups.setdefault((rf.raster_time, cells, len(rf.signal), grid), []).append(rf)
+            dwell_key = ('dwell', id(rf.dwell)) if rf.dwell.requires_grad else float(rf.dwell)
+            key = ('dwell', dwell_key, len(rf.signal))
+        groups.setdefault(key, []).append(rf)
     shapes = {}
-    for (raster, cells, _, grid), members in groups.items():
+    for key, members in groups.items():
         signal = torch.stack([rf.signal.to(device, torch.complex128) for rf in members])
-        if grid is not None:
+        if key[0] == 'explicit':
+            cells = key[1]
             time = members[0].time.to(device, torch.float64)  # ty: ignore[missing-union-attribute]
-            if cells == 1 and float(time[-1].detach()) < raster:
-                # Sub-raster explicit pulse: one cell over [time[0], time[-1]].
-                midpoints = ((time[0] + time[-1]) / 2)[None]
-                edges = torch.stack((time[0], time[-1]))
-            else:
-                midpoints = (torch.arange(cells, dtype=torch.float64, device=device) + 0.5) * raster
-                edges = torch.cat((midpoints - raster / 2, midpoints[-1:] + raster / 2))
-            # Area of each cell: the integral of the linear pieces over the cell within [time[0], time[-1]].
-            step = time.diff()
-            slope = signal.diff(dim=1) / torch.where(step > 0, step, 1)
-            pieces = torch.cumsum((signal[:, 1:] + signal[:, :-1]) / 2 * step, 1)
-            cumulative = torch.cat((torch.zeros_like(signal[:, :1]), pieces), 1)
-            query = torch.minimum(torch.maximum(edges, time[0]), time[-1])
-            piece = torch.searchsorted(time.detach().contiguous(), query.detach().contiguous(), right=True) - 1
-            piece = piece.clamp(0, len(time) - 2)
-            offset = query - time[piece]
-            at_edge = cumulative[:, piece] + signal[:, piece] * offset + slope[:, piece] * offset**2 / 2
-            area = at_edge.diff(dim=1)
+            piece = torch.repeat_interleave(torch.arange(len(cells), device=device), torch.tensor(cells, device=device))
+            count = torch.tensor(cells, dtype=torch.float64, device=device)[piece]
+            first = torch.cat([torch.arange(m, dtype=torch.float64, device=device) for m in cells if m])
+            lo, hi = first / count, (first + 1) / count  # the cell within its piece, as fractions
+            start, step = time[piece], time.diff()[piece]
+            edges = torch.cat((start + lo * step, time[-1:]))
+            midpoints = start + (lo + hi) / 2 * step
+            s0, s1 = signal[:, piece], signal[:, piece + 1]
+            area = step * (hi - lo) * (s0 + (s1 - s0) * (lo + hi) / 2)
         else:
-            midpoints = (torch.arange(cells, dtype=torch.float64, device=device) + 0.5) * raster
-            edges = torch.cat((midpoints - raster / 2, midpoints[-1:] + raster / 2))
-            area = raster * signal
+            dwell = members[0].dwell.to(device, torch.float64)
+            n = signal.shape[1]
+            edges = torch.arange(n + 1, dtype=torch.float64, device=device) * dwell
+            midpoints = (edges[:-1] + edges[1:]) / 2
+            area = dwell * signal
         carriers = [rf.carrier(larmor) for rf in members]
         frequency = torch.stack([f.to(device, torch.float64) for f, _ in carriers])[:, None]
         phase = torch.stack([p.to(device, torch.float64) for _, p in carriers])
@@ -245,7 +245,9 @@ def pulses(
         role = pulse_role(rf.use, float(2 * math.pi * integral[p].detach().abs()))
         cells = len(rotation)
         segments = (
-            1 if max_segment is None else min(cells, max(1, math.ceil(cells * rf.raster_time / max_segment - EPS)))
+            1
+            if max_segment is None
+            else min(cells, max(1, math.ceil(float((shape_edges[-1] - shape_edges[0]).detach()) / max_segment - EPS)))
         )
         bounds = [round(i * cells / segments) for i in range(segments + 1)]
         if segments == 1:

@@ -290,7 +290,7 @@ def spiral_readout(
         rewinder = pp.make_extended_trapezoid_area(channel, area=-spiral.area, first=spiral.last, last=0, system=system)
         return pp.make_arbitrary_grad(
             channel,
-            torch.cat([spiral.raster_waveform, rewinder.raster_waveform]),
+            torch.cat([spiral.resample(system.grad_raster_time), rewinder.resample(system.grad_raster_time)]),
             first=0,
             last=0,
             delay=system.adc_dead_time,

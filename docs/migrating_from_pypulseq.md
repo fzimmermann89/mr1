@@ -21,6 +21,10 @@ small, local edit.
   `Block(gx=g, min_duration=t)`; `add_block(..., min_duration=t)` is the same. `block.duration` follows the
   current events, so a block grows when an event gets longer. A file's block durations are read as minimum
   durations; a file whose events do not fit its blocks is refused.
+- **Sample spacing.** RF pulses and arbitrary gradients keep their sample spacing as `dwell`, a tensor
+  independent of the rasters, so `n · dwell` is a differentiable duration; an oversampled gradient's dwell is
+  half the gradient raster. An RF pulse at explicit times (`rf.time`) ends at its last sample, not on the
+  RF raster. The writer needs a gradient dwell on the file raster.
 - **A sequence is a list of blocks.** `seq.add_block(*events)` is `seq.append(Block.from_events(*events))`.
   `Block.from_events` copies its events, as pypulseq's event library does: changing an event afterwards
   (`rf.phase_offset = ...`, `gy.amplitude = -gy.amplitude`) affects only blocks built later.
@@ -70,14 +74,14 @@ small, local edit.
 | `pp.split_gradient_at(grad=g, time_point=t, ...)` | `pp.split_gradient_at(g, t, ...)` or `time=t` |
 | `pp.make_extended_trapezoid_area(area=a, channel=c, grad_start=g0, grad_end=g1, ...)` | `pp.make_extended_trapezoid_area(c, area=a, first=g0, last=g1, ...)` |
 | `g, times, amps = pp.make_extended_trapezoid_area(...)` | `g = pp.make_extended_trapezoid_area(...)`; `times, amps = g.sample_times, g.waveform` |
-| `make_extended_trapezoid(..., convert_to_arbitrary=True)` or `make_extended_trapezoid_area(..., convert_to_arbitrary=True)` | drop the flag; to join waveforms on the raster, use `g.raster_waveform` |
-| `np.concatenate([g.waveform for g in grads])` with extended trapezoids among `grads` | `np.concatenate([g.raster_waveform for g in grads])` |
+| `make_extended_trapezoid(..., convert_to_arbitrary=True)` or `make_extended_trapezoid_area(..., convert_to_arbitrary=True)` | drop the flag; to join waveforms on the raster, use `g.resample(system.grad_raster_time)` |
+| `np.concatenate([g.waveform for g in grads])` with extended trapezoids among `grads` | `np.concatenate([g.resample(system.grad_raster_time) for g in grads])` |
 | `pp.make_digital_output_pulse('osc0', ...)` | `pp.make_trigger('osc0', ...)` (input or output is decided by the channel) |
 | `pp.make_soft_delay(..., numID=n)` | `pp.make_soft_delay(..., num_id=n)` |
 | `pp.calc_rf_center(rf)[0]` | `rf.center` |
 | `pp.rotate_3d(*events, rotation=r)` | `pp.rotate(*events, rotation=pp.make_rotation(...))`; or add the rotation to the block for an exact rotation (note `pp.rotate(..., axis='y')` follows pypulseq's left-handed sign, opposite to `make_rotation(axis=[0, 1, 0], ...)`) |
 | `pp.traj_to_grad(k, raster)` | `pp.traj_to_grad(k, raster)` (unchanged; also accepts `mr2.data.KTrajectory`) |
-| `pp.points_to_waveform(...)` | `make_extended_trapezoid(...).raster_waveform` |
+| `pp.points_to_waveform(...)` | `make_extended_trapezoid(...).resample(system.grad_raster_time)` |
 | `make_arbitrary_rf(..., no_signal_scaling=True)` | not supported; `make_arbitrary_rf` always scales to the flip angle (build an `RF` directly for a raw signal) |
 | `make_extended_trapezoid(..., skip_check=True)` | drop the flag; `make_extended_trapezoid` accepts a nonzero start amplitude after a delay |
 | `rf, gz = pp.make_arbitrary_rf(..., return_gz=True)` | `rf, gz, gzr = ...`; every pulse maker returns `(rf, gz, gzr)` with `return_gz=True` |
