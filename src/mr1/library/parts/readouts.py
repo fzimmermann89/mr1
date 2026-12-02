@@ -14,6 +14,7 @@ import torch
 import mr1.seq as pp
 from mr1.library.parts.pulses import slice_selective_pulse
 from mr1.library.parts.sampling import variable_density_spiral
+from mr1.library.parts.system import rasters
 from mr1.library.parts.timing import echo_time, fill_delay, readout_flat_time, wait
 from mr1.seq.system import round_to_raster
 
@@ -105,7 +106,7 @@ def spin_echo_lines(
     rf180, gz180, _ = slice_selective_pulse(
         system, math.pi, slice_thickness, duration=2.56e-3, phase_offset=math.pi / 2, use='refocusing'
     )
-    flat_time = n_readout * (system.grad_raster_time if adc_dwell is None else adc_dwell)
+    flat_time = n_readout * (rasters(system).grad if adc_dwell is None else adc_dwell)
     readout = line_readout(system, fov=fov, n_readout=n_readout, flat_time=flat_time)
     gz_spoil = pp.make_trapezoid('z', area=4 / slice_thickness, duration=spoiler_duration, system=system)
 
@@ -259,7 +260,7 @@ def spiral_readout(
     """
     n_arms = round(n_readout / undersampling)
     scale_center = scale_edge = 1.0
-    max_steps = n_readout if max_arm_duration is None else round(max_arm_duration / system.grad_raster_time)
+    max_steps = n_readout if max_arm_duration is None else round(max_arm_duration / rasters(system).grad)
     n_steps = math.inf
     while n_steps > max_steps:
         try:
@@ -274,13 +275,13 @@ def spiral_readout(
             scale_edge = scale_center
         if scale_center < 0.1:
             raise ValueError(
-                f'No spiral with {n_arms} arms fits into {max_steps * system.grad_raster_time * 1e3:.2f} ms. '
+                f'No spiral with {n_arms} arms fits into {max_steps * rasters(system).grad * 1e3:.2f} ms. '
                 'Use more arms (less undersampling) or a longer max_arm_duration.'
             )
 
     adc = pp.make_adc(
         len(grad) * oversampling,
-        dwell=system.grad_raster_time / oversampling,
+        dwell=rasters(system).grad / oversampling,
         delay=system.adc_dead_time,
         system=system,
     )
@@ -290,7 +291,7 @@ def spiral_readout(
         rewinder = pp.make_extended_trapezoid_area(channel, area=-spiral.area, first=spiral.last, last=0, system=system)
         return pp.make_arbitrary_grad(
             channel,
-            torch.cat([spiral.resample(system.grad_raster_time), rewinder.resample(system.grad_raster_time)]),
+            torch.cat([spiral.resample(rasters(system).grad), rewinder.resample(rasters(system).grad)]),
             first=0,
             last=0,
             delay=system.adc_dead_time,

@@ -25,6 +25,10 @@ small, local edit.
   e.g. `make_trapezoid('x', area=a, duration=d)` or `make_sinc_pulse(..., duration=d)`. Rounding to a raster
   (`mr1.seq.round_to_raster`, shortest ramps, slice-select delays) passes gradients straight through; only
   counts such as the number of samples stay numbers, and the sample spacing of a pulse follows its duration.
+- **Continuous rasters.** A raster time of None is continuous: `Opts.continuous()` has no rasters, so
+  times are not rounded while they are optimized. Pulses and arbitrary gradients then need an explicit `dwell`.
+  `seq.snap(system)` puts all times on the rasters of `system` (gradients pass straight through), keeping the
+  events that already are; the writer needs rasters.
 - **Sample spacing.** RF pulses and arbitrary gradients keep their sample spacing as `dwell`, a tensor
   independent of the rasters, so `n · dwell` is a differentiable duration; an oversampled gradient's dwell is
   half the gradient raster. An RF pulse at explicit times (`rf.time`) ends at its last sample, not on the

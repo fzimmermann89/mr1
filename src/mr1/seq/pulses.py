@@ -18,6 +18,17 @@ from mr1.seq.make import make_trapezoid, raise_delay_to_dead_time
 from mr1.seq.system import Opts, round_to_raster
 
 
+def _dwell(dwell: float | None, system: Opts) -> float:
+    """Get the sample spacing of a pulse [s]: `dwell`, or the RF raster."""
+    if dwell is None:
+        if system.rf_raster_time is None:
+            raise ValueError('Without an RF raster, give the dwell (sample spacing) of a pulse')
+        dwell = system.rf_raster_time
+    if not 0 < dwell < math.inf:
+        raise ValueError('The dwell time must be finite and positive')
+    return dwell
+
+
 def _following(duration: torch.Tensor, dwell: float, n: int) -> torch.Tensor:
     """Get `dwell` with the derivative of ``duration / n``: n samples that stretch with the duration."""
     follows = duration / n
@@ -114,9 +125,7 @@ def _windowed_pulse(
     system = system or Opts()
     if not 0 <= center_pos <= 1 or not 0 <= apodization <= 1:
         raise ValueError('center_pos and apodization must lie in [0, 1]')
-    dwell = system.rf_raster_time if dwell is None else dwell
-    if not 0 < dwell < math.inf:
-        raise ValueError('The dwell time must be finite and positive')
+    dwell = _dwell(dwell, system)
     n = round(float(duration.detach()) / dwell)
     if n < 1:
         raise ValueError('The pulse needs at least one sample: the duration is shorter than the dwell time')
@@ -201,7 +210,7 @@ def make_block_pulse(
     amplitude = as_float64(flip_angle) / (2 * math.pi * shape_dur)
     rf = _rf(
         amplitude * torch.ones(2, dtype=torch.float64),
-        system.rf_raster_time,
+        system.rf_raster_time or 1e-6,  # the length of the simulated cells
         shape_dur / 2,
         delay=delay,
         system=system,
@@ -291,7 +300,7 @@ def make_sinc_pulse(
     duration
         Pulse duration [s].
     dwell
-        Sample spacing [s]; None: the RF raster.
+        Sample spacing [s]; None: the RF raster (needed without one).
     center_pos
         Position of the center within the pulse, 0 to 1.
     freq_offset, phase_offset, freq_ppm, phase_ppm
@@ -479,7 +488,7 @@ def make_arbitrary_rf(
     delay
         Delay after the start of the block [s]; at least the RF dead time.
     dwell
-        Sample spacing [s]; None: the RF raster.
+        Sample spacing [s]; None: the RF raster (needed without one).
     freq_offset, phase_offset, freq_ppm, phase_ppm
         Frequency [Hz] and phase [rad] offsets, and their parts relative to the Larmor frequency [ppm].
     max_grad, max_slew
@@ -496,7 +505,7 @@ def make_arbitrary_rf(
         Time of the pulse center [s]; None: at the peak.
     """
     system = system or Opts()
-    dwell = as_float64(system.rf_raster_time if dwell is None else dwell)
+    dwell = as_float64(_dwell(None, system) if dwell is None else dwell)
     if not 0 < float(dwell.detach()) < math.inf:
         raise ValueError('The dwell time must be finite and positive')
     samples = torch.as_tensor(signal).flatten().to(torch.complex128)
@@ -618,7 +627,7 @@ def make_adiabatic_pulse(
     duration
         Pulse duration [s].
     dwell
-        Sample spacing [s]; None: the RF raster.
+        Sample spacing [s]; None: the RF raster (needed without one).
     freq_offset, phase_offset, freq_ppm, phase_ppm
         Frequency [Hz] and phase [rad] offsets, and their parts relative to the Larmor frequency [ppm].
     max_grad, max_slew
@@ -641,9 +650,7 @@ def make_adiabatic_pulse(
         raise ValueError(f"The adiabatic pulse type is 'hypsec' or 'wurst', got {pulse_type!r}")
     if not float(duration.detach()) > 0 or not adiabaticity > 0:
         raise ValueError('The duration and adiabaticity must be positive')
-    dwell = system.rf_raster_time if dwell is None else dwell
-    if not 0 < dwell < math.inf:
-        raise ValueError('The dwell time must be finite and positive')
+    dwell = _dwell(dwell, system)
     n_raw = round(float(duration.detach()) / dwell + EPS)
     n = n_raw // 4 * 4
     if n < 4:

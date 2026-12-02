@@ -56,6 +56,8 @@ class _Writer:
         if 'TotalDuration' in self.definitions:  # e.g. from a read file: the duration that is written
             self.definitions['TotalDuration'] = to_float(seq.duration)
         system = effective_system(seq)
+        if system.rasters is None:
+            raise ValueError('A Pulseq file needs raster times; snap the sequence to them first: seq.snap(system)')
         for name, attribute in RASTERS.items():
             self.definitions[name] = to_float(getattr(system, attribute))
         self.grad_raster, self.rf_raster, self.adc_raster, self.block_raster = (

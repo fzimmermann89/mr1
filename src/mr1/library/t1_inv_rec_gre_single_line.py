@@ -7,7 +7,7 @@ import mr1.seq as pp
 from mr1.library.parts.preparations import inversion_prep
 from mr1.library.parts.pulses import slice_selective_pulse
 from mr1.library.parts.readouts import line_readout
-from mr1.library.parts.system import SYSTEM
+from mr1.library.parts.system import SYSTEM, rasters
 from mr1.library.parts.timing import echo_time, fill_delay, wait
 from mr1.seq.system import round_to_raster
 
@@ -54,7 +54,7 @@ def t1_inv_rec_gre_single_line(
     inversion, time_since_inversion = inversion_prep(system)
 
     rf, gz, gzr = slice_selective_pulse(system, math.radians(12), slice_thickness)
-    readout = line_readout(system, fov=fov, n_readout=n_readout, flat_time=n_readout * system.grad_raster_time)
+    readout = line_readout(system, fov=fov, n_readout=n_readout, flat_time=n_readout * rasters(system).grad)
     gz_spoil = pp.make_trapezoid('z', area=4 / slice_thickness, system=system)
     excitation = pp.Sequence([pp.Block(rf=rf, gz=gz), pp.Block(gz=gzr)])
 

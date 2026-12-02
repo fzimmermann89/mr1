@@ -6,6 +6,7 @@ import math
 import torch
 
 import mr1.seq as pp
+from mr1.library.parts.system import rasters
 from mr1.seq.system import round_to_raster
 
 Time = float | torch.Tensor
@@ -39,15 +40,16 @@ def echo_time(part: pp.Sequence, sample: int | None = None) -> float:
 
 def readout_flat_time(n_samples: int, dwell: float, system: pp.Opts) -> float:
     """Get a readout duration on the gradient raster: `n_samples` times the ADC-raster dwell time closest to `dwell`."""
-    ratio = n_samples * system.adc_raster_time / system.grad_raster_time
-    start = max(math.floor(dwell / system.adc_raster_time), 1)
+    adc_raster, grad_raster = rasters(system).adc, rasters(system).grad
+    ratio = n_samples * adc_raster / grad_raster
+    start = max(math.floor(dwell / adc_raster), 1)
 
     def on_raster(m: int) -> bool:
         return math.isclose(m * ratio, round(m * ratio), rel_tol=0, abs_tol=1e-9)
 
     smaller = next((m for m in range(start, 1, -1) if on_raster(m)), None)
     larger = next((m for m in range(start, 10000) if on_raster(m)), None)
-    candidates = [m * system.adc_raster_time for m in (larger, smaller) if m is not None]
+    candidates = [m * adc_raster for m in (larger, smaller) if m is not None]
     if not candidates:
         raise ValueError('No ADC dwell time found within the search range.')
     return min(candidates, key=lambda d: abs(dwell - d)) * n_samples  # the larger dwell time on a tie

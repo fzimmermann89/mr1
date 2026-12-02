@@ -4,6 +4,7 @@
 import numpy as np
 
 import mr1.seq as pp
+from mr1.library.parts.system import rasters
 
 GOLDEN_ANGLE_HALF_CIRCLE = 0.618034 * np.pi
 """Golden angle for spokes on a half circle [rad]."""
@@ -40,7 +41,7 @@ def variable_density_spiral(
     """
     max_slew = system.max_slew * 0.9
     max_grad = system.max_grad * 0.9
-    raster = system.grad_raster_time
+    raster = rasters(system).grad
     oversampling = 12
     dt = raster / oversampling
     angle = angular_velocity = radius = radial_velocity = 0.0

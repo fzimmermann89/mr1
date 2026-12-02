@@ -117,15 +117,13 @@ def add_gradients(
             values[0],
             values[-1],
             time=times - delay,
-            dwell=as_float64(system.grad_raster_time),
+            dwell=as_float64(system.grad_raster_time or 0.0),
             delay=delay,
             channel=channel,
         )
     else:
         oversampled = any(isinstance(g, ArbitraryGradient) and g.oversampled for g in grads)
-        raster = next(  # the raster of the sampled gradients
-            (_raster(g) for g in grads if isinstance(g, ArbitraryGradient) and g.time is None), system.grad_raster_time
-        )
+        raster = next(_raster(g) for g in grads if isinstance(g, ArbitraryGradient) and g.time is None)
         device = first.delay.device
         delay = torch.stack([g.delay.to(device) for g in grads]).min()
         end = torch.stack([g.end.to(device) for g in grads]).max()
@@ -311,11 +309,10 @@ def split_gradient_at(grad: Gradient, time: Scalar, *, system: Opts | None = Non
         System limits.
     """
     system = system or Opts()
-    raster = _raster(grad) if isinstance(grad, ArbitraryGradient) and grad.time is None else system.grad_raster_time
     time = as_float64(time)
-    index = round(float(time.detach()) / raster)
-    split_time = round_to_raster(time, raster)
     if isinstance(grad, ArbitraryGradient) and grad.time is None:
+        raster = _raster(grad)
+        index = round(float(time.detach()) / raster)
         split = index - round(float(grad.delay.detach()) / raster)
         if grad.oversampled:
             steps = (len(grad.waveform) + 1) // 2
@@ -337,6 +334,8 @@ def split_gradient_at(grad: Gradient, time: Scalar, *, system: Opts | None = Non
         keep = torch.ones(len(corners), dtype=torch.bool, device=corners.device)
         keep[1:] = corners[1:].detach() > corners[:-1].detach()
         corners, values = corners[keep], values[keep]
+    raster = system.grad_raster_time
+    split_time = round_to_raster(time, raster)
     delay = round_to_raster(grad.delay, raster)
     times = corners - grad.delay
     local = (split_time - delay).to(times.device)

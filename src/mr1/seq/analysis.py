@@ -61,11 +61,13 @@ def effective_system(seq: Sequence) -> Opts:
     if seq.system is not None:
         return seq.system
     defaults, definitions = Opts(), seq.definitions
+    grad, rf = definitions.get('GradientRasterTime'), definitions.get('RadiofrequencyRasterTime')
+    adc, block = definitions.get('AdcRasterTime'), definitions.get('BlockDurationRaster')
     return Opts(
-        grad_raster_time=to_float(definitions.get('GradientRasterTime', defaults.grad_raster_time)),
-        rf_raster_time=to_float(definitions.get('RadiofrequencyRasterTime', defaults.rf_raster_time)),
-        adc_raster_time=to_float(definitions.get('AdcRasterTime', defaults.adc_raster_time)),
-        block_duration_raster=to_float(definitions.get('BlockDurationRaster', defaults.block_duration_raster)),
+        grad_raster_time=defaults.grad_raster_time if grad is None else to_float(grad),
+        rf_raster_time=defaults.rf_raster_time if rf is None else to_float(rf),
+        adc_raster_time=defaults.adc_raster_time if adc is None else to_float(adc),
+        block_duration_raster=defaults.block_duration_raster if block is None else to_float(block),
     )
 
 
@@ -111,9 +113,11 @@ def check_timing(seq: Sequence) -> list[Issue]:
     system = effective_system(seq)
     errors: list[Issue] = []
 
-    def raster(block: int, event: str, field: str, value: float, step: float, name: str) -> None:
+    def raster(block: int, event: str, field: str, value: float, step: float | None, name: str) -> None:
         if not math.isfinite(value):
             errors.append(Issue(block, event, field, f'{value} is not finite'))
+            return
+        if step is None:  # continuous
             return
         steps = value / step
         if abs(steps - round(steps)) >= _RASTER_TOLERANCE:
@@ -163,7 +167,9 @@ def check_timing(seq: Sequence) -> list[Issue]:
                     for t in grad.time.detach().tolist():
                         nonnegative(i, name, 'time', to_float(t))
                         raster(i, name, 'time', to_float(t), system.grad_raster_time, 'gradient raster')
-                elif not math.isclose(to_float(grad.dwell) * (2 if grad.oversampled else 1), system.grad_raster_time):
+                elif system.grad_raster_time is not None and not math.isclose(
+                    to_float(grad.dwell) * (2 if grad.oversampled else 1), system.grad_raster_time
+                ):
                     message = f'dwell {to_float(grad.dwell) * 1e6:g} us, not on the gradient raster'
                     errors.append(Issue(i, name, 'dwell', f'{message} {system.grad_raster_time * 1e6:g} us'))
         if (adc := block.adc) is not None:
@@ -254,8 +260,8 @@ def check(seq: Sequence, interpreter: Literal['siemens'] | None = 'siemens') -> 
 def _check_gradients(seq: Sequence, system: Opts) -> list[Issue]:
     """Check continuity, amplitude and slew rate of the played gradients, see `check`."""
     issues: list[Issue] = []
-    jump = system.max_slew * system.grad_raster_time  # between blocks, as Pulseq MATLAB
     step = 1e-6 * system.max_grad  # within a block
+    jump = max(system.max_slew * (system.grad_raster_time or 0.0), step)  # between blocks, as Pulseq MATLAB
     axes = ('z', 'y', 'x')  # the order of mr2 rotation matrices
     previous, previous_block = torch.zeros(3, dtype=torch.float64), -1
     for i, block in enumerate(seq.blocks):
@@ -394,7 +400,8 @@ def _check_siemens(seq: Sequence, system: Opts) -> list[Issue]:
     arbitrary_reported = rotation_reported = False
     for i, block in enumerate(seq.blocks):
         duration = to_float(block.duration)
-        if not on_raster(system.block_duration_raster, _SIEMENS_RASTER) and not on_raster(duration, _SIEMENS_RASTER):
+        own = system.block_duration_raster
+        if (own is None or not on_raster(own, _SIEMENS_RASTER)) and not on_raster(duration, _SIEMENS_RASTER):
             message = f'{duration * 1e6:.3f} us is not a multiple of 10 us, the raster of the interpreter'
             issues.append(Issue(i, 'block', 'duration', message))
         if (adc := block.adc) is not None:
@@ -443,7 +450,7 @@ def _check_siemens(seq: Sequence, system: Opts) -> list[Issue]:
                 issues.append(Issue(i, 'label', label.label, f'the interpreter does not know the label {label.label}'))
         # arbitrary gradients on the raster; extended trapezoids (explicit times) have no such rule
         arbitrary = any(isinstance(g, ArbitraryGradient) and g.time is None for g in (block.gx, block.gy, block.gz))
-        if arbitrary and not arbitrary_reported and not math.isclose(system.grad_raster_time, _SIEMENS_RASTER):
+        if arbitrary and not arbitrary_reported and not math.isclose(system.grad_raster_time or 0.0, _SIEMENS_RASTER):
             arbitrary_reported = True
             message = 'arbitrary gradients need a gradient raster of 10 us on the interpreter'
             issues.append(Issue(i, 'gradients', 'raster', message))

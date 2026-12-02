@@ -646,6 +646,33 @@ class Sequence(MutableSequence[Block]):
 
         write(self, path)
 
+    def snap(self, system: Opts | None = None) -> Sequence:
+        """Get a copy with all times on the raster times of `system`, e.g. after optimizing them continuously.
+
+        Times already on the rasters stay as they are, and so do their events, which stay shared. Otherwise,
+        with gradients passing straight through the rounding:
+
+        - trapezoids: ramps rounded up, flat top and delay to the nearest step, the amplitude scaled to keep
+          the area;
+        - arbitrary gradients and RF pulses: explicit times rounded; samples at another spacing resampled at
+          the centers of the raster steps, RF scaled to keep its integral;
+        - delays of RF pulses and ADCs (on the RF raster, at least the dead time), ADC dwell times, triggers
+          and soft delays rounded;
+        - blocks whose events end off the block raster get a minimum duration rounded up to it.
+
+        Parameters
+        ----------
+        system
+            The system with the raster times; None: `system`, else the rasters of the definitions.
+
+        Returns
+        -------
+            The sequence on the rasters, with `system` as its system.
+        """
+        from mr1.seq.snap import snap
+
+        return snap(self, analysis.effective_system(self) if system is None else system)
+
 
 def _copy_definitions(definitions: Mapping[str, Any]) -> Definitions:
     """Copy definitions, with own copies of list and dict values."""

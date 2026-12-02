@@ -227,6 +227,7 @@ def make_arbitrary_grad(
     max_slew: float | None = None,
     system: Opts | None = None,
     oversampling: bool = False,
+    dwell: Scalar | None = None,
 ) -> ArbitraryGradient:
     """Create an arbitrary gradient on the gradient raster, like ``pypulseq.make_arbitrary_grad``.
 
@@ -246,11 +247,19 @@ def make_arbitrary_grad(
         System limits.
     oversampling
         Samples at every half raster step.
+    dwell
+        Sample spacing [s]; None: the gradient raster, or half of it with `oversampling`. Needed
+        without a gradient raster.
     """
     delay = as_float64(delay)
     if not float(delay.detach()) >= 0:
         raise ValueError('The delay must be nonnegative')
     system = system or Opts()
+    if dwell is None:
+        if system.grad_raster_time is None:
+            raise ValueError('Without a gradient raster, give the dwell (sample spacing) of an arbitrary gradient')
+        dwell = system.grad_raster_time / 2 if oversampling else system.grad_raster_time
+    spacing = _time(dwell, 'The dwell', positive=True)
     wave = torch.as_tensor(waveform, dtype=torch.float64).flatten()
     if len(wave) == 0:
         raise ValueError('The waveform must not be empty')
@@ -269,7 +278,7 @@ def make_arbitrary_grad(
         first_value,
         last_value,
         oversampled=oversampling,
-        dwell=as_float64(system.grad_raster_time / 2 if oversampling else system.grad_raster_time),
+        dwell=spacing,
         delay=delay,
         channel=channel,
     )
@@ -559,8 +568,8 @@ def make_trigger(
     delay
         Delay after the start of the block [s].
     duration
-        Duration [s], at least the gradient raster time. None: the gradient raster time for
-        inputs, 4 ms for outputs (as pypulseq).
+        Duration [s], at least the gradient raster time. None: the gradient raster time (10 us without
+        one) for inputs, 4 ms for outputs (as pypulseq).
     system
         System limits.
     """
@@ -568,11 +577,11 @@ def make_trigger(
     if not float(delay.detach()) >= 0:
         raise ValueError('The delay must be nonnegative')
     kind: Literal['input', 'output'] = 'input' if channel in TRIGGER_CHANNELS['input'] else 'output'
-    raster = (system or Opts()).grad_raster_time or 0.0
+    raster = (system or Opts()).grad_raster_time
     if duration is None:
-        duration = as_float64(raster if kind == 'input' else 4e-3)
+        duration = as_float64((raster or 10e-6) if kind == 'input' else 4e-3)
     else:
-        duration = torch.clamp_min(as_float64(duration), raster)
+        duration = torch.clamp_min(as_float64(duration), raster or 0.0)
     return Trigger(channel, delay=delay, duration=duration, kind=kind)
 
 

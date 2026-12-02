@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Literal, overload
+from typing import Any, Literal, NamedTuple, overload
 
 import torch
 
@@ -18,6 +18,20 @@ RASTERS = {
     'BlockDurationRaster': 'block_duration_raster',
 }
 """Pulseq raster definitions mapped to `Opts` attribute names."""
+
+
+class Rasters(NamedTuple):
+    """The raster times of a system [s], see `Opts.rasters`."""
+
+    adc: float
+    """ADC dwell time raster."""
+    rf: float
+    """RF raster."""
+    grad: float
+    """Gradient raster."""
+    block: float
+    """Block duration raster."""
+
 
 RoundingMethod = Literal['round', 'ceil', 'floor']
 """How `round_to_raster` rounds."""
@@ -94,6 +108,7 @@ class Opts:
 
     Accepts the arguments of ``pypulseq.Opts``; gradient and slew limits are converted to Hz/m and Hz/m/s.
     The default dead and ringdown times are those of a typical Siemens scanner, not pypulseq's zeros.
+    A raster time of None is continuous: times are not rounded to it, see `continuous`.
     """
 
     max_grad: float
@@ -106,14 +121,14 @@ class Opts:
     """Time after an RF pulse that the RF system needs [s]."""
     adc_dead_time: float
     """Time before and after the ADC samples that the receiver needs [s]."""
-    adc_raster_time: float
-    """ADC dwell time raster [s]."""
-    rf_raster_time: float
-    """RF raster time [s]."""
-    grad_raster_time: float
-    """Gradient raster time [s]."""
-    block_duration_raster: float
-    """Block duration raster [s]."""
+    adc_raster_time: float | None
+    """ADC dwell time raster [s]; None: continuous."""
+    rf_raster_time: float | None
+    """RF raster time [s]; None: continuous."""
+    grad_raster_time: float | None
+    """Gradient raster time [s]; None: continuous."""
+    block_duration_raster: float | None
+    """Block duration raster [s]; None: continuous."""
     gamma: float
     """Gyromagnetic ratio [Hz/T]."""
     b0: float
@@ -128,10 +143,10 @@ class Opts:
         rf_dead_time: float = 100e-6,
         rf_ringdown_time: float = 30e-6,
         adc_dead_time: float = 10e-6,
-        adc_raster_time: float = 100e-9,
-        rf_raster_time: float = 1e-6,
-        grad_raster_time: float = 10e-6,
-        block_duration_raster: float = 10e-6,
+        adc_raster_time: float | None = 100e-9,
+        rf_raster_time: float | None = 1e-6,
+        grad_raster_time: float | None = 10e-6,
+        block_duration_raster: float | None = 10e-6,
         gamma: float = GAMMA,
         b0: float = 1.5,
     ) -> None:
@@ -150,7 +165,8 @@ class Opts:
             RF and receiver dead times [s]. The defaults are typical of Siemens scanners (pypulseq's are 0);
             the RF dead time must cover the coil control lead time of the scanner and coil.
         adc_raster_time, rf_raster_time, grad_raster_time, block_duration_raster
-            Raster times [s].
+            Raster times [s]; None: continuous. Without an RF or gradient raster, pulses and arbitrary
+            gradients need an explicit `dwell`, and a sequence needs `mr1.seq.Sequence.snap` before writing.
         gamma
             Gyromagnetic ratio [Hz/T].
         b0
@@ -169,8 +185,8 @@ class Opts:
             ('grad_raster_time', grad_raster_time),
             ('block_duration_raster', block_duration_raster),
         ):
-            if not (math.isfinite(value) and value > 0):
-                raise ValueError(f'{name} must be finite and positive, got {value}')
+            if value is not None and not (math.isfinite(value) and value > 0):
+                raise ValueError(f'{name} must be finite and positive or None, got {value}')
         for name, value in (
             ('rf_dead_time', rf_dead_time),
             ('rf_ringdown_time', rf_ringdown_time),
@@ -193,6 +209,36 @@ class Opts:
         }
         for name, value in values.items():
             object.__setattr__(self, name, value)  # frozen
+
+    @classmethod
+    def continuous(cls, **limits: Any) -> Opts:
+        """Get system limits without rasters, for optimizing times continuously.
+
+        Parameters
+        ----------
+        limits
+            The other arguments of `Opts`, e.g. ``max_grad`` and the dead times.
+
+        Returns
+        -------
+            Limits whose four raster times are None.
+        """
+        return cls(
+            adc_raster_time=None, rf_raster_time=None, grad_raster_time=None, block_duration_raster=None, **limits
+        )
+
+    @property
+    def rasters(self) -> Rasters | None:
+        """The raster times [s]; None if any of them is continuous."""
+        adc, rf, grad, block = (
+            self.adc_raster_time,
+            self.rf_raster_time,
+            self.grad_raster_time,
+            self.block_duration_raster,
+        )
+        if adc is None or rf is None or grad is None or block is None:
+            return None
+        return Rasters(adc, rf, grad, block)
 
     @property
     def larmor_frequency(self) -> float:
