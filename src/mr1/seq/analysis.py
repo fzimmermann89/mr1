@@ -497,10 +497,8 @@ def rf_times(seq: Sequence) -> RFTimes:
     for p, (index, rf) in enumerate(rf_entries):
         kind = pulse_role(rf.use, to_float(2 * math.pi * integral[p].abs()))
         if kind in groups:
-            frequency, phase = rf.offsets(seq.larmor_frequency)  # phase at the center, in pypulseq's sense of rotation
-            groups[kind].append(
-                (start[index] + rf.delay + rf.center, frequency, phase + 2 * math.pi * frequency * rf.center)
-            )
+            frequency, phase = rf.carrier(seq.larmor_frequency)
+            groups[kind].append((start[index] + rf.delay + rf.center, frequency, phase))
 
     def stack(entries: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]) -> tuple[torch.Tensor, torch.Tensor]:
         if not entries:

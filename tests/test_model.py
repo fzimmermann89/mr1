@@ -146,7 +146,7 @@ def test_complex_m0_rotates_signal() -> None:
 
 
 def test_frequency_offsets_are_a_change_of_frame() -> None:
-    """Shifting off-resonance, RF and ADC frequency by f only adds the phase -2π f (ADC block start - RF start)."""
+    """Shifting off-resonance, RF and ADC frequency by f only adds the phase -2π f (ADC start - RF start)."""
     frequency, gap = 250.0, 3.3e-3
 
     def signal(offset: float) -> torch.Tensor:
@@ -163,7 +163,8 @@ def test_frequency_offsets_are_a_change_of_frame() -> None:
         )
         return model(torch.ones(1, 1, 1), torch.tensor(1.0), torch.tensor(1.0), b0=torch.tensor(offset))[0]
 
-    expected = signal(0.0) * cmath.exp(-2j * math.pi * frequency * (gap - 1e-4))  # RF pulse starts after its delay
+    # Both carriers start with their event, after its delay; the sign is that of mr2's k-space (conjugate of Pulseq).
+    expected = signal(0.0) * cmath.exp(-2j * math.pi * frequency * (gap + 2e-5 - 1e-4))
     torch.testing.assert_close(signal(frequency), expected, rtol=1e-4, atol=1e-6)
 
 

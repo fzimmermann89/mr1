@@ -109,6 +109,15 @@ seq.snap(pp.Opts()).write('optimized.seq')
 The library sequences take their times, such as `te` and `tr`, as tensors, e.g.
 `radial_flash(tr=torch.tensor(8e-3, requires_grad=True))`. They need a system with rasters, and round straight-through.
 
+## Conventions
+
+RF and ADC events mean what Pulseq defines: a pulse is `signal · exp(i (phase offset + 2π f t))` with `t` from the
+start of its shape (a phase ramp of the shape is a frequency offset), and the receiver demodulates with
+`exp(−i (phase offset + 2π f t))` with `t` from the start of the ADC. Pulseq's spins, like raw scanner data, precess
+as `exp(+2πi (f t + k·r))`. The simulation returns the conjugate, `exp(−2πi (f t + k·r))`: k-space as
+`mr2.data.KData` holds it (mr2 conjugates scanner data when reading them). A constant receiver phase of π/2 makes a
+pulse about x give a real, positive signal. The phase of `relative_b1` adds to the pulse phase.
+
 ## Documentation
 
 - [docs/migrating_from_pypulseq.md](docs/migrating_from_pypulseq.md): how `mr1.seq` differs from pypulseq,

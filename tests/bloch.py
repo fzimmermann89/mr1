@@ -90,3 +90,73 @@ def simulate(
         m = _rotate(m, torch.stack((field.real, field.imag, z), -1))
         m = m * decay + regrowth
     return out
+
+
+def simulate_pulseq(
+    seq: Sequence,
+    pos: torch.Tensor,
+    b0: torch.Tensor,
+    b1: torch.Tensor,
+    step: float = 1e-6,
+) -> torch.Tensor:
+    """Get the demodulated signal of each isochromat at every ADC sample as Pulseq defines it, `(samples, voxels)`.
+
+    Reads the RF and ADC events directly, not through `mr1.pdg.lowering`: spins precess right-handed, as
+    ``exp(+2πi (f t + k·r))``; a pulse is ``signal · exp(i (phase_offset + 2π f t))`` with ``t`` from the start of
+    its shape, times ``b1``; the receiver multiplies by ``exp(-i (phase_offset + modulation + 2π f t))`` with
+    ``t`` from the start of the ADC. No relaxation. This is the sense of raw scanner data; mr1 returns
+    ``-i`` times its conjugate. Only the gradient moments come from `mr1.pdg.lowering`.
+
+    Parameters
+    ----------
+    seq
+        The sequence; RF samples on their raster (no time shape), and RF cells, ADC samples and block starts
+        on the grid of ``step``.
+    pos
+        Positions [m] `(voxels, 3)`, (z, y, x) order.
+    b0
+        Off-resonance [Hz] `(voxels,)`.
+    b1
+        Complex relative transmit field `(voxels,)`.
+    step
+        Time step [s].
+    """
+    timing = lowering.Timing(seq)
+    start = timing.start
+    steps = round(float(start[-1] + timing.duration[-1]) / step)
+    moment = timing.moments(torch.arange(steps + 1, dtype=torch.float64) * step).diff(dim=0)
+    rf = torch.zeros(steps, dtype=torch.complex128)
+    for block, pulse in zip(timing.rf_blocks, timing.rfs, strict=True):
+        assert not pulse.explicit, 'RF with a time shape'
+        first, dwell = float(start[block] + pulse.delay) / step, float(pulse.dwell)
+        cells = round(dwell / step)
+        assert abs(first - round(first)) < 1e-6 and abs(cells * step - dwell) < 1e-12, 'RF off the time grid'
+        frequency, phase = (float(x) for x in pulse.offsets(seq.larmor_frequency))
+        time = (torch.arange(len(pulse.signal), dtype=torch.float64) + 0.5) * dwell
+        samples = pulse.signal.to(torch.complex128) * torch.exp(1j * (phase + 2 * math.pi * frequency * time))
+        rf[round(first) : round(first) + cells * len(samples)] = (2 * math.pi * step * samples).repeat_interleave(cells)
+    sample_at: dict[int, int] = {}
+    demodulation = []
+    for block, adc in zip(timing.adc_index.tolist(), timing.adcs, strict=True):
+        frequency, phase = (float(x) for x in adc.offsets(seq.larmor_frequency))
+        since_start = (torch.arange(adc.num_samples, dtype=torch.float64) + 0.5) * float(adc.dwell)
+        modulation = 0.0 if adc.phase_modulation is None else adc.phase_modulation.double()
+        at = (float(start[block] + adc.delay) + since_start) / step
+        assert torch.allclose(at, at.round(), atol=1e-6), 'ADC samples off the time grid'
+        for i in at.round().long().tolist():
+            sample_at[i] = len(sample_at)
+        demodulation.append(torch.exp(-1j * (phase + modulation + 2 * math.pi * frequency * since_start)))
+    receiver = torch.cat(demodulation)
+    m = torch.zeros(len(pos), 3, dtype=torch.float64)
+    m[:, 2] = 1
+    out = torch.zeros(len(receiver), len(pos), dtype=torch.complex128)
+    pos, b0, b1 = pos.double(), b0.double(), b1.to(torch.complex128)
+    for i in range(steps + 1):
+        if i in sample_at:
+            k = sample_at[i]
+            out[k] = torch.complex(m[:, 0], m[:, 1]) * receiver[k]
+        if i == steps:
+            break
+        field = rf[i] * b1
+        m = _rotate(m, torch.stack((field.real, field.imag, 2 * math.pi * (moment[i] @ pos.T + b0 * step)), -1))
+    return out

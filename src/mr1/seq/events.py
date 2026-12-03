@@ -272,13 +272,13 @@ class RF(Event):
         return 2 * math.pi * self.integral().abs()
 
     def carrier(self, larmor_frequency: float | None = None) -> tuple[torch.Tensor, torch.Tensor]:
-        """Get the carrier frequency and its phase at the pulse center.
+        """Get the carrier frequency and its phase at the pulse center, as Pulseq defines them.
 
-        The frequency offset accrues phase from the start of the pulse. mr1's spins precess as
-        ``exp(-2πi f t)``, so the phase at the center is ``phase_offset - 2π f center``. Shifting
-        off-resonance, RF and ADC frequency by the same amount then changes the signal only by the
-        constant phase ``-2π f (ADC block start - RF pulse start)``, which follows from these origins.
-        (Pulseq's ``Sequence.rf_times`` reports ``+2π f center``, for the opposite sense of rotation.)
+        The pulse is ``signal(t) · exp(i (phase_offset + 2π f t))`` with ``t`` from the start of the shape, so
+        the phase at the center is ``phase_offset + 2π f center`` (as ``pypulseq.Sequence.rf_times``). A phase
+        ramp of the shape and a frequency offset are the same thing. Pulseq's spins precess as ``exp(+2πi f t)``,
+        as raw scanner data do; the simulation returns the conjugate, k-space as `mr2.data.KData` holds it
+        (see `mr1.pdg.lowering`).
 
         Parameters
         ----------
@@ -290,7 +290,7 @@ class RF(Event):
             Frequency offset [Hz] and phase at the pulse center [rad].
         """
         frequency, phase = self.offsets(larmor_frequency)
-        return frequency, phase - 2 * math.pi * frequency * self.center
+        return frequency, phase + 2 * math.pi * frequency * self.center
 
     def offsets(self, larmor_frequency: float | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """Get the frequency [Hz] and phase [rad] offsets, with the ppm terms if the Larmor frequency is given."""

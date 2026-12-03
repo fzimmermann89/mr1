@@ -122,7 +122,7 @@ def make_voxels(
         r2dash=r2dash,
         d=flat['adc'],
         b0=flat['b0'],
-        b1=flat['relative_b1'],
+        b1=flat['relative_b1'].conj(),  # the engine's sense of rotation, see `mr1.pdg.lowering`
         pos=pos,
         coil=coil,
         nyquist=matrix / (2 * fov_zyx),

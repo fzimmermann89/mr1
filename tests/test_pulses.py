@@ -14,6 +14,7 @@ from mr1.seq import (
     Sequence,
     TrapezoidGradient,
     make_adc,
+    make_arbitrary_rf,
     make_block_pulse,
     make_sinc_pulse,
     make_trapezoid,
@@ -284,3 +285,50 @@ def test_shapes_are_distinct_when_positions_require_gradients() -> None:
         gradients.append(grad)
     assert gradients[1][:, 0].abs().max() > 0
     torch.testing.assert_close(gradients[0], gradients[1])
+
+
+def pulseq_conventions() -> Sequence:
+    """Two slice-selective pulses of asymmetric complex shape, with RF and ADC frequency and phase offsets."""
+    time = (torch.arange(1000, dtype=torch.float64) + 0.5) * 1e-6
+    shape = torch.sinc((time - 4e-4) / 2.5e-4) * torch.exp(2j * math.pi * (900.0 * time + 4e5 * time**2))
+    gz = make_trapezoid('z', amplitude=4e5, flat_time=1e-3, rise_time=1e-4, system=SYSTEM)
+    rewinder = make_trapezoid('z', area=-0.6 * float(gz.area), duration=5e-4, system=SYSTEM)
+    blocks = []
+    for flip, frequency, phase in ((50.0, 1300.0, 0.7), (110.0, -700.0, -1.9)):
+        rf = make_arbitrary_rf(
+            shape, math.radians(flip), delay=1e-4, dwell=1e-6, freq_offset=frequency, phase_offset=phase, system=SYSTEM
+        )
+        modulation = torch.linspace(0.0, 0.5, 6, dtype=torch.float64)
+        adc = make_adc(
+            6, dwell=2e-5, delay=3e-5, freq_offset=frequency - 150.0, phase_offset=0.4 - phase, system=SYSTEM
+        )
+        adc = replace(adc, phase_modulation=modulation)
+        blocks += [Block.from_events(rf, gz), Block.from_events(rewinder), Block.from_events(adc, min_duration=2e-4)]
+    return Sequence(blocks)
+
+
+def test_rf_and_adc_follow_pulseq() -> None:
+    """Against a reference that reads the events as Pulseq defines them: the signal is -i times its conjugate."""
+    pos, b0, b1 = column('cpu')
+    pos, b0, b1 = pos.double(), 20 * b0.double(), b1.to(torch.complex128)
+    reference = bloch.simulate_pulseq(pulseq_conventions(), pos, b0, b1)
+    voxels = point_voxels(pos, b0, b1.conj(), math.inf, math.inf)  # the engine's sense of rotation
+    assert relative_error(simulate(pulseq_conventions(), voxels, math.inf, math.inf), -1j * reference.conj()) < 1e-9
+
+
+def test_a_phase_ramp_of_the_shape_is_a_frequency_offset() -> None:
+    time = (torch.arange(500, dtype=torch.float64) + 0.5) * 1e-6
+    envelope = torch.hann_window(500, periodic=False, dtype=torch.float64).to(torch.complex128)
+    flip = 2 * math.pi * float(envelope.sum()) * 1e-6
+    ramp = replace(
+        make_arbitrary_rf(envelope, flip, dwell=1e-6, system=SYSTEM),
+        signal=envelope * torch.exp(2j * math.pi * 3000.0 * time),
+    )
+    offset = make_arbitrary_rf(envelope, flip, dwell=1e-6, freq_offset=3000.0, system=SYSTEM)
+    _, b0, b1 = column('cpu')
+    voxels = point_voxels(
+        torch.zeros(len(b0), 3, dtype=torch.float64), 150 * b0.double(), b1.to(torch.complex128), 1, 1
+    )
+    rotations = [pulse_rotations(lower(Sequence([Block.from_events(rf)])), voxels) for rf in (ramp, offset)]
+    for a, b in zip(*rotations, strict=True):
+        torch.testing.assert_close(a, b, rtol=0, atol=1e-9)

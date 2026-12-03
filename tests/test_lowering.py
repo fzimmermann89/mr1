@@ -61,16 +61,17 @@ def test_adc_phase_includes_offsets_frequency_and_modulation() -> None:
     modulation = torch.tensor([0.0, 0.1, 0.2], dtype=torch.float64)
     adc = ADC(num_samples=3, dwell=1e-4, delay=1e-4, freq_offset=200.0, phase_offset=0.3, phase_modulation=modulation)
     events = lower(Sequence([excitation(), Block.from_events(adc)]))
-    time = 1e-4 + (torch.arange(3, dtype=torch.float64) + 0.5) * 1e-4  # from the start of the ADC block
-    expected = math.pi / 2 - (0.3 + modulation - 2 * math.pi * 200.0 * time)
+    time = (torch.arange(3, dtype=torch.float64) + 0.5) * 1e-4  # from the start of the ADC, after its delay
+    expected = math.pi / 2 + 0.3 + modulation + 2 * math.pi * 200.0 * time  # conjugate of Pulseq's demodulation
     torch.testing.assert_close(events.adc_phase[events.adc].double(), expected, rtol=0, atol=1e-6)
 
 
 def test_rf_phase_includes_the_carrier_at_the_pulse_center() -> None:
     rf = pulse(0.1, 1e-3, phase_offset=0.2)
-    rf.freq_offset = 500.0  # at the center (0.5 ms): -2π · 500 Hz · 0.5 ms = -π/2
+    rf.freq_offset = 500.0  # Pulseq: at the center (0.5 ms) 0.2 + 2π · 500 Hz · 0.5 ms; the engine conjugates
+    torch.testing.assert_close(float(rf.carrier()[1]), 0.2 + math.pi / 2, atol=1e-9, rtol=0)
     torch.testing.assert_close(
-        float(lower(Sequence([Block.from_events(rf)])).phase[0]), 0.2 - math.pi / 2, atol=1e-6, rtol=0
+        float(lower(Sequence([Block.from_events(rf)])).phase[0]), -0.2 - math.pi / 2, atol=1e-6, rtol=0
     )
 
 
