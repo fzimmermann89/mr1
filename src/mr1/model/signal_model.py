@@ -141,6 +141,7 @@ class PDGSignalModel(
         max_pulse_segment: float | None = None,
         rebuild: Rebuild = 'layout',
         m0_threshold: float | None = 1e-6,
+        slice_samples: int = 1,
     ) -> None:
         """Initialize the model.
 
@@ -171,6 +172,12 @@ class PDGSignalModel(
         m0_threshold
             Skip voxels with ``|m0|`` at or below this value. Set to ``None`` to keep all voxels
             (required when optimizing ``m0`` from zero, since masked voxels receive zero gradient).
+        slice_samples
+            Simulate every voxel at this many positions along z, spread evenly over its thickness
+            ``fov.z / z``. A single position (the default) sees every pulse as at the center of the voxel.
+            Several resolve the profile of slice-selective pulses within a thick voxel: a 2D map is then a
+            slab of thickness ``fov.z``, which should extend beyond the slice (two to three slice
+            thicknesses) with about 10 positions per slice thickness.
         """
         super().__init__()
         if rebuild not in ('layout', 'always', 'never'):
@@ -187,6 +194,7 @@ class PDGSignalModel(
         self.max_pulse_segment = max_pulse_segment
         self.rebuild: Rebuild = rebuild
         self.m0_threshold = m0_threshold
+        self.slice_samples = slice_samples
         self.plan: ExecutionPlan | None = None
         """The execution plan, or None before the first call."""
         self._plan_key: tuple[Any, ...] | None = None
@@ -238,7 +246,8 @@ class PDGSignalModel(
         """Get what the plan depends on besides the parameters: the event layout, the voxel grid and the settings."""
         adc = events.adc.cpu().numpy().tobytes()
         grid = tuple(maps_shape(maps)[-3:])
-        return (events.event_counts, device, adc, grid, self.pruning, self.pulses, self.voxel_shape, self.fov.zyx)
+        settings = (self.pruning, self.pulses, self.voxel_shape, self.fov.zyx, self.slice_samples)
+        return (events.event_counts, device, adc, grid, *settings)
 
     def _build_plan(
         self, maps: Maps, events: EventSequence, tissues: SequenceType[Tissue] | None = None
@@ -246,7 +255,7 @@ class PDGSignalModel(
         if not events.acquisitions:
             raise ValueError('The sequence has no ADC samples after its first RF pulse')
         with torch.no_grad():
-            voxels = make_voxels(maps, self.fov, None, self.voxel_shape, self.m0_threshold)
+            voxels = make_voxels(maps, self.fov, None, self.voxel_shape, self.m0_threshold, self.slice_samples)
         tissues = tissues_from_voxels(voxels) if tissues is None else tissues
         self.plan = build_plan(events, tissues, voxels, self.pruning, self.pulses)
         self._plan_key = self._plan_rebuild_key(events, maps, self.plan.device)
@@ -358,6 +367,10 @@ class PDGSignalModel(
             The data as `mr2.data.KData`, with the nominal trajectory of the current sequence. The encoding
             and reconstruction FOV are the encoding FOV, and both matrices are the k-space coverage of the
             trajectory (see `mr1.seq.layout.encoding_matrix`); the ``ReconMatrix`` definition is not used.
+            The header also holds, for every acquisition, the start of its ADC from the start of the sequence
+            (``acq_info.acquisition_time_stamp`` [s]) and its dwell time (``acq_info.sample_time_us``), and
+            the ``TE``, ``TR``, ``TI`` and ``Name`` definitions of the sequence as ``te``, ``tr``, ``ti`` and
+            ``protocol_name``.
         """
         maps = _pack_maps(m0, t1, t2, t2dash, adc, b0, relative_b1, initial, chemical_shift, exchange)
         data, events, layout = self._simulate(maps, acquisition_filter_criterion)
@@ -366,6 +379,12 @@ class PDGSignalModel(
         trajectory = layout.as_trajectory(k).to(device=data.device, dtype=data.real.dtype)
         header = copy.deepcopy(layout.header).to(data.device)
         header.encoding_matrix = header.recon_matrix = encoding_matrix(trajectory)
+        definitions = self.sequence.definitions
+        for name in ('te', 'tr', 'ti'):
+            if (value := definitions.get(name.upper())) is not None:
+                setattr(header, name, torch.as_tensor(value, dtype=torch.float64).reshape(-1).tolist())
+        if (protocol_name := definitions.get('Name')) is not None:
+            header.protocol_name = str(protocol_name)
         return KData(header, data, trajectory)
 
     def _simulate(
@@ -383,8 +402,10 @@ class PDGSignalModel(
             plan = self._build_plan(maps, events)
         assert plan is not None  # mypy
         encoding_fov = self.fov if self.sequence.fov is None else self.sequence.fov
-        layout = ReadoutLayout(events.acquisitions, events.labels, encoding_fov, acquisition_filter_criterion)
-        voxels = make_voxels(maps, self.fov, self.csm, self.voxel_shape, self.m0_threshold)
+        layout = ReadoutLayout(
+            events.acquisitions, events.labels, encoding_fov, acquisition_filter_criterion, events.acq_info
+        )
+        voxels = make_voxels(maps, self.fov, self.csm, self.voxel_shape, self.m0_threshold, self.slice_samples)
         return layout.reshape(execute(plan, events, voxels, pulses=self.pulses)), events, layout
 
 

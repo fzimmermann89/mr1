@@ -330,3 +330,15 @@ def test_merge_tolerance_merges_noise_and_keeps_real_steps() -> None:
         build_plan(exact, [Tissue(1.0, 0.5)], voxels, Pruning(merge_tolerance=0.0))
     with pytest.raises(ValueError, match='needs the voxels'):
         build_plan(exact, [Tissue(1.0, 0.5)], pruning=merging)
+
+
+def test_exchange_with_a_single_pulse_and_slice_samples() -> None:
+    """A sequence of one repetition has no propagator; the positions within a voxel share its magnetization."""
+    seq = Sequence([excitation(), Block(adc=make_adc(2, dwell=1e-4, system=SYSTEM))])
+    pools = {'substrate': mr1.Pool(initial=torch.ones(1, 1, 1), t1=1.0, t2=10.0), 'product': mr1.Pool(t1=1.0, t2=10.0)}
+    phantom = mr1.SimPhantom.from_pools(
+        pools, SpatialDimension(5e-3, 0.2, 0.2), exchange={('substrate', 'product'): 2.0}
+    )
+    signal = mr1.simulate(seq, phantom).data.flatten()
+    assert float(signal[0].abs()) == pytest.approx(1.0, abs=1e-3)
+    torch.testing.assert_close(mr1.simulate(seq, phantom, slice_samples=4).data.flatten(), signal, rtol=1e-5, atol=0)

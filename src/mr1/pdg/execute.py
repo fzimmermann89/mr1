@@ -160,7 +160,9 @@ def relaxation(voxels: Voxels, duration: torch.Tensor) -> Relaxation:
     else:
         unique, inverse = torch.unique(before, return_inverse=True)
     propagator = torch.linalg.matrix_exp(augmented.permute(2, 0, 1).contiguous() * unique[:, None, None, None])
-    regrowth = propagator[..., :pools, pools].transpose(1, 2).reshape(len(unique), -1).index_select(0, inverse) / 2
+    regrowth = (
+        propagator[..., :pools, pools].transpose(1, 2).reshape(len(unique), len(voxels)).index_select(0, inverse) / 2
+    )
     exchange = propagator[..., :pools, :pools].permute(0, 2, 3, 1)
     # Transverse magnetization leaves a pool with the exchange to pools of another shift.
     leaving = loss

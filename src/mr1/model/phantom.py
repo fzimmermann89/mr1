@@ -52,6 +52,7 @@ def make_voxels(
     csm: CsmData | torch.Tensor | None = None,
     voxel_shape: VoxelShape = 'sinc',
     m0_threshold: float | None = 1e-6,
+    slice_samples: int = 1,
 ) -> Voxels:
     """Flatten parameter maps on a voxel grid into the voxels to simulate.
 
@@ -74,11 +75,17 @@ def make_voxels(
         Drop tissue voxels with ``|m0|`` (and ``|initial|``) at or below this value; with exchange, drop
         the voxels in which this holds for all pools. ``None`` keeps all voxels
         (needed when optimizing ``m0`` from zero, since masked voxels receive zero gradient).
+    slice_samples
+        Simulate every voxel at this many positions along z, spread evenly over its thickness ``fov.z / z``,
+        each with an equal share of its magnetization. Resolves the profile of slice-selective pulses
+        within a voxel.
 
     Returns
     -------
         The voxels.
     """
+    if slice_samples < 1:
+        raise ValueError('slice_samples must be at least 1')
     shape = maps_shape(maps)
     device = maps['m0'].device  # ty: ignore[missing-union-attribute]
     dtype = simulation_dtype(*maps.values())
@@ -96,16 +103,20 @@ def make_voxels(
             value = torch.full((), MAP_DEFAULTS[name], device=device, dtype=target)
         else:
             value = value.to(device=device, dtype=target)
-        flat[name] = value.expand(shape).reshape(-1)
-    spatial, tissues = shape[-3:], math.prod(shape[:-3])
+        flat[name] = value.expand(shape).repeat_interleave(slice_samples, -3).reshape(-1)
+    grid, tissues = shape[-3:], math.prod(shape[:-3])
+    spatial = (grid[0] * slice_samples, *grid[1:])  # as simulated
     if exchange is not None:
         if exchange.ndim not in (2, 5) or len(shape) != 4 or exchange.shape[:2] != (tissues, tissues):
             raise ValueError('Exchange needs maps (pools, z, y, x) and rates (pools, pools) or (pools, pools, z, y, x)')
         rates = exchange if exchange.ndim == 5 else exchange[..., None, None, None]
-        exchange = rates.to(device, dtype).expand(tissues, tissues, *spatial).reshape(tissues, tissues, -1)
+        rates = rates.to(device, dtype).expand(tissues, tissues, *grid).repeat_interleave(slice_samples, 2)
+        exchange = rates.reshape(tissues, tissues, -1)
     axes = [
-        (torch.arange(n, device=device, dtype=dtype) - n // 2) * (f / n) for n, f in zip(spatial, fov.zyx, strict=True)
+        (torch.arange(n, device=device, dtype=dtype) - n // 2) * (f / n) for n, f in zip(grid, fov.zyx, strict=True)
     ]
+    within = (torch.arange(slice_samples, device=device, dtype=dtype) - (slice_samples - 1) / 2) / slice_samples
+    axes[0] = (axes[0][:, None] + within * (fov.z / grid[0])).reshape(-1)
     pos = torch.stack(torch.meshgrid(*axes, indexing='ij'), dim=-1).reshape(1, -1, 3).expand(tissues, -1, -1)
     pos = pos.reshape(-1, 3)
     component = torch.arange(tissues, device=device).repeat_interleave(math.prod(spatial)) if tissues > 1 else None
@@ -118,7 +129,8 @@ def make_voxels(
         coil_data = coil_data.reshape(-1, *coil_data.shape[-4:])
         if coil_data.shape[0] != 1:
             raise ValueError('Coil sensitivities with other dimensions are not supported')
-        coil = coil_data[0].broadcast_to((coil_data.shape[1], *spatial)).reshape(coil_data.shape[1], -1)
+        coil = coil_data[0].broadcast_to((coil_data.shape[1], *grid)).repeat_interleave(slice_samples, 1)
+        coil = coil.reshape(coil_data.shape[1], -1)
     coil = coil.to(device=device, dtype=dtype.to_complex()).repeat(1, tissues)
     # Magnetization of a voxel: a pool without any can still receive it by exchange.
     magnetization = torch.maximum(flat['m0'].detach().abs(), flat['initial'].detach().abs())
@@ -147,7 +159,8 @@ def make_voxels(
     if maps.get('chemical_shift') is not None:
         pools['shift'] = flat['chemical_shift']
     return Voxels(
-        m0=torch.ones_like(flat['m0']) if absolute else flat['m0'],
+        # the positions within a voxel share its magnetization
+        m0=(torch.ones_like(flat['m0']) if absolute else flat['m0']) / slice_samples,
         r1=r1,
         r2=r2,
         r2dash=r2dash,

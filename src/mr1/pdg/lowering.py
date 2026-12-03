@@ -108,6 +108,10 @@ class EventSequence:
     """ADC samples of each acquisition (readout line), in time order, as lowering finds them."""
     labels: Mapping[str, torch.Tensor] = field(default_factory=dict)
     """Labels of each acquisition (names of `mr2.data.AcqIdx`, e.g. ``k1``, ``slice``), `(acquisitions,)`."""
+    acq_info: Mapping[str, torch.Tensor] = field(default_factory=dict)
+    """Further fields of `mr2.data.AcqInfo` of each acquisition, `(acquisitions,)`, without gradients:
+    ``acquisition_time_stamp``, the start of the ADC from the start of the sequence [s], and ``sample_time_us``,
+    the dwell time [µs]. Sample ``n`` of an acquisition is taken ``(n + 0.5)`` dwell times after its start."""
     pulses: PulseShapes | None = None
     """Finite-duration RF pulse shapes for ``pulses='shaped'``. None: instantaneous only."""
 
@@ -126,8 +130,8 @@ class EventSequence:
             raise ValueError('roles needs one entry per repetition')
         if self.acquisitions and self.adc.device.type == 'cpu' and sum(self.acquisitions) != int(self.adc.sum()):
             raise ValueError('acquisitions must add up to the number of ADC samples')
-        if any(value.shape != (len(self.acquisitions),) for value in self.labels.values()):
-            raise ValueError('labels need shape (acquisitions,)')
+        if any(value.shape != (len(self.acquisitions),) for value in (*self.labels.values(), *self.acq_info.values())):
+            raise ValueError('labels and acq_info need shape (acquisitions,)')
         if self.pulses is not None and len(self.pulses.counts) != reps:
             raise ValueError('pulses.counts needs one entry per repetition')
 
@@ -141,7 +145,7 @@ class EventSequence:
         return self.event_time.device
 
     def to(self, device: torch.device | str | None = None) -> Self:
-        """Move all tensors to ``device``; labels stay on the CPU."""
+        """Move all tensors to ``device``; labels and acquisition information stay on the CPU."""
         changes: dict[str, Any] = {
             f.name: value.to(device)
             for f in dataclasses.fields(self)
@@ -394,6 +398,15 @@ def lower(seq: Sequence, max_segment: float | None = None) -> EventSequence:
     event_phase[ends_adc_t] = adc_phase[torch.as_tensor(order[1:][ends_adc], device=device)]
 
     labels = label_values(seq.blocks, kept_blocks)
+    acq_info = {}
+    if kept_blocks:
+        kept_adcs = [adc for adc, k in zip(timing.adcs, kept, strict=True) if k]
+        kept_index = torch.as_tensor(kept_blocks, dtype=torch.long, device=device)
+        adc_start = start[kept_index] + stack_scalars([a.delay for a in kept_adcs], device)
+        acq_info = {
+            'acquisition_time_stamp': adc_start.detach().cpu(),
+            'sample_time_us': stack_scalars([a.dwell for a in kept_adcs], device).detach().cpu() * 1e6,
+        }
     return EventSequence(
         angle=angle,
         phase=_wrap(phase),
@@ -405,5 +418,6 @@ def lower(seq: Sequence, max_segment: float | None = None) -> EventSequence:
         roles=roles,
         acquisitions=tuple(int(c) for c, k in zip(counts, kept, strict=True) if k),
         labels=labels,
+        acq_info=acq_info,
         pulses=pulse_shapes,
     )

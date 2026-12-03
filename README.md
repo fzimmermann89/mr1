@@ -109,6 +109,20 @@ seq.snap(pp.Opts()).write('optimized.seq')
 The library sequences take their times, such as `te` and `tr`, as tensors, e.g.
 `radial_flash(tr=torch.tensor(8e-3, requires_grad=True))`. They need a system with rasters, and round straight-through.
 
+## Slice profiles
+
+A voxel is simulated at its center, so a 2D map sees every slice-selective pulse as at the slice center. With
+`slice_samples`, every voxel is simulated at several positions along z, spread over its thickness `fov.z / z`,
+which resolves the slice profile of every pulse. The slab should extend beyond the slice:
+
+```python
+model = mr1.PDGSignalModel(seq, fov=SpatialDimension(3 * thickness, fov, fov), slice_samples=32)
+```
+
+`model.kdata(...)` and `mr1.simulate` return mr2 `KData` whose header holds the start of every readout
+(`header.acq_info.acquisition_time_stamp`, from the start of the sequence [s]) and its dwell time
+(`header.acq_info.sample_time_us`).
+
 ## Pools: chemical shift, exchange and hyperpolarization
 
 The tissue components of a voxel can be pools, e.g. the metabolites of a hyperpolarized 13C experiment. Each pool
