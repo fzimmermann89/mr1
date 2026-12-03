@@ -131,6 +131,8 @@ Every pulse rotates every pool by the rotation of its RF and gradient shape at t
 spectrally selective pulses act as they are played. Transverse magnetization does not transfer between pools: a
 pool loses it at the rate to pools of another chemical shift (slow exchange). Relaxation and exchange during the
 pulses are neglected unless the pulses are split (`max_pulse_segment`).
+[examples/hyperpolarized_13c.py](examples/hyperpolarized_13c.py) images pyruvate and lactate with a
+spectral-spatial pulse.
 
 ## Conventions
 
