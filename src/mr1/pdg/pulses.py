@@ -6,8 +6,9 @@ A rotation is ``U = [[a, -b*], [b, a*]]`` with ``|a|² + |b|² = 1`` (Cayley-Kle
 
 from __future__ import annotations
 
+import dataclasses
 import math
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 import torch
@@ -23,6 +24,8 @@ CHUNK_ELEMENTS = 2**24
 """Largest number of (RF cell, voxel) rotations composed at once."""
 MATCH_TOLERANCE = 1e-9
 """Pulses have the same shape if no RF cell differs by more than this rotation or precession angle [rad]."""
+PREPASS_VOXELS = 256
+"""Voxels per chemical shift whose pulse rotations estimate the flip angles of a pool for the prepass."""
 MIN_SQUARED_ANGLE = 1e-30
 """Squared rotation angles below this [rad²] are treated as this value, to keep gradients finite."""
 
@@ -170,6 +173,48 @@ def pulse_rotations(
     b = b * torch.polar(torch.ones_like(before), (before - after) / 2)
     norm = (a.real.square() + a.imag.square() + b.real.square() + b.imag.square()).sqrt()
     return a / norm, b / norm
+
+
+def pool_pulses(seq: EventSequence, voxels: Voxels) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Get the pulses as each pool sees them, for the prepass: one set per chemical shift of the voxels.
+
+    A pulse that selects one pool by its spectrum barely rotates the others, so a prepass with the nominal
+    flip angles would keep the wrong states. For each chemical shift, the flip angle and phase of every pulse
+    are those of the shaped rotation at the voxel that the pulse rotates most, among a subset of the voxels
+    of that shift: the spins in its slice. The rotation is that of the nominal transmit field: the prepass
+    scales the flip angles by B1.
+
+    Parameters
+    ----------
+    seq
+        The sequence.
+    voxels
+        The voxels.
+
+    Returns
+    -------
+        Flip angle [rad] and phase [rad] of every pulse for every chemical shift, `(shifts, repetitions)`
+        each. None without chemical shifts, pulse shapes or voxels: the pulses are those of ``seq``.
+    """
+    if voxels.shift is None or seq.pulses is None or not len(voxels):
+        return None
+    shifts, pool = torch.unique(voxels.shift.detach(), return_inverse=True)
+    angles, phases = [], []
+    for p in range(len(shifts)):
+        members = (pool == p).nonzero().flatten()
+        members = members[:: max(1, len(members) // PREPASS_VOXELS)]
+        fields: dict[str, Any] = {
+            name: getattr(voxels, name).detach().index_select(0, members) for name in ('pos', 'b0', 'shift')
+        }
+        fields['b1'] = torch.ones_like(voxels.b1[members])
+        subset = dataclasses.replace(voxels, **fields, exchange=None)
+        a, b = pulse_rotations(seq, subset)
+        most = b.abs().argmax(1, keepdim=True)
+        a, b = a.gather(1, most)[:, 0], b.gather(1, most)[:, 0]
+        # b = -i exp(i phase) sin(angle / 2)
+        angles.append(2 * torch.atan2(b.abs(), a.abs()))
+        phases.append(torch.angle(b) + math.pi / 2)
+    return torch.stack(angles), torch.stack(phases)
 
 
 def rf_coefficients(seq: EventSequence, voxels: Voxels, pulses: PulseModel = 'shaped') -> torch.Tensor:

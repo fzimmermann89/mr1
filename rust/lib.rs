@@ -354,7 +354,13 @@ fn select(layers: &[Layer], reps: &[Repetition], min_emitted_signal: f64, min_la
 /// Run the prepass for all tissues, select the states to simulate and return the plan layout.
 ///
 /// Every tissue, a row `(T1, T2, T2', D)` of `tissues`, is simulated once per relative B1 magnitude
-/// in `b1`; the estimates of a state are the largest of all runs. `angle` [rad] must not be negative.
+/// in `b1` and per set of pulses, a row of `angle` [rad] and `phase` [rad] (e.g. the pulses as the
+/// pools of different chemical shift see them); the estimates of a state are the largest of all runs.
+/// `angle` must not be negative.
+///
+/// States merge on the grid `kt_grid`, steps of (kz, ky, kx) [cycles/m] and τ [s]; an infinite step
+/// merges all states along that axis. Without it, the grid is a small fraction of the largest k and
+/// time reached within a repetition.
 ///
 /// Returns a dict of arrays. States are numbered layer by layer, inside a layer as
 /// `[Z(0, 0), other Z, measured F, other F]`:
@@ -363,11 +369,13 @@ fn select(layers: &[Layer], reps: &[Repetition], min_emitted_signal: f64, min_la
 ///   (kz, ky, kx, τ) at the start of its repetition;
 /// - per RF edge, sorted by target: `edge_source`, `edge_target`, `edge_relation`.
 #[pyfunction]
+#[pyo3(signature = (angle, phase, b1, event_counts, event_time, gradm, adc, tissues, min_emitted_signal,
+    min_latent_signal, max_state_count, min_state_mag, nyquist, voxel_shape, kt_grid=None))]
 #[allow(clippy::too_many_arguments)]
 fn build_graph<'py>(
     py: Python<'py>,
-    angle: PyReadonlyArray1<'py, f64>,
-    phase: PyReadonlyArray1<'py, f64>,
+    angle: PyReadonlyArray2<'py, f64>,
+    phase: PyReadonlyArray2<'py, f64>,
     b1: Vec<f64>,
     event_counts: Vec<usize>,
     event_time: PyReadonlyArray1<'py, f64>,
@@ -380,14 +388,18 @@ fn build_graph<'py>(
     min_state_mag: f64,
     nyquist: [f64; 3],
     voxel_shape: &str,
+    kt_grid: Option<[f64; 4]>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let (angle, phase) = (angle.as_array().to_vec(), phase.as_array().to_vec());
+    let (angle, phase) = (angle.as_array(), phase.as_array());
     let (event_time, gradm, adc) = (event_time.as_array(), gradm.as_array(), adc.as_array());
     let tissues = tissues.as_array();
     let events: usize = event_counts.iter().sum();
     let invalid = |message: &str| Err(PyValueError::new_err(message.to_string()));
-    if angle.len() != event_counts.len() || phase.len() != event_counts.len() {
-        return invalid("angle and phase need one entry per repetition");
+    if angle.nrows() == 0 || angle.ncols() != event_counts.len() || phase.dim() != angle.dim() {
+        return invalid("angle and phase need shape (pulse sets, repetitions)");
+    }
+    if kt_grid.is_some_and(|grid| grid.iter().any(|&step| step.is_nan() || step <= 0.0)) {
+        return invalid("the steps of kt_grid must be positive");
     }
     if angle.iter().any(|&x| x.is_nan() || x < 0.0) {
         return invalid("angle must not be negative: use the opposite phase");
@@ -424,7 +436,7 @@ fn build_graph<'py>(
     // One grid step for k (relative to the largest excursion in a repetition) and one for τ.
     let extent = |a: usize| reps.iter().flat_map(|rep| rep.moment.iter()).map(|m| m[a].abs()).fold(0.0, f64::max);
     let k_unit = (extent(0).max(extent(1)).max(extent(2)) * GRID_RESOLUTION).max(f64::MIN_POSITIVE);
-    let unit = [k_unit, k_unit, k_unit, (extent(3) * GRID_RESOLUTION).max(f64::MIN_POSITIVE)];
+    let unit = kt_grid.unwrap_or([k_unit, k_unit, k_unit, (extent(3) * GRID_RESOLUTION).max(f64::MIN_POSITIVE)]);
     let max_state_count = max_state_count.unwrap_or(usize::MAX);
     let prepass = Prepass { reps, unit, nyquist, voxel_shape, max_state_count, min_state_mag };
 
@@ -433,7 +445,11 @@ fn build_graph<'py>(
     for layer in layers.iter_mut() {
         layer.find_or_insert(false, [0.0; 4], &unit); // Z(0, 0) is node 0 of every layer
     }
-    let weights: Vec<Vec<[Complex64; 6]>> = b1.iter().map(|&scale| pulse_weights(&angle, &phase, scale)).collect();
+    let mut weights: Vec<Vec<[Complex64; 6]>> = Vec::new();
+    for (angle, phase) in angle.rows().into_iter().zip(phase.rows()) {
+        let (angle, phase) = (angle.to_vec(), phase.to_vec());
+        weights.extend(b1.iter().map(|&scale| pulse_weights(&angle, &phase, scale)));
+    }
     for tissue in tissues.rows() {
         for weights in &weights {
             simulate_tissue(&prepass, &mut layers, weights, [tissue[0], tissue[1], tissue[2], tissue[3]]);

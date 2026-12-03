@@ -643,7 +643,7 @@ def test_invalid_event_layouts_and_rebuild_are_rejected() -> None:
         PulseShapes(torch.zeros(1), torch.zeros(1, 4), (1, 0), torch.zeros(2, 2, 4))
     empty = np.zeros(0)
     with pytest.raises(ValueError, match='nonempty'):
-        build_graph(empty, empty, [1.0], [], empty, np.zeros((0, 3)), np.zeros(0, dtype=bool),
+        build_graph(np.zeros((1, 0)), np.zeros((1, 0)), [1.0], [], empty, np.zeros((0, 3)), np.zeros(0, dtype=bool),
                     np.array([[1.0, 0.1, 0.0, 0.0]]), 0.0, 0.0, None, 0.0, [1.0, 1.0, 1.0], 'sinc')  # fmt: skip
     with pytest.raises(ValueError, match='rebuild'):
         mr1.PDGSignalModel(flash(8), rebuild='sometimes')  # type: ignore[arg-type]

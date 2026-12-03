@@ -20,6 +20,7 @@ import torch
 from mr1.pdg._core import build_graph
 from mr1.pdg.data import Voxels
 from mr1.pdg.lowering import EventSequence
+from mr1.pdg.pulses import PulseModel, pool_pulses
 
 if TYPE_CHECKING:
     from mr1.pdg._core import GraphArrays
@@ -91,11 +92,61 @@ class Pruning:
     """The prepass follows at most this many states per repetition, the strongest ones. None: all."""
     min_state_mag: float = 1e-4
     """The prepass drops states with less magnetization."""
+    merge_tolerance: float | None = None
+    """Phase error [cycles] allowed over the whole sequence, anywhere in the phantom, from treating small net
+    steps of k and of the dephasing time τ of a repetition as noise and merging the states they separate,
+    see `merge_grid`. The plan then simulates them as one state. This keeps the graph small when gradients do
+    not repeat exactly, e.g. the rounded shapes of a Pulseq file. None: merge on a small fraction of the
+    largest k and time reached within a repetition, whatever the phantom."""
 
     @classmethod
     def none(cls) -> Pruning:
         """Keep every state: exact, but only feasible for short sequences."""
         return cls(0.0, 0.0, None, 0.0)
+
+
+def merge_grid(seq: EventSequence, voxels: Voxels, tolerance: float) -> tuple[float, float, float, float]:
+    """Get the grid of k (z, y, x) [cycles/m] and τ [s] on which the prepass merges states.
+
+    The net step of k or τ over a repetition is noise if, repeated in every repetition of the sequence, its phase
+    stays below ``tolerance`` cycles everywhere in the phantom: for k by the distance of the voxels from the
+    origin and by their size, for τ by the off-resonance (B0, not the chemical shift, which does not act on τ)
+    and by T2'. The grid is the step of that phase, but at most half the smallest step that is not noise: states
+    that a real step separates must not share a cell, or a state would never leave the cell of the freshly
+    excited one. An axis on which no phase depends and, for k, without diffusion gets an infinite step.
+
+    Parameters
+    ----------
+    seq
+        The sequence.
+    voxels
+        The voxels.
+    tolerance
+        Phase error [cycles] allowed over the whole sequence, positive.
+    """
+    if not tolerance > 0:
+        raise ValueError('The merge tolerance must be positive')
+    pos = voxels.pos.detach()
+    reach = pos.abs().amax(0) if len(pos) else pos.new_zeros(3)
+    if voxels.voxel_shape != 'point':
+        reach = reach + torch.where(torch.isfinite(voxels.nyquist), 1 / (2 * voxels.nyquist), 0)
+    rate = 0.0
+    if len(pos):
+        rate = max(float(voxels.b0.detach().abs().max()), float(voxels.r2dash.detach().max()) / (2 * math.pi))
+    counts = torch.tensor(seq.event_counts)
+    repetition = torch.repeat_interleave(torch.arange(len(counts)), counts)
+    events = torch.cat((seq.gradm.detach().double().cpu(), seq.event_time.detach().double().cpu()[:, None]), 1)
+    net = torch.zeros(len(counts), 4, dtype=torch.float64).index_add(0, repetition, events).abs()
+    diffusion = bool(len(pos)) and bool((voxels.d.detach() != 0).any())
+    grid = []
+    for axis, length in enumerate((*reach.tolist(), rate)):
+        bound = tolerance / length if length > 0 else math.inf
+        if math.isinf(bound) and not (diffusion and axis < 3):
+            grid.append(math.inf)
+            continue
+        real = net[:, axis][net[:, axis] > (0.0 if math.isinf(bound) else bound / len(counts))]
+        grid.append(min(bound, float(real.min()) / 2) if len(real) else bound)
+    return grid[0], grid[1], grid[2], grid[3]
 
 
 class ExecutionPlan:
@@ -207,6 +258,7 @@ def build_plan(
     tissues: Sequence[Tissue],
     voxels: Voxels | None = None,
     pruning: Pruning = Pruning(),
+    pulses: PulseModel = 'shaped',
 ) -> ExecutionPlan:
     """Choose the states to simulate with a prepass on representative tissues.
 
@@ -217,10 +269,14 @@ def build_plan(
     tissues
         Representative tissues. A state is kept if it matters for any of them.
     voxels
-        Voxels whose B1 distribution (quantiles weighted by ``|m0|``), Nyquist frequency and voxel shape
-        the prepass uses. None: homogeneous B1 and no intra-voxel dephasing.
+        Voxels whose B1 distribution (quantiles weighted by ``|m0|``), Nyquist frequency, voxel shape
+        and chemical shifts the prepass uses: with chemical shifts, every tissue gets one prepass per
+        shift, with the flip angles that pool sees (`mr1.pdg.pulses.pool_pulses`). None: homogeneous B1,
+        no intra-voxel dephasing, one pool.
     pruning
         Which states to keep.
+    pulses
+        The pulse model of the simulation: with ``'instantaneous'``, every pool sees the nominal flip angles.
 
     Returns
     -------
@@ -230,8 +286,19 @@ def build_plan(
         raise ValueError('The prepass needs at least one tissue')
     device = seq.device if voxels is None else voxels.device
     # A negative angle rotates about the opposite axis.
-    angle = seq.angle.detach().double()
-    phase = seq.phase.detach().double() + math.pi * (angle < 0)
+    angle = seq.angle.detach().double()[None]
+    phase = seq.phase.detach().double()[None]
+    if voxels is not None and pulses == 'shaped':
+        with torch.no_grad():
+            pools = pool_pulses(seq, voxels)
+        if pools is not None:
+            angle, phase = (x.double().to(angle.device) for x in pools)
+    phase = phase + math.pi * (angle < 0)
+    kt_grid = None
+    if pruning.merge_tolerance is not None:
+        if voxels is None:
+            raise ValueError('Pruning.merge_tolerance needs the voxels: their extent and off-resonance')
+        kt_grid = list(merge_grid(seq, voxels, pruning.merge_tolerance))
     b1 = [1.0]
     if voxels is not None and bool(voxels.m0.detach().abs().sum() > 0):
         m0 = voxels.m0.detach().abs().double()
@@ -257,5 +324,6 @@ def build_plan(
         min_state_mag=pruning.min_state_mag,
         nyquist=nyquist,
         voxel_shape='sinc' if voxels is None else voxels.voxel_shape,
+        kt_grid=kt_grid,
     )
     return ExecutionPlan(graph, seq.event_counts, adc, device)

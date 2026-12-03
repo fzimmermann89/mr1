@@ -35,4 +35,5 @@ def build_graph(
     min_state_mag: float,
     nyquist: list[float],
     voxel_shape: Literal['sinc', 'box', 'point'],
+    kt_grid: list[float] | None = None,
 ) -> GraphArrays: ...

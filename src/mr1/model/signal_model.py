@@ -238,7 +238,7 @@ class PDGSignalModel(
         """Get what the plan depends on besides the parameters: the event layout, the voxel grid and the settings."""
         adc = events.adc.cpu().numpy().tobytes()
         grid = tuple(maps_shape(maps)[-3:])
-        return (events.event_counts, device, adc, grid, self.pruning, self.voxel_shape, self.fov.zyx)
+        return (events.event_counts, device, adc, grid, self.pruning, self.pulses, self.voxel_shape, self.fov.zyx)
 
     def _build_plan(
         self, maps: Maps, events: EventSequence, tissues: SequenceType[Tissue] | None = None
@@ -248,7 +248,7 @@ class PDGSignalModel(
         with torch.no_grad():
             voxels = make_voxels(maps, self.fov, None, self.voxel_shape, self.m0_threshold)
         tissues = tissues_from_voxels(voxels) if tissues is None else tissues
-        self.plan = build_plan(events, tissues, voxels, self.pruning)
+        self.plan = build_plan(events, tissues, voxels, self.pruning, self.pulses)
         self._plan_key = self._plan_rebuild_key(events, maps, self.plan.device)
         return self.plan
 

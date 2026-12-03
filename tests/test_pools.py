@@ -9,9 +9,10 @@ import torch
 from mr2.data import SpatialDimension
 
 import mr1
-from mr1.pdg import Pruning, Tissue, Voxels, build_plan, execute, lower
+from mr1.pdg import EventSequence, Pruning, Tissue, Voxels, build_plan, execute, graph, lower
 from mr1.pdg.execute import relaxation
 from mr1.pdg.loop import Loop
+from mr1.pdg.pulses import pool_pulses
 from mr1.seq import (
     Block,
     Sequence,
@@ -22,7 +23,7 @@ from mr1.seq import (
     make_trapezoid,
 )
 from tests import bloch
-from tests.helper import SYSTEM, N, disk
+from tests.helper import SYSTEM, N, disk, excitation
 from tests.sequences import flash
 from tests.test_pulses import SLICE, column, point_voxels, relative_error, spin_echo
 
@@ -253,3 +254,79 @@ def test_loop_needs_exchange_and_its_index_together() -> None:
         Loop.apply(*arguments, relax.exchange, None)
     with pytest.raises(ValueError, match='one entry per repetition'):
         Loop.apply(*arguments, relax.exchange, (0,))
+
+
+def test_prepass_uses_the_pulses_as_each_pool_sees_them(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A pool in the stop band of a spectral-spatial pulse is barely rotated, also if it is the only pool."""
+    z = torch.linspace(-1.2 * SLICE, 1.2 * SLICE, 13, dtype=torch.float64)
+    pos = torch.stack((z, torch.zeros_like(z), torch.zeros_like(z)), 1)
+    voxels = point_voxels(pos, torch.zeros_like(z), torch.ones(len(z), dtype=torch.complex128), 1.0, 0.1)
+    events = lower(spectral_spatial())
+    assert pool_pulses(events, voxels) is None
+    both = pool_pulses(events, pooled(voxels, 2, shift=[0.0, SHIFT]))
+    assert both is not None and both[0].shape == (2, 1)
+    assert abs(float(both[0][0, 0]) - math.radians(60)) < 0.02 and float(both[0][1, 0]) < 0.03
+    stop_band = dataclasses.replace(voxels, shift=torch.full_like(z, SHIFT))
+    alone = pool_pulses(events, stop_band)
+    assert alone is not None
+    torch.testing.assert_close(alone[0][0], both[0][1])
+    # the prepass uses them unless the simulation rotates by the nominal flip angles
+    used = []
+    monkeypatch.setattr(graph, 'pool_pulses', lambda *arguments: used.append(arguments))
+    build_plan(events, [Tissue(1.0, 0.1)], stop_band, pulses='instantaneous')
+    assert not used
+    build_plan(events, [Tissue(1.0, 0.1)], stop_band)
+    assert len(used) == 1
+
+
+def test_merge_tolerance_merges_noise_and_keeps_real_steps() -> None:
+    """Gradient moments that repeat only up to rounding give one state, while real steps of a repetition stay apart."""
+    x = torch.linspace(-4e-3, 4e-3, 5, dtype=torch.float64)
+    pos = torch.stack((torch.zeros_like(x), torch.zeros_like(x), x), 1)
+    voxels = point_voxels(pos, 10 * torch.ones(5, dtype=torch.float64), torch.ones(5, dtype=torch.complex128), 1.0, 0.5)
+    merging = Pruning(0.0, 0.0, None, 0.0, merge_tolerance=1e-3)
+
+    def sequence(areas: list[float]) -> EventSequence:
+        blocks = []
+        for area in areas:
+            rf = make_block_pulse(math.radians(30), duration=1e-5, system=SYSTEM)
+            gradient = make_trapezoid('x', area=area, duration=1e-3, system=SYSTEM)
+            weak = make_trapezoid('x', area=0.05, duration=4e-4, system=SYSTEM)  # small steps between the samples
+            adc = make_adc(2, dwell=1e-4, system=SYSTEM)
+            blocks += [Block.from_events(rf), Block.from_events(adc, weak), Block.from_events(gradient)]
+        return lower(Sequence(blocks))
+
+    def run(events: EventSequence, pruning: Pruning) -> tuple[torch.Tensor, int]:
+        plan = build_plan(events, [Tissue(1.0, 0.5)], voxels, pruning)
+        with torch.no_grad():
+            return execute(plan, events, voxels), plan.state_count
+
+    exact = sequence([50.0] * 8)
+    noisy = sequence([50.0 + 2e-2 * math.sin(7.0 * r) for r in range(8)])  # 8e-5 cycles across the voxels
+    reference, states = run(exact, Pruning.none())
+    assert run(exact, merging)[1] == states  # 50 / m is a real step: nothing merges
+    torch.testing.assert_close(run(exact, merging)[0], reference)
+    signal, merged = run(noisy, merging)
+    unmerged, separate = run(noisy, Pruning.none())
+    assert states <= merged < 1.2 * states < separate  # noise that adds up can still cross a cell border
+    assert relative_error(signal, unmerged) < 1e-3
+    # a short repetition against a coarse tolerance: the grid follows the repetition, not the tolerance
+    short = lower(
+        Sequence(
+            [
+                block
+                for _ in range(12)
+                for block in (
+                    excitation(),
+                    Block.from_events(make_adc(2, dwell=1e-4, system=SYSTEM)),
+                    Block.from_events(min_duration=4e-3),
+                )
+            ]
+        )
+    )
+    coarse = Pruning(0.0, 0.0, None, 0.0, merge_tolerance=0.1)
+    torch.testing.assert_close(run(short, coarse)[0], run(short, Pruning.none())[0])
+    with pytest.raises(ValueError, match='positive'):
+        build_plan(exact, [Tissue(1.0, 0.5)], voxels, Pruning(merge_tolerance=0.0))
+    with pytest.raises(ValueError, match='needs the voxels'):
+        build_plan(exact, [Tissue(1.0, 0.5)], pruning=merging)
