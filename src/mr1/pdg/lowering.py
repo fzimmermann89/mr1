@@ -6,6 +6,15 @@ the RF raster with the gradient moments during it, for finite-duration pulses.
 Differentiable with respect to all event
 tensors and block durations; only the order of events is fixed. Lowering checks
 only what it relies on: block durations, and events that end within their block.
+
+Sense of rotation: Pulseq describes RF and ADC for spins that precess as
+``exp(+2πi f t)``: a pulse is ``signal · exp(i (phase_offset + 2π f t))`` and the
+receiver demodulates with ``exp(-i (phase_offset + 2π f t))``, ``t`` from the start
+of the RF shape or of the ADC. Raw scanner data follow this sense. The engine
+simulates the mirror image, spins that precess as ``exp(-2πi (f t + k·r))``, and so
+returns the conjugate: k-space as `mr2.data.KData` holds it (mr2 conjugates
+scanner data when it reads them). Lowering therefore conjugates all RF and ADC
+phases: this module is the only place where the two senses meet.
 """
 
 from __future__ import annotations
@@ -99,6 +108,10 @@ class EventSequence:
     """ADC samples of each acquisition (readout line), in time order, as lowering finds them."""
     labels: Mapping[str, torch.Tensor] = field(default_factory=dict)
     """Labels of each acquisition (names of `mr2.data.AcqIdx`, e.g. ``k1``, ``slice``), `(acquisitions,)`."""
+    acq_info: Mapping[str, torch.Tensor] = field(default_factory=dict)
+    """Further fields of `mr2.data.AcqInfo` of each acquisition, `(acquisitions,)`, without gradients:
+    ``acquisition_time_stamp``, the start of the ADC from the start of the sequence [s], and ``sample_time_us``,
+    the dwell time [µs]. Sample ``n`` of an acquisition is taken ``(n + 0.5)`` dwell times after its start."""
     pulses: PulseShapes | None = None
     """Finite-duration RF pulse shapes for ``pulses='shaped'``. None: instantaneous only."""
 
@@ -117,8 +130,8 @@ class EventSequence:
             raise ValueError('roles needs one entry per repetition')
         if self.acquisitions and self.adc.device.type == 'cpu' and sum(self.acquisitions) != int(self.adc.sum()):
             raise ValueError('acquisitions must add up to the number of ADC samples')
-        if any(value.shape != (len(self.acquisitions),) for value in self.labels.values()):
-            raise ValueError('labels need shape (acquisitions,)')
+        if any(value.shape != (len(self.acquisitions),) for value in (*self.labels.values(), *self.acq_info.values())):
+            raise ValueError('labels and acq_info need shape (acquisitions,)')
         if self.pulses is not None and len(self.pulses.counts) != reps:
             raise ValueError('pulses.counts needs one entry per repetition')
 
@@ -132,7 +145,7 @@ class EventSequence:
         return self.event_time.device
 
     def to(self, device: torch.device | str | None = None) -> Self:
-        """Move all tensors to ``device``; labels stay on the CPU."""
+        """Move all tensors to ``device``; labels and acquisition information stay on the CPU."""
         changes: dict[str, Any] = {
             f.name: value.to(device)
             for f in dataclasses.fields(self)
@@ -171,11 +184,12 @@ def _wrap(phase: torch.Tensor) -> torch.Tensor:
 def _rf_shapes(
     rfs: list[RF], larmor: float | None, device: torch.device
 ) -> dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-    """Get ``(rotation, cell_edges, center_phase)`` of each distinct pulse, by id.
+    """Get ``(rotation, cell_edges, center_phase)`` of each distinct pulse, by id, in the engine's sense of rotation.
 
     Without explicit times, each sample is a cell of one dwell. With explicit times, each linear piece
     between two samples is split into cells of about one dwell, whose edges move with the sample times,
-    and each cell gets its integral. The carrier phase advances as -2π f t from the pulse start, see `RF.carrier`.
+    and each cell gets its integral. The carrier phase advances as +2π f t from the start of the shape, see
+    `RF.carrier`; the rotation is the conjugate of the pulse (see the module documentation).
     """
     groups: dict[tuple, list[RF]] = {}
     for rf in rfs:
@@ -217,10 +231,11 @@ def _rf_shapes(
         frequency = torch.stack([f.to(device, torch.float64) for f, _ in carriers])[:, None]
         phase = torch.stack([p.to(device, torch.float64) for _, p in carriers])
         center = torch.stack([rf.center.to(device, torch.float64) for rf in members])[:, None]
-        carrier = phase[:, None] - 2 * math.pi * frequency * (midpoints - center)
-        rotation = 2 * math.pi * area * torch.exp(1j * carrier)
+        carrier = phase[:, None] + 2 * math.pi * frequency * (midpoints - center)
+        # polar, not exp of a complex tensor: complex128 exp fails on some CUDA drivers.
+        rotation = 2 * math.pi * (area * torch.polar(torch.ones_like(carrier), carrier)).conj()
         for row, rf in enumerate(members):
-            shapes[id(rf)] = (rotation[row], edges, phase[row])
+            shapes[id(rf)] = (rotation[row], edges, -phase[row])
     return shapes
 
 
@@ -253,7 +268,7 @@ def pulses(
         if segments == 1:
             centers.append(offset + rf.center.to(device))
             angles.append(2 * math.pi * integral[p].abs())
-            phases.append(center_phase + integral[p].angle())
+            phases.append(center_phase - integral[p].angle())
             roles.append(role)
         pulse_center = float((offset + rf.center.to(device)).detach())
         # Exactly one segment receives the pulse role, even when pulse_center sits on the last edge.
@@ -315,9 +330,10 @@ def adc_samples(timing: Timing, larmor: float | None = None) -> tuple[torch.Tens
         for a in adcs
     ]
     phase_offset = stack_scalars([c[1] for c in carriers], device)[which] + torch.cat(modulation)
-    relative = delay + (sample.double() + 0.5) * dwell
-    time = timing.start[timing.adc_index[which]] + relative
-    return time, math.pi / 2 - (phase_offset - 2 * math.pi * frequency * relative), counts
+    since_start = (sample.double() + 0.5) * dwell  # Pulseq counts the carrier phase from the start of the ADC
+    time = timing.start[timing.adc_index[which]] + delay + since_start
+    # Conjugate of Pulseq's demodulation; with π/2, a pulse about x gives a real, positive signal.
+    return time, math.pi / 2 + phase_offset + 2 * math.pi * frequency * since_start, counts
 
 
 def lower(seq: Sequence, max_segment: float | None = None) -> EventSequence:
@@ -382,6 +398,15 @@ def lower(seq: Sequence, max_segment: float | None = None) -> EventSequence:
     event_phase[ends_adc_t] = adc_phase[torch.as_tensor(order[1:][ends_adc], device=device)]
 
     labels = label_values(seq.blocks, kept_blocks)
+    acq_info = {}
+    if kept_blocks:
+        kept_adcs = [adc for adc, k in zip(timing.adcs, kept, strict=True) if k]
+        kept_index = torch.as_tensor(kept_blocks, dtype=torch.long, device=device)
+        adc_start = start[kept_index] + stack_scalars([a.delay for a in kept_adcs], device)
+        acq_info = {
+            'acquisition_time_stamp': adc_start.detach().cpu(),
+            'sample_time_us': stack_scalars([a.dwell for a in kept_adcs], device).detach().cpu() * 1e6,
+        }
     return EventSequence(
         angle=angle,
         phase=_wrap(phase),
@@ -393,5 +418,6 @@ def lower(seq: Sequence, max_segment: float | None = None) -> EventSequence:
         roles=roles,
         acquisitions=tuple(int(c) for c, k in zip(counts, kept, strict=True) if k),
         labels=labels,
+        acq_info=acq_info,
         pulses=pulse_shapes,
     )

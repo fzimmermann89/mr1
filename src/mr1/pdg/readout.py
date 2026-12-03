@@ -1,7 +1,8 @@
 """Readout: the signal of all (measured state, ADC sample) pairs, summed over voxels, and its adjoint.
 
 The weight of a pair in a voxel is ``scale · exp(-decay · rates) · exp(-2πi phase)`` with
-``decay · rates = |τ| R2' + t R2 + b D`` and ``phase = τ B0 + k · pos`` (plus motion). It is
+``decay · rates = |τ| R2' + t R2 + b D`` and ``phase = τ B0 + k · pos + t · shift`` (plus motion), with the
+time ``t`` since the pulse and the chemical shift of the voxel. It is
 recomputed in the forward and in the backward pass, block by block: a block is a range of measured
 states times a range of their ADC samples, so that all its tensors are `(states, samples, …)`.
 
@@ -63,11 +64,11 @@ def weights(
     Parameters
     ----------
     phase
-        τ [s] and k (z, y, x) [cycles/m] of the pairs, `(4, ...)`.
+        τ [s], k (z, y, x) [cycles/m] and time since the pulse [s] of the pairs, `(5, ...)`.
     decay
         |τ| [s], time since the pulse [s] and diffusion weighting [s/m²] of the pairs, `(3, ...)`.
     voxel_phase
-        B0 [Hz] and position (z, y, x) [m] of the voxels, `(4, ...)`.
+        B0 [Hz], position (z, y, x) [m] and chemical shift [Hz] of the voxels, `(5, ...)`.
     voxel_decay
         R2', R2 [1/s] and D [m²/s] of the voxels, `(3, ...)`.
     motion
@@ -75,7 +76,11 @@ def weights(
     """
     # The products are spelled out so that the compiler fuses them with the sums that use the weights.
     cycles = (
-        phase[0] * voxel_phase[0] + phase[1] * voxel_phase[1] + phase[2] * voxel_phase[2] + phase[3] * voxel_phase[3]
+        phase[0] * voxel_phase[0]
+        + phase[1] * voxel_phase[1]
+        + phase[2] * voxel_phase[2]
+        + phase[3] * voxel_phase[3]
+        + phase[4] * voxel_phase[4]
     )
     if motion is not None:
         cycles = cycles + motion
@@ -152,8 +157,8 @@ def adjoint_voxels(
 
     Returns
     -------
-        Stacked `(9, states, voxels)`: the gradients of ``x_re``, ``x_im``, the three rows of
-        ``voxel_decay`` and the four rows of ``voxel_phase``. The gradients of ``coil_re`` and ``coil_im``
+        Stacked `(10, states, voxels)`: the gradients of ``x_re``, ``x_im``, the three rows of
+        ``voxel_decay`` and the five rows of ``voxel_phase``. The gradients of ``coil_re`` and ``coil_im``
         per state, `(2, states, voxels, coils)`. The gradient of ``motion`` `(states, voxels, samples)`, or None.
     """
     moved = None if motion is None else motion.transpose(1, 2)
@@ -177,7 +182,7 @@ def adjoint_voxels(
     cycles_gradient = (-2 * math.pi) * (x_re[:, :, None] * a_im - x_im[:, :, None] * a_re)
     rows = [a_re.sum(2), a_im.sum(2)]
     rows += [-(log_gradient * decay[:, None, :, i]).sum(2) for i in range(3)]
-    rows += [(cycles_gradient * phase[:, None, :, i]).sum(2) for i in range(4)]
+    rows += [(cycles_gradient * phase[:, None, :, i]).sum(2) for i in range(5)]
     v_re = scale[:, None] * (x_re[:, :, None] * w_re - x_im[:, :, None] * w_im)
     v_im = scale[:, None] * (x_re[:, :, None] * w_im + x_im[:, :, None] * w_re)
     coil_gradient_re = [(v_re * g_re[:, None, :, c] + v_im * g_im[:, None, :, c]).sum(2) for c in coils]
@@ -210,8 +215,8 @@ def adjoint_pairs(
 
     Returns
     -------
-        Stacked `(8, states, samples)`: the gradients of ``scale``, the three columns of ``decay`` and the
-        four columns of ``phase``.
+        Stacked `(9, states, samples)`: the gradients of ``scale``, the three columns of ``decay`` and the
+        five columns of ``phase``.
     """
     w_re, w_im = weights(
         phase.movedim(2, 0)[..., None], decay.movedim(2, 0)[..., None], voxel_phase, voxel_decay, motion
@@ -225,7 +230,7 @@ def adjoint_pairs(
     pair_cycles = (-2 * math.pi) * scale[:, :, None] * (v_re * y_im - v_im * y_re)
     pairs = [pair_log.sum(2)]
     pairs += [-(scale[:, :, None] * pair_log * voxel_decay[i]).sum(2) for i in range(3)]
-    pairs += [(pair_cycles * voxel_phase[i]).sum(2) for i in range(4)]
+    pairs += [(pair_cycles * voxel_phase[i]).sum(2) for i in range(5)]
     return torch.stack(pairs)
 
 
@@ -282,7 +287,7 @@ class Readout(torch.autograd.Function):
         measured_re, measured_im
             Values of the measured states, `(measured states, voxels)`.
         phase, decay, scale
-            τ and k `(pairs, 4)`, decay exponents `(pairs, 3)` and dephasing `(pairs,)`, see `measure_block`.
+            τ, k and time `(pairs, 5)`, decay exponents `(pairs, 3)` and dephasing `(pairs,)`, see `measure_block`.
         voxel_phase, voxel_decay
             Voxel properties, see `weights`.
         coil_re, coil_im
@@ -330,8 +335,8 @@ class Readout(torch.autograd.Function):
         by_voxels = any(ctx.needs_input_grad[i] for i in (1, 2, 6, 7, 8, 9, 10))
         by_pairs = any(ctx.needs_input_grad[3:6])
         seed_re, seed_im = torch.zeros_like(measured_re), torch.zeros_like(measured_im)
-        pair_gradient = torch.zeros((8, len(plan.pair_sample)), dtype=scale.dtype, device=scale.device)
-        voxel_gradient = torch.zeros((7, coil_re.shape[0]), dtype=scale.dtype, device=scale.device)
+        pair_gradient = torch.zeros((9, len(plan.pair_sample)), dtype=scale.dtype, device=scale.device)
+        voxel_gradient = torch.zeros((8, coil_re.shape[0]), dtype=scale.dtype, device=scale.device)
         coil_gradient = torch.zeros((2, *coil_re.shape), dtype=scale.dtype, device=scale.device)
         motion_gradient = None if motion is None else torch.zeros_like(motion)
         for first_row, rows, first_pair, samples in blocks(plan, coil_re.shape[0]):
@@ -403,14 +408,15 @@ def measure(
     """
     dtype = voxels.dtype
     coil = (voxels.coil * voxels.m0).T
+    shift = torch.zeros_like(voxels.b0) if voxels.shift is None else voxels.shift
     signal_re, signal_im = Readout.apply(
         plan,
         measured_re,
         measured_im,
-        torch.cat((pairs.tau[:, None], pairs.k), dim=1).to(dtype),
+        torch.cat((pairs.tau[:, None], pairs.k, pairs.time[:, None]), dim=1).to(dtype),
         torch.stack((pairs.tau.abs(), pairs.time, pairs.b), dim=1).to(dtype),
         pairs.scale.to(dtype),
-        torch.cat((voxels.b0[None], voxels.pos.T)),
+        torch.cat((voxels.b0[None], voxels.pos.T, shift[None])),
         torch.stack((voxels.r2dash, voxels.r2, voxels.d)),
         coil.real.contiguous(),
         coil.imag.contiguous(),

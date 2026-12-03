@@ -134,7 +134,23 @@ class ReadoutLayout:
         labels: Mapping[str, torch.Tensor],
         encoding_fov: SpatialDimension[float],
         acquisition_filter_criterion: AcquisitionFilter | None = is_image_acquisition,
+        acq_info: Mapping[str, torch.Tensor] | None = None,
     ) -> None:
+        """Initialize the layout.
+
+        Parameters
+        ----------
+        sizes
+            Number of samples of each acquisition, in time order.
+        labels
+            Labels of each acquisition, see `label_values`.
+        encoding_fov
+            Encoding field of view [m].
+        acquisition_filter_criterion
+            Which acquisitions to include, as in `mr2.data.KData.from_file`; None for all.
+        acq_info
+            Further fields of `mr2.data.AcqInfo` of each acquisition, e.g. ``acquisition_time_stamp`` [s].
+        """
         if not sizes:
             raise ValueError('The sequence has no ADC samples after its first RF pulse')
         self.sizes, self.labels, self.encoding_fov = sizes, dict(labels), encoding_fov
@@ -151,6 +167,7 @@ class ReadoutLayout:
                 self.selection = torch.cat([torch.arange(starts[i], starts[i + 1]) for i in kept])
                 sizes = tuple(sizes[i] for i in kept)
                 labels = {name: value[kept] for name, value in labels.items()}
+                acq_info = None if acq_info is None else {name: value[kept] for name, value in acq_info.items()}
         uniform = len(set(sizes)) == 1
         if not uniform:
             warn(
@@ -167,7 +184,8 @@ class ReadoutLayout:
         idx = {name: value.reshape(-1, 1, 1, 1, 1) for name, value in labels.items() if name != 'flags'}
         idx.setdefault('k1', torch.arange(n_lines).reshape(-1, 1, 1, 1, 1))
         flags = labels.get('flags', torch.zeros(n_lines, dtype=torch.long)).reshape(-1, 1, 1, 1, 1)
-        header.acq_info = AcqInfo(idx=AcqIdx(**idx), flags=flags)
+        info = {name: value.cpu().reshape(-1, 1, 1, 1, 1) for name, value in (acq_info or {}).items()}
+        header.acq_info = AcqInfo(idx=AcqIdx(**idx), flags=flags, **info)  # ty: ignore[invalid-argument-type]
         # Sort line numbers like data to learn the order (1 sample per line suffices).
         line_number = torch.arange(n_lines, dtype=torch.long).reshape(-1, 1, 1, 1, 1)
         zero = torch.zeros(1, 1, 1, 1, 1)

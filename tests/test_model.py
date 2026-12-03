@@ -146,7 +146,7 @@ def test_complex_m0_rotates_signal() -> None:
 
 
 def test_frequency_offsets_are_a_change_of_frame() -> None:
-    """Shifting off-resonance, RF and ADC frequency by f only adds the phase -2π f (ADC block start - RF start)."""
+    """Shifting off-resonance, RF and ADC frequency by f only adds the phase -2π f (ADC start - RF start)."""
     frequency, gap = 250.0, 3.3e-3
 
     def signal(offset: float) -> torch.Tensor:
@@ -163,7 +163,8 @@ def test_frequency_offsets_are_a_change_of_frame() -> None:
         )
         return model(torch.ones(1, 1, 1), torch.tensor(1.0), torch.tensor(1.0), b0=torch.tensor(offset))[0]
 
-    expected = signal(0.0) * cmath.exp(-2j * math.pi * frequency * (gap - 1e-4))  # RF pulse starts after its delay
+    # Both carriers start with their event, after its delay; the sign is that of mr2's k-space (conjugate of Pulseq).
+    expected = signal(0.0) * cmath.exp(-2j * math.pi * frequency * (gap + 2e-5 - 1e-4))
     torch.testing.assert_close(signal(frequency), expected, rtol=1e-4, atol=1e-6)
 
 
@@ -200,10 +201,10 @@ def test_readout_matches_reference(device: str, coils: int, moving: bool, monkey
     pairs, samples = len(plan.pair_row), len(plan.adc_event)
     leaves = [
         rng.complex64_tensor((plan.measured_count, voxel_count)),
-        rng.float32_tensor((pairs, 4)),
+        rng.float32_tensor((pairs, 5)),
         rng.float32_tensor((pairs, 3)),
         rng.float32_tensor((pairs,)),
-        rng.float32_tensor((4, voxel_count)),
+        rng.float32_tensor((5, voxel_count)),
         rng.float32_tensor((3, voxel_count)),
         rng.complex64_tensor((voxel_count, coils)),
         *([rng.float32_tensor((samples, voxel_count))] if moving else []),
@@ -642,7 +643,69 @@ def test_invalid_event_layouts_and_rebuild_are_rejected() -> None:
         PulseShapes(torch.zeros(1), torch.zeros(1, 4), (1, 0), torch.zeros(2, 2, 4))
     empty = np.zeros(0)
     with pytest.raises(ValueError, match='nonempty'):
-        build_graph(empty, empty, [1.0], [], empty, np.zeros((0, 3)), np.zeros(0, dtype=bool),
+        build_graph(np.zeros((1, 0)), np.zeros((1, 0)), [1.0], [], empty, np.zeros((0, 3)), np.zeros(0, dtype=bool),
                     np.array([[1.0, 0.1, 0.0, 0.0]]), 0.0, 0.0, None, 0.0, [1.0, 1.0, 1.0], 'sinc')  # fmt: skip
     with pytest.raises(ValueError, match='rebuild'):
         mr1.PDGSignalModel(flash(8), rebuild='sometimes')  # type: ignore[arg-type]
+
+
+def _slice_selective(flip_angle: float, thickness: float) -> mr1.seq.Sequence:
+    """Get a slice-selective excitation with its rewinder and a short readout."""
+    system = mr1.seq.Opts()
+    rf, gz, rewinder = mr1.seq.make_sinc_pulse(
+        flip_angle,
+        duration=2e-3,
+        slice_thickness=thickness,
+        apodization=0.5,
+        return_gz=True,
+        system=system,
+        use='excitation',
+    )
+    adc = mr1.seq.make_adc(4, dwell=1e-5, delay=system.adc_dead_time, system=system)
+    return mr1.seq.Sequence([Block(rf=rf, gz=gz), Block(gz=rewinder), Block(adc=adc)], system=system)
+
+
+def test_slice_samples_resolve_the_slice_profile() -> None:
+    thickness, fov = 5e-3, SpatialDimension(0.02, 0.2, 0.2)  # a slab four slices thick
+    seq = _slice_selective(math.radians(5), thickness)
+    values = torch.ones(1, 1, 1), torch.tensor(1.0), torch.tensor(1.0)
+
+    def signal(slice_samples: int, m0: torch.Tensor = values[0]) -> torch.Tensor:
+        return mr1.PDGSignalModel(seq, fov=fov, slice_samples=slice_samples)(m0, *values[1:])[0].flatten()[0]
+
+    # one position sees the pulse as at the slice center: the whole slab is excited
+    assert float(signal(1).abs()) == pytest.approx(math.sin(math.radians(5)), rel=5e-3)
+    # small flip angles: the slice profile integrates to the slice thickness
+    assert float(signal(32).abs()) == pytest.approx(math.sin(math.radians(5)) * thickness / fov.z, rel=0.02)
+    torch.testing.assert_close(signal(32), signal(64), rtol=1e-4, atol=0)
+    # the same as a phantom that holds the positions as voxels, each with its share of the magnetization
+    explicit = torch.linspace(1, 1 + 1e-6, 5)[:, None, None] / 5  # not constant, to be sure of five voxels
+    torch.testing.assert_close(signal(5), signal(1, explicit), rtol=1e-5, atol=0)
+
+
+def test_slice_samples_keep_the_layout_of_the_voxels() -> None:
+    fov = SpatialDimension(0.02, 0.2, 0.2)
+    csm = torch.arange(1.0, 5.0).reshape(1, 2, 2, 1).to(torch.complex64)
+    maps = {'m0': torch.ones(2, 2, 1), 't1': torch.ones(()), 't2': torch.ones(())}
+    voxels = make_voxels(maps, fov, csm, slice_samples=3)
+    assert len(voxels) == 12 and float(voxels.nyquist[0]) == pytest.approx(6 / (2 * 0.02))
+    torch.testing.assert_close(voxels.m0, torch.full((12,), 1 / 3))
+    z = torch.tensor([-0.01, 0.0]).repeat_interleave(3) + torch.tensor([-1.0, 0.0, 1.0]).repeat(2) * 0.01 / 3
+    torch.testing.assert_close(voxels.pos[::2, 0], z)  # symmetric within every voxel
+    torch.testing.assert_close(voxels.coil[0].real, torch.arange(1.0, 5.0).reshape(2, 1, 2).expand(2, 3, 2).flatten())
+    with pytest.raises(ValueError, match='slice_samples'):
+        make_voxels(maps, fov, slice_samples=0)
+
+
+def test_kdata_header_holds_the_times_of_the_acquisitions() -> None:
+    seq = flash(N)
+    seq.definitions |= {'TE': 3e-3, 'TR': 8e-3, 'Name': 'flash'}
+    reverse = [Label('LIN', N - 1 - line) for line in range(N)]  # acquire the lines in reverse order
+    for block, label in zip((b for b in seq if b.adc is not None), reverse, strict=True):
+        block.labels = (label,)
+    header = mr1.PDGSignalModel(seq).kdata(**maps()).header
+    first_samples = seq.adc_times().samples.reshape(N, N)[:, 0].flip(0)  # sorted by line, as the data
+    start = header.acq_info.acquisition_time_stamp[0, 0, 0, :, 0]
+    dwell = header.acq_info.sample_time_us[0, 0, 0, :, 0] * 1e-6
+    torch.testing.assert_close(start + dwell / 2, first_samples)
+    assert header.te == [3e-3] and header.tr == [8e-3] and header.ti == [] and header.protocol_name == 'flash'

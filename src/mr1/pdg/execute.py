@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from collections.abc import Callable
+from dataclasses import dataclass
 
 import torch
 
@@ -14,7 +16,7 @@ from mr1.pdg.loop import Loop
 from mr1.pdg.lowering import EventSequence
 from mr1.pdg.pulses import PulseModel, rf_coefficients
 
-__all__ = ['PulseModel', 'VoxelMotion', 'execute', 'trajectories']
+__all__ = ['PulseModel', 'Relaxation', 'VoxelMotion', 'execute', 'relaxation', 'trajectories']
 
 VoxelMotion = Callable[[torch.Tensor], torch.Tensor]
 """Positions [m] `(times, voxels, 3)` of the voxels at times [s] `(times,)` after the first pulse."""
@@ -102,6 +104,80 @@ def trajectories(
     return kt, exponents, total[:, 3], pairs
 
 
+@dataclass(frozen=True)
+class Relaxation:
+    """Relaxation and exchange over the repetition before each pulse, see `relaxation`."""
+
+    rates: torch.Tensor
+    """D, R1 and R2 of the decay of each state, `(3, voxels)`. With exchange, R1 is zero (the propagators
+    relax) and R2 includes the exchange to pools of another chemical shift."""
+    regrowth: torch.Tensor
+    """What ``Z(0, 0)`` gains in the repetition before each pulse, `(repetitions, voxels)`; Z stands for Mz / 2."""
+    exchange: torch.Tensor | None = None
+    """Propagators of the longitudinal magnetization of the pools, `(propagators, pools, pools, spatial voxels)`."""
+    index: tuple[int, ...] | None = None
+    """Propagator of the repetition before each pulse; -1 before the first pulse, which reads the initial state."""
+
+
+def relaxation(voxels: Voxels, duration: torch.Tensor) -> Relaxation:
+    """Get the relaxation and exchange of the voxels over repetitions of ``duration`` `(repetitions,)` [s].
+
+    Without exchange, each state decays with its rate and ``Z(0, 0)`` regrows towards the equilibrium. With
+    exchange, the longitudinal magnetization of the pools of a spatial voxel follows ``dM/dt = A M + R1 M_eq``
+    with ``A = K - R1``: its propagator and regrowth come from one matrix exponential. Transverse magnetization
+    does not transfer between pools: a pool only loses it at the rate to pools of another chemical shift
+    (slow exchange) and at its loss rate.
+
+    Parameters
+    ----------
+    voxels
+        The voxels.
+    duration
+        Duration of every repetition [s]; the last one is not followed by a pulse.
+    """
+    dtype = voxels.dtype
+    before = duration[:-1].double()  # the repetition before pulse r is repetition r - 1
+    equilibrium = torch.ones_like(voxels.r1) if voxels.equilibrium is None else voxels.equilibrium
+    first = torch.zeros_like(voxels.r1)[None]
+    if voxels.exchange is None:
+        regrowth = -torch.expm1(-before[:, None] * voxels.r1.double()) * equilibrium.double() / 2
+        return Relaxation(torch.stack((voxels.d, voxels.r1, voxels.r2)), torch.cat((first, regrowth.to(dtype))))
+    rate = voxels.exchange.double()
+    pools = rate.shape[0]
+    eye = torch.eye(pools, dtype=torch.bool, device=rate.device)[..., None]
+    transfer = rate.masked_fill(eye, 0)
+    loss = rate.diagonal().T  # (pools, spatial)
+    r1 = voxels.r1.double().unflatten(0, (pools, -1))
+    # dM/dt = A M + c: the exponential of [[A, c], [0, 0]] holds the propagator and the integrated source.
+    generator = transfer - torch.diag_embed((transfer.sum(0) + loss + r1).T).permute(1, 2, 0)
+    source = r1 * equilibrium.double().unflatten(0, (pools, -1))
+    augmented = torch.cat(
+        (torch.cat((generator, source[:, None]), 1), torch.zeros_like(generator[:1, :1]).expand(1, pools + 1, -1))
+    )
+    # Repetitions of the same duration share their propagator, unless the durations are optimized.
+    if before.requires_grad:
+        unique, inverse = before, torch.arange(len(before), device=before.device)
+    else:
+        unique, inverse = torch.unique(before, return_inverse=True)
+    propagator = torch.linalg.matrix_exp(augmented.permute(2, 0, 1).contiguous() * unique[:, None, None, None])
+    regrowth = (
+        propagator[..., :pools, pools].transpose(1, 2).reshape(len(unique), len(voxels)).index_select(0, inverse) / 2
+    )
+    exchange = propagator[..., :pools, :pools].permute(0, 2, 3, 1)
+    # Transverse magnetization leaves a pool with the exchange to pools of another shift.
+    leaving = loss
+    if voxels.shift is not None:
+        shift = voxels.shift.unflatten(0, (pools, -1))
+        leaving = loss + torch.where(shift[:, None] != shift[None, :], transfer, 0).sum(0)  # (to, from, spatial)
+    r2 = voxels.r2.double() + leaving.flatten()
+    return Relaxation(
+        torch.stack((voxels.d, torch.zeros_like(voxels.r1), r2.to(dtype))),
+        torch.cat((first, regrowth.to(dtype))),
+        exchange.to(dtype).contiguous(),
+        (-1, *inverse.tolist()),
+    )
+
+
 def motion_phase(
     plan: ExecutionPlan, seq: EventSequence, voxels: Voxels, voxel_motion: VoxelMotion
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -156,8 +232,8 @@ def execute(
     voxels
         The voxels; their dtype sets the precision.
     initial_mag
-        Longitudinal magnetization before the first pulse relative to ``m0``, `(voxels,)`. Only its
-        real part matters. Default: relaxed (1).
+        Longitudinal magnetization before the first pulse relative to ``voxels.m0``, `(voxels,)`. Only its
+        real part matters. Default: ``voxels.initial``, relaxed (1) if that is None.
     voxel_motion
         Positions of the voxels during the events; pulses act at ``voxels.pos``. A state picks up the
         phase ``-2π Σ (position - voxels.pos) · gradm`` with the position at the middle of each event.
@@ -176,19 +252,27 @@ def execute(
 
     _, exponents, duration, pairs = trajectories(plan, seq, voxels)
     coefficients = rf_coefficients(seq, voxels, pulses)
-    motion = None
+    motion, over_repetition = None, None
     if voxel_motion is not None:
+        over_repetition, motion = motion_phase(plan, seq, voxels, voxel_motion)
+    if voxels.shift is not None:
+        # Unlike B0, which acts on the dephasing time τ of a state at the readout, the chemical shift rotates
+        # the magnetization itself, so it stays with the pool when longitudinal magnetization exchanges.
+        turns = duration[:, None] * voxels.shift.double()
+        turns = (turns - turns.detach().round()).to(dtype)
+        over_repetition = turns if over_repetition is None else over_repetition + turns
+    if over_repetition is not None:
         # The pulse reads transverse states (relations ++, z+ and, conjugated, -+) with the phase of
         # the repetition before it.
-        over_repetition, motion = motion_phase(plan, seq, voxels, voxel_motion)
         moved = torch.polar(torch.ones_like(over_repetition), (-2 * math.pi) * over_repetition)
         moved = torch.cat((torch.ones_like(moved[:1]), moved[:-1]))
         one = torch.ones_like(moved)
         coefficients = coefficients * torch.stack((moved, one, moved, one, moved.conj(), one), dim=1)
 
-    # T1 regrowth of Z(0, 0) in the repetition before every pulse; Z stands for Mz / 2.
-    regrowth = -torch.expm1(-duration[:-1].to(dtype)[:, None] * voxels.r1) / 2
-    regrowth = torch.cat((torch.zeros_like(voxels.r1)[None], regrowth))
+    # Relaxation in the repetition before every pulse; Z stands for Mz / 2.
+    relax = relaxation(voxels, duration)
+    if initial_mag is None:
+        initial_mag = voxels.initial
     initial = (
         torch.full((len(voxels),), 0.5, dtype=complex_dtype, device=plan.device)
         if initial_mag is None
@@ -201,9 +285,13 @@ def execute(
         coefficients.real.contiguous(),
         coefficients.imag.contiguous(),
         exponents.to(dtype),
-        torch.stack((voxels.d, voxels.r1, voxels.r2)),
-        regrowth,
+        relax.rates,
+        relax.regrowth,
+        relax.exchange,
+        relax.index,
     )
+    if relax.exchange is not None:  # the readout decays with the R2 that includes the exchange
+        voxels = dataclasses.replace(voxels, r2=relax.rates[2])
     signal = readout.measure(plan, pairs, voxels, measured_re, measured_im, motion)
     receiver = seq.adc_phase[plan.adc_event]
     return signal * torch.polar(torch.ones_like(receiver), receiver).to(complex_dtype)[:, None]

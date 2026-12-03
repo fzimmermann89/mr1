@@ -14,7 +14,7 @@ from mr2.data.acq_filters import is_image_acquisition
 from mr2.operators.SignalModel import SignalModel
 from typing_extensions import Self
 
-from mr1.model.phantom import MAP_NAMES, SimPhantom, grid_shape, make_voxels
+from mr1.model.phantom import MAP_NAMES, SimPhantom, make_voxels, maps_shape
 from mr1.pdg.data import Voxels, VoxelShape
 from mr1.pdg.execute import PulseModel, execute
 from mr1.pdg.graph import ExecutionPlan, Pruning, Tissue, build_plan
@@ -32,9 +32,23 @@ def _pack_maps(*values: torch.Tensor | None) -> dict[str, torch.Tensor | None]:
     return dict(zip(MAP_NAMES, values, strict=True))
 
 
-def _mean_tissue(voxels: Voxels, mask: torch.Tensor | None = None) -> Tissue:
-    """Get the |m0|-weighted mean tissue from voxel rates (infinite times have zero rate)."""
+def _magnetization(voxels: Voxels) -> torch.Tensor:
+    """Get the weight of every voxel: |m0|, or the larger of the initial and the equilibrium magnetization.
+
+    With exchange, a pool without magnetization receives it from the others: the largest of the pools weights.
+    """
     w = voxels.m0.detach().abs().double()
+    if voxels.initial is not None and voxels.equilibrium is not None:  # absolute magnetization, m0 is the unit
+        w = torch.maximum(voxels.initial.detach().abs(), voxels.equilibrium.detach().abs()).double()
+    if voxels.exchange is not None:
+        pools = voxels.exchange.shape[0]
+        w = w.unflatten(0, (pools, -1)).amax(0).repeat(pools)
+    return w
+
+
+def _mean_tissue(voxels: Voxels, mask: torch.Tensor | None = None) -> Tissue:
+    """Get the magnetization-weighted mean tissue from voxel rates (infinite times have zero rate)."""
+    w = _magnetization(voxels)
     if mask is not None:
         w = torch.where(mask, w, 0.0)
     total = w.sum()
@@ -59,7 +73,7 @@ def tissues_from_voxels(voxels: Voxels) -> list[Tissue]:
     """
     tissues = [_mean_tissue(voxels)]
     if voxels.component is not None:
-        populated = voxels.component[voxels.m0.detach() != 0].unique().tolist()
+        populated = voxels.component[_magnetization(voxels) != 0].unique().tolist()
         if len(populated) > 1:
             tissues += [_mean_tissue(voxels, voxels.component == i) for i in populated]
     return tissues
@@ -78,7 +92,8 @@ def tissues_from_maps(maps: Maps, m0_threshold: float | None = 1e-6) -> list[Tis
     Returns
     -------
         The |m0|-weighted mean tissue, and one tissue per tissue component
-        (leading dimension of the maps) if there are several.
+        (leading dimension of the maps) if there are several. With an initial
+        magnetization, the larger of it and m0 weights.
     """
     with torch.no_grad():
         voxels = make_voxels(maps, SpatialDimension(1.0, 1.0, 1.0), m0_threshold=m0_threshold)
@@ -90,6 +105,9 @@ class PDGSignalModel(
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
         torch.Tensor | None,
         torch.Tensor | None,
         torch.Tensor | None,
@@ -123,6 +141,7 @@ class PDGSignalModel(
         max_pulse_segment: float | None = None,
         rebuild: Rebuild = 'layout',
         m0_threshold: float | None = 1e-6,
+        slice_samples: int = 1,
     ) -> None:
         """Initialize the model.
 
@@ -153,6 +172,12 @@ class PDGSignalModel(
         m0_threshold
             Skip voxels with ``|m0|`` at or below this value. Set to ``None`` to keep all voxels
             (required when optimizing ``m0`` from zero, since masked voxels receive zero gradient).
+        slice_samples
+            Simulate every voxel at this many positions along z, spread evenly over its thickness
+            ``fov.z / z``. A single position (the default) sees every pulse as at the center of the voxel.
+            Several resolve the profile of slice-selective pulses within a thick voxel: a 2D map is then a
+            slab of thickness ``fov.z``, which should extend beyond the slice (two to three slice
+            thicknesses) with about 10 positions per slice thickness.
         """
         super().__init__()
         if rebuild not in ('layout', 'always', 'never'):
@@ -169,6 +194,7 @@ class PDGSignalModel(
         self.max_pulse_segment = max_pulse_segment
         self.rebuild: Rebuild = rebuild
         self.m0_threshold = m0_threshold
+        self.slice_samples = slice_samples
         self.plan: ExecutionPlan | None = None
         """The execution plan, or None before the first call."""
         self._plan_key: tuple[Any, ...] | None = None
@@ -193,13 +219,16 @@ class PDGSignalModel(
         adc: torch.Tensor | None = None,
         b0: torch.Tensor | None = None,
         relative_b1: torch.Tensor | None = None,
+        initial: torch.Tensor | None = None,
+        chemical_shift: torch.Tensor | None = None,
+        exchange: torch.Tensor | None = None,
         tissues: SequenceType[Tissue] | None = None,
     ) -> ExecutionPlan:
         """Build the execution plan for these maps and the current sequence.
 
         Parameters
         ----------
-        m0, t1, t2, t2dash, adc, b0, relative_b1
+        m0, t1, t2, t2dash, adc, b0, relative_b1, initial, chemical_shift, exchange
             Parameter maps, see `__call__`.
         tissues
             Tissues for the prepass. Default: the |m0|-weighted mean tissue and
@@ -209,15 +238,16 @@ class PDGSignalModel(
         -------
             The plan, also stored as `plan`.
         """
-        maps = _pack_maps(m0, t1, t2, t2dash, adc, b0, relative_b1)
+        maps = _pack_maps(m0, t1, t2, t2dash, adc, b0, relative_b1, initial, chemical_shift, exchange)
         events = lower(self.sequence, self.max_pulse_segment).to(m0.device)
         return self._build_plan(maps, events, tissues)
 
     def _plan_rebuild_key(self, events: EventSequence, maps: Maps, device: torch.device) -> tuple[Any, ...]:
         """Get what the plan depends on besides the parameters: the event layout, the voxel grid and the settings."""
         adc = events.adc.cpu().numpy().tobytes()
-        grid = tuple(grid_shape(*maps.values())[-3:])
-        return (events.event_counts, device, adc, grid, self.pruning, self.voxel_shape, self.fov.zyx)
+        grid = tuple(maps_shape(maps)[-3:])
+        settings = (self.pruning, self.pulses, self.voxel_shape, self.fov.zyx, self.slice_samples)
+        return (events.event_counts, device, adc, grid, *settings)
 
     def _build_plan(
         self, maps: Maps, events: EventSequence, tissues: SequenceType[Tissue] | None = None
@@ -225,9 +255,9 @@ class PDGSignalModel(
         if not events.acquisitions:
             raise ValueError('The sequence has no ADC samples after its first RF pulse')
         with torch.no_grad():
-            voxels = make_voxels(maps, self.fov, None, self.voxel_shape, self.m0_threshold)
+            voxels = make_voxels(maps, self.fov, None, self.voxel_shape, self.m0_threshold, self.slice_samples)
         tissues = tissues_from_voxels(voxels) if tissues is None else tissues
-        self.plan = build_plan(events, tissues, voxels, self.pruning)
+        self.plan = build_plan(events, tissues, voxels, self.pruning, self.pulses)
         self._plan_key = self._plan_rebuild_key(events, maps, self.plan.device)
         return self.plan
 
@@ -240,6 +270,9 @@ class PDGSignalModel(
         adc: torch.Tensor | None = None,
         b0: torch.Tensor | None = None,
         relative_b1: torch.Tensor | None = None,
+        initial: torch.Tensor | None = None,
+        chemical_shift: torch.Tensor | None = None,
+        exchange: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor]:
         """Simulate k-space data.
 
@@ -262,13 +295,23 @@ class PDGSignalModel(
             Off-resonance [Hz]. Default: none.
         relative_b1
             Relative transmit field, real or complex. Default: 1.
+        initial
+            Longitudinal magnetization at the first pulse, real. Default: ``m0``, relaxed.
+            For hyperpolarized components, this is their magnetization and ``m0`` is negligible.
+        chemical_shift
+            Chemical shift [Hz] of each component. Default: none.
+        exchange
+            Exchange rates between pools [1/s], `(pools, pools)` or `(pools, pools, z, y, x)` for maps
+            `(pools, z, y, x)`: ``exchange[p, q]`` from pool ``q`` to pool ``p``, the diagonal a loss rate.
+            Longitudinal magnetization exchanges; transverse magnetization is only lost to pools of
+            another chemical shift. Default: none.
 
         Returns
         -------
             k-space data `(other, coils, k2, k1, k0)` of the imaging acquisitions, readout lines sorted by their
             labels as in `mr2.data.KData` (see `kdata` for other acquisitions).
         """
-        return super().__call__(m0, t1, t2, t2dash, adc, b0, relative_b1)
+        return super().__call__(m0, t1, t2, t2dash, adc, b0, relative_b1, initial, chemical_shift, exchange)
 
     def forward(
         self,
@@ -279,13 +322,18 @@ class PDGSignalModel(
         adc: torch.Tensor | None = None,
         b0: torch.Tensor | None = None,
         relative_b1: torch.Tensor | None = None,
+        initial: torch.Tensor | None = None,
+        chemical_shift: torch.Tensor | None = None,
+        exchange: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor]:
         """Apply forward of PDGSignalModel.
 
         .. note::
             Prefer calling the instance of the PDGSignalModel as ``operator(x)`` over directly calling this method.
         """
-        data, _, _ = self._simulate(_pack_maps(m0, t1, t2, t2dash, adc, b0, relative_b1))
+        data, _, _ = self._simulate(
+            _pack_maps(m0, t1, t2, t2dash, adc, b0, relative_b1, initial, chemical_shift, exchange)
+        )
         return (data,)
 
     def kdata(
@@ -297,13 +345,16 @@ class PDGSignalModel(
         adc: torch.Tensor | None = None,
         b0: torch.Tensor | None = None,
         relative_b1: torch.Tensor | None = None,
+        initial: torch.Tensor | None = None,
+        chemical_shift: torch.Tensor | None = None,
+        exchange: torch.Tensor | None = None,
         acquisition_filter_criterion: AcquisitionFilter | None = is_image_acquisition,
     ) -> KData:
         """Simulate k-space data with header and trajectory.
 
         Parameters
         ----------
-        m0, t1, t2, t2dash, adc, b0, relative_b1
+        m0, t1, t2, t2dash, adc, b0, relative_b1, initial, chemical_shift, exchange
             Parameter maps, see `__call__`.
         acquisition_filter_criterion
             Function of an ``ismrmrd.Acquisition`` which returns True if the acquisition should be included,
@@ -316,14 +367,24 @@ class PDGSignalModel(
             The data as `mr2.data.KData`, with the nominal trajectory of the current sequence. The encoding
             and reconstruction FOV are the encoding FOV, and both matrices are the k-space coverage of the
             trajectory (see `mr1.seq.layout.encoding_matrix`); the ``ReconMatrix`` definition is not used.
+            The header also holds, for every acquisition, the start of its ADC from the start of the sequence
+            (``acq_info.acquisition_time_stamp`` [s]) and its dwell time (``acq_info.sample_time_us``), and
+            the ``TE``, ``TR``, ``TI`` and ``Name`` definitions of the sequence as ``te``, ``tr``, ``ti`` and
+            ``protocol_name``.
         """
-        maps = _pack_maps(m0, t1, t2, t2dash, adc, b0, relative_b1)
+        maps = _pack_maps(m0, t1, t2, t2dash, adc, b0, relative_b1, initial, chemical_shift, exchange)
         data, events, layout = self._simulate(maps, acquisition_filter_criterion)
         # nominal: metadata for reconstruction, without gradients to the sequence
         k = events.kspace().detach()[events.adc.to(events.device), :3]
         trajectory = layout.as_trajectory(k).to(device=data.device, dtype=data.real.dtype)
         header = copy.deepcopy(layout.header).to(data.device)
         header.encoding_matrix = header.recon_matrix = encoding_matrix(trajectory)
+        definitions = self.sequence.definitions
+        for name in ('te', 'tr', 'ti'):
+            if (value := definitions.get(name.upper())) is not None:
+                setattr(header, name, torch.as_tensor(value, dtype=torch.float64).reshape(-1).tolist())
+        if (protocol_name := definitions.get('Name')) is not None:
+            header.protocol_name = str(protocol_name)
         return KData(header, data, trajectory)
 
     def _simulate(
@@ -341,8 +402,10 @@ class PDGSignalModel(
             plan = self._build_plan(maps, events)
         assert plan is not None  # mypy
         encoding_fov = self.fov if self.sequence.fov is None else self.sequence.fov
-        layout = ReadoutLayout(events.acquisitions, events.labels, encoding_fov, acquisition_filter_criterion)
-        voxels = make_voxels(maps, self.fov, self.csm, self.voxel_shape, self.m0_threshold)
+        layout = ReadoutLayout(
+            events.acquisitions, events.labels, encoding_fov, acquisition_filter_criterion, events.acq_info
+        )
+        voxels = make_voxels(maps, self.fov, self.csm, self.voxel_shape, self.m0_threshold, self.slice_samples)
         return layout.reshape(execute(plan, events, voxels, pulses=self.pulses)), events, layout
 
 
@@ -370,5 +433,4 @@ def simulate(
         The simulated `mr2.data.KData`.
     """
     model = PDGSignalModel(sequence, csm, phantom.fov, phantom.voxel_shape, **options)
-    maps = (phantom.m0, phantom.t1, phantom.t2, phantom.t2dash, phantom.adc, phantom.b0, phantom.relative_b1)
-    return model.kdata(*maps)
+    return model.kdata(**phantom.maps())  # ty: ignore[invalid-argument-type]

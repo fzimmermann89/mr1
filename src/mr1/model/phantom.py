@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from collections.abc import Callable, Mapping
 
@@ -12,10 +13,10 @@ from typing_extensions import Self
 
 from mr1.pdg.data import Voxels, VoxelShape
 
-MAP_NAMES = ('m0', 't1', 't2', 't2dash', 'adc', 'b0', 'relative_b1')
+MAP_NAMES = ('m0', 't1', 't2', 't2dash', 'adc', 'b0', 'relative_b1', 'initial', 'chemical_shift', 'exchange')
 """Parameter maps of the simulation, in the order of `mr1.PDGSignalModel.forward`."""
 
-MAP_DEFAULTS = {'t2dash': float('inf'), 'adc': 0.0, 'b0': 0.0, 'relative_b1': 1.0}
+MAP_DEFAULTS = {'t2dash': float('inf'), 'adc': 0.0, 'b0': 0.0, 'relative_b1': 1.0, 'chemical_shift': 0.0}
 """Values of the optional parameter maps when they are not given."""
 
 
@@ -23,6 +24,11 @@ def grid_shape(*maps: torch.Tensor | None) -> torch.Size:
     """Broadcast shape of parameter maps, padded to at least `(z, y, x)`."""
     shape = torch.broadcast_shapes(*(m.shape for m in maps if m is not None))
     return torch.Size((1,) * (3 - len(shape))) + shape
+
+
+def maps_shape(maps: Mapping[str, torch.Tensor | None]) -> torch.Size:
+    """Shape `(*tissues, z, y, x)` of parameter maps by name; the exchange rates have other dimensions."""
+    return grid_shape(*(value for name, value in maps.items() if name != 'exchange'))
 
 
 def simulation_dtype(*maps: torch.Tensor | None) -> torch.dtype:
@@ -46,15 +52,17 @@ def make_voxels(
     csm: CsmData | torch.Tensor | None = None,
     voxel_shape: VoxelShape = 'sinc',
     m0_threshold: float | None = 1e-6,
+    slice_samples: int = 1,
 ) -> Voxels:
     """Flatten parameter maps on a voxel grid into the voxels to simulate.
 
     Parameters
     ----------
     maps
-        ``m0``, ``t1``, ``t2`` and optionally ``t2dash``, ``adc``, ``b0`` and
-        ``relative_b1`` (see `SimPhantom`), broadcastable to
-        `(*tissues, z, y, x)`. Tissue components (leading dimensions) of a
+        ``m0``, ``t1``, ``t2`` and optionally ``t2dash``, ``adc``, ``b0``,
+        ``relative_b1``, ``initial`` and ``chemical_shift`` (see `SimPhantom`),
+        broadcastable to `(*tissues, z, y, x)`, and optionally ``exchange``
+        `(pools, pools)` or `(pools, pools, z, y, x)`. Tissue components (leading dimensions) of a
         voxel add up. Their precision sets that of the simulation, see `simulation_dtype`.
     fov
         Field of view [m]; the voxel size is ``fov / (z, y, x)``.
@@ -64,29 +72,51 @@ def make_voxels(
     voxel_shape
         Intra-voxel dephasing model, see `mr1.pdg.data.Voxels.dephasing`.
     m0_threshold
-        Drop tissue voxels with ``|m0|`` at or below this value. ``None`` keeps all voxels
+        Drop tissue voxels with ``|m0|`` (and ``|initial|``) at or below this value; with exchange, drop
+        the voxels in which this holds for all pools. ``None`` keeps all voxels
         (needed when optimizing ``m0`` from zero, since masked voxels receive zero gradient).
+    slice_samples
+        Simulate every voxel at this many positions along z, spread evenly over its thickness ``fov.z / z``,
+        each with an equal share of its magnetization. Resolves the profile of slice-selective pulses
+        within a voxel.
 
     Returns
     -------
         The voxels.
     """
-    shape = grid_shape(*maps.values())
+    if slice_samples < 1:
+        raise ValueError('slice_samples must be at least 1')
+    shape = maps_shape(maps)
     device = maps['m0'].device  # ty: ignore[missing-union-attribute]
     dtype = simulation_dtype(*maps.values())
+    exchange, initial = maps.get('exchange'), maps.get('initial')
+    absolute = exchange is not None or initial is not None
+    if absolute and any(value is not None and value.is_complex() for value in (maps['m0'], initial)):
+        raise ValueError('m0 and initial must be real with an initial magnetization or exchange')
     flat = {}
-    for name in MAP_NAMES:
+    for name in MAP_NAMES[:-1]:
         value = maps.get(name)
+        if value is None and name == 'initial':
+            value = maps['m0']
         target = dtype.to_complex() if (value is not None and value.is_complex()) or name == 'relative_b1' else dtype
         if value is None:
             value = torch.full((), MAP_DEFAULTS[name], device=device, dtype=target)
         else:
             value = value.to(device=device, dtype=target)
-        flat[name] = value.expand(shape).reshape(-1)
-    spatial, tissues = shape[-3:], math.prod(shape[:-3])
+        flat[name] = value.expand(shape).repeat_interleave(slice_samples, -3).reshape(-1)
+    grid, tissues = shape[-3:], math.prod(shape[:-3])
+    spatial = (grid[0] * slice_samples, *grid[1:])  # as simulated
+    if exchange is not None:
+        if exchange.ndim not in (2, 5) or len(shape) != 4 or exchange.shape[:2] != (tissues, tissues):
+            raise ValueError('Exchange needs maps (pools, z, y, x) and rates (pools, pools) or (pools, pools, z, y, x)')
+        rates = exchange if exchange.ndim == 5 else exchange[..., None, None, None]
+        rates = rates.to(device, dtype).expand(tissues, tissues, *grid).repeat_interleave(slice_samples, 2)
+        exchange = rates.reshape(tissues, tissues, -1)
     axes = [
-        (torch.arange(n, device=device, dtype=dtype) - n // 2) * (f / n) for n, f in zip(spatial, fov.zyx, strict=True)
+        (torch.arange(n, device=device, dtype=dtype) - n // 2) * (f / n) for n, f in zip(grid, fov.zyx, strict=True)
     ]
+    within = (torch.arange(slice_samples, device=device, dtype=dtype) - (slice_samples - 1) / 2) / slice_samples
+    axes[0] = (axes[0][:, None] + within * (fov.z / grid[0])).reshape(-1)
     pos = torch.stack(torch.meshgrid(*axes, indexing='ij'), dim=-1).reshape(1, -1, 3).expand(tissues, -1, -1)
     pos = pos.reshape(-1, 3)
     component = torch.arange(tissues, device=device).repeat_interleave(math.prod(spatial)) if tissues > 1 else None
@@ -99,36 +129,71 @@ def make_voxels(
         coil_data = coil_data.reshape(-1, *coil_data.shape[-4:])
         if coil_data.shape[0] != 1:
             raise ValueError('Coil sensitivities with other dimensions are not supported')
-        coil = coil_data[0].broadcast_to((coil_data.shape[1], *spatial)).reshape(coil_data.shape[1], -1)
+        coil = coil_data[0].broadcast_to((coil_data.shape[1], *grid)).repeat_interleave(slice_samples, 1)
+        coil = coil.reshape(coil_data.shape[1], -1)
     coil = coil.to(device=device, dtype=dtype.to_complex()).repeat(1, tissues)
+    # Magnetization of a voxel: a pool without any can still receive it by exchange.
+    magnetization = torch.maximum(flat['m0'].detach().abs(), flat['initial'].detach().abs())
+    if exchange is not None:
+        magnetization = magnetization.unflatten(0, (tissues, -1)).amax(0).repeat(tissues)
     if m0_threshold is not None:
-        keep = (flat['m0'].abs() > m0_threshold).nonzero().flatten()
+        keep = (magnetization > m0_threshold).nonzero().flatten()
         flat = {name: value.index_select(0, keep) for name, value in flat.items()}
         pos = pos.index_select(0, keep)
         coil = coil.index_select(1, keep)
+        magnetization = magnetization.index_select(0, keep)
         if component is not None:
             component = component.index_select(0, keep)
+        if exchange is not None:  # the same spatial voxels of every pool
+            exchange = exchange.index_select(2, keep[: len(keep) // tissues])
     matrix = torch.tensor(tuple(spatial), dtype=dtype, device=device)
     fov_zyx = torch.tensor(fov.zyx, dtype=dtype, device=device)
     times = torch.stack(torch.broadcast_tensors(flat['t1'], flat['t2'], flat['t2dash']))
-    if bool(((times.detach() <= 0) & (flat['m0'].detach() != 0)).any()):
+    if bool(((times.detach() <= 0) & (magnetization != 0)).any()):
         raise ValueError("T1, T2 and T2' must be positive in voxels with m0")
     # Voxels without m0 may hold zeros (e.g. air): they get zero rates instead of infinities.
     r1, r2, r2dash = torch.where(times > 0, 1 / torch.where(times > 0, times, 1), 0)
+    pools: dict[str, torch.Tensor | None] = {}
+    if absolute:  # absolute magnetization: the unit is 1, and m0 the magnetization at equilibrium
+        pools = {'initial': flat['initial'], 'equilibrium': flat['m0'], 'exchange': exchange}
+    if maps.get('chemical_shift') is not None:
+        pools['shift'] = flat['chemical_shift']
     return Voxels(
-        m0=flat['m0'],
+        # the positions within a voxel share its magnetization
+        m0=(torch.ones_like(flat['m0']) if absolute else flat['m0']) / slice_samples,
         r1=r1,
         r2=r2,
         r2dash=r2dash,
         d=flat['adc'],
         b0=flat['b0'],
-        b1=flat['relative_b1'],
+        b1=flat['relative_b1'].conj(),  # the engine's sense of rotation, see `mr1.pdg.lowering`
         pos=pos,
         coil=coil,
         nyquist=matrix / (2 * fov_zyx),
         voxel_shape=voxel_shape,
         component=component,
+        **pools,
     )
+
+
+@dataclasses.dataclass(frozen=True)
+class Pool:
+    """One pool of a voxel for `SimPhantom.from_pools`, e.g. a metabolite. SI units; maps `(z, y, x)` or scalars."""
+
+    t1: torch.Tensor | float
+    """Longitudinal relaxation time [s]."""
+    t2: torch.Tensor | float
+    """Transverse relaxation time [s]."""
+    initial: torch.Tensor | float = 0.0
+    """Longitudinal magnetization at the first pulse, e.g. the hyperpolarized magnetization."""
+    m0: torch.Tensor | float = 0.0
+    """Magnetization at thermal equilibrium; negligible for hyperpolarized pools."""
+    chemical_shift: torch.Tensor | float = 0.0
+    """Chemical shift [Hz]."""
+    t2dash: torch.Tensor | float = float('inf')
+    """Reversible dephasing time T2' [s]."""
+    adc: torch.Tensor | float = 0.0
+    """Apparent diffusion coefficient [m²/s]."""
 
 
 class SimPhantom(Dataclass):
@@ -155,8 +220,67 @@ class SimPhantom(Dataclass):
     """Off-resonance [Hz]. None: on resonance."""
     relative_b1: torch.Tensor | None = None
     """Relative transmit field, real or complex (its phase adds to the pulse phase). None: 1."""
+    initial: torch.Tensor | None = None
+    """Longitudinal magnetization at the first pulse, real. None: `m0`, a relaxed phantom.
+    For hyperpolarized components, this is their magnetization and `m0` is negligible."""
+    chemical_shift: torch.Tensor | None = None
+    """Chemical shift [Hz] of each component: an off-resonance that, unlike `b0`, stays with the pool
+    when magnetization exchanges. None: no shift."""
+    exchange: torch.Tensor | None = None
+    """Exchange rates between pools [1/s], `(pools, pools, z, y, x)` for maps `(pools, z, y, x)`:
+    ``exchange[p, q]`` is the rate from pool ``q`` to pool ``p``, the diagonal a loss rate (e.g. washout).
+    `m0` and `initial` are then real. None: no exchange."""
     voxel_shape: VoxelShape = 'sinc'
     """Intra-voxel dephasing model, see `mr1.pdg.data.Voxels.dephasing`."""
+
+    @classmethod
+    def from_pools(
+        cls,
+        pools: Mapping[str, Pool],
+        fov: SpatialDimension[float],
+        exchange: Mapping[tuple[str, str], torch.Tensor | float] | None = None,
+        **kwargs: torch.Tensor | str,
+    ) -> Self:
+        """Create a phantom of named pools, e.g. the metabolites of a hyperpolarized experiment.
+
+        Each pool has its chemical shift, starts at its ``initial`` magnetization and relaxes towards its
+        ``m0``; the exchange moves longitudinal magnetization between the pools of a voxel.
+
+        Parameters
+        ----------
+        pools
+            The pools by name; their order is that of the leading dimension of the maps.
+        fov
+            Field of view [m].
+        exchange
+            Rates [1/s] by ``(source, target)`` names, scalars or maps `(z, y, x)`;
+            ``(name, name)`` is the loss rate of a pool.
+        kwargs
+            Further fields, e.g. ``b0`` or ``relative_b1`` maps `(z, y, x)`.
+        """
+        names = list(pools)
+
+        def stacked(name: str) -> torch.Tensor:
+            values = [torch.as_tensor(getattr(pool, name), dtype=torch.get_default_dtype()) for pool in pools.values()]
+            values = [value[(None,) * (3 - value.ndim)] for value in values]
+            device = next((value.device for value in values if value.numel() > 1), values[0].device)
+            return torch.stack(torch.broadcast_tensors(*(value.to(device) for value in values)))
+
+        maps: dict[str, torch.Tensor | None] = {f.name: stacked(f.name) for f in dataclasses.fields(Pool)}
+        initial = stacked('initial')
+        if not any(bool(torch.as_tensor(pool.chemical_shift).any()) for pool in pools.values()):
+            maps['chemical_shift'] = None
+        rates = None
+        if exchange:
+            entries = {
+                (names.index(target), names.index(source)): torch.as_tensor(rate, dtype=torch.get_default_dtype())
+                for (source, target), rate in exchange.items()
+            }
+            shape = torch.broadcast_shapes(initial.shape[1:], *(rate.shape for rate in entries.values()))
+            rates = torch.zeros((len(names), len(names), *shape), device=initial.device)
+            for index, rate in entries.items():
+                rates[index] = rate.to(rates.device)
+        return cls(fov=fov, exchange=rates, **maps, **kwargs)  # ty: ignore[invalid-argument-type]
 
     @classmethod
     def from_brainweb(
@@ -216,7 +340,7 @@ class SimPhantom(Dataclass):
     @property
     def matrix(self) -> SpatialDimension[int]:
         """Voxel grid size (z, y, x)."""
-        z, y, x = grid_shape(*self.maps().values())[-3:]
+        z, y, x = maps_shape(self.maps())[-3:]
         return SpatialDimension(z, y, x)
 
     def maps(self) -> dict[str, torch.Tensor | None]:

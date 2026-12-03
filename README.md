@@ -109,6 +109,52 @@ seq.snap(pp.Opts()).write('optimized.seq')
 The library sequences take their times, such as `te` and `tr`, as tensors, e.g.
 `radial_flash(tr=torch.tensor(8e-3, requires_grad=True))`. They need a system with rasters, and round straight-through.
 
+## Slice profiles
+
+A voxel is simulated at its center, so a 2D map sees every slice-selective pulse as at the slice center. With
+`slice_samples`, every voxel is simulated at several positions along z, spread over its thickness `fov.z / z`,
+which resolves the slice profile of every pulse. The slab should extend beyond the slice:
+
+```python
+model = mr1.PDGSignalModel(seq, fov=SpatialDimension(3 * thickness, fov, fov), slice_samples=32)
+```
+
+`model.kdata(...)` and `mr1.simulate` return mr2 `KData` whose header holds the start of every readout
+(`header.acq_info.acquisition_time_stamp`, from the start of the sequence [s]) and its dwell time
+(`header.acq_info.sample_time_us`).
+
+## Pools: chemical shift, exchange and hyperpolarization
+
+The tissue components of a voxel can be pools, e.g. the metabolites of a hyperpolarized 13C experiment. Each pool
+has its `chemical_shift`, starts at its `initial` magnetization and relaxes towards its `m0`; `exchange` moves
+longitudinal magnetization between the pools of a voxel:
+
+```python
+phantom = mr1.SimPhantom.from_pools(
+    {
+        'pyruvate': mr1.Pool(initial=body, t1=30.0, t2=0.6),  # hyperpolarized: m0 is negligible
+        'lactate': mr1.Pool(t1=25.0, t2=0.6, chemical_shift=392.0),
+    },
+    fov=fov,
+    exchange={('pyruvate', 'lactate'): conversion},  # rate [1/s], a scalar or a map
+)
+kdata = mr1.simulate(sequence, phantom)
+```
+
+Every pulse rotates every pool by the rotation of its RF and gradient shape at the off-resonance of the pool, so
+spectrally selective pulses act as they are played. Transverse magnetization does not transfer between pools: a
+pool loses it at the rate to pools of another chemical shift (slow exchange). Relaxation and exchange during the
+pulses are neglected unless the pulses are split (`max_pulse_segment`).
+
+## Conventions
+
+RF and ADC events mean what Pulseq defines: a pulse is `signal · exp(i (phase offset + 2π f t))` with `t` from the
+start of its shape (a phase ramp of the shape is a frequency offset), and the receiver demodulates with
+`exp(−i (phase offset + 2π f t))` with `t` from the start of the ADC. Pulseq's spins, like raw scanner data, precess
+as `exp(+2πi (f t + k·r))`. The simulation returns the conjugate, `exp(−2πi (f t + k·r))`: k-space as
+`mr2.data.KData` holds it (mr2 conjugates scanner data when reading them). A constant receiver phase of π/2 makes a
+pulse about x give a real, positive signal. The phase of `relative_b1` adds to the pulse phase.
+
 ## Documentation
 
 - [docs/migrating_from_pypulseq.md](docs/migrating_from_pypulseq.md): how `mr1.seq` differs from pypulseq,
