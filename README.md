@@ -109,6 +109,29 @@ seq.snap(pp.Opts()).write('optimized.seq')
 The library sequences take their times, such as `te` and `tr`, as tensors, e.g.
 `radial_flash(tr=torch.tensor(8e-3, requires_grad=True))`. They need a system with rasters, and round straight-through.
 
+## Pools: chemical shift, exchange and hyperpolarization
+
+The tissue components of a voxel can be pools, e.g. the metabolites of a hyperpolarized 13C experiment. Each pool
+has its `chemical_shift`, starts at its `initial` magnetization and relaxes towards its `m0`; `exchange` moves
+longitudinal magnetization between the pools of a voxel:
+
+```python
+phantom = mr1.SimPhantom.from_pools(
+    {
+        'pyruvate': mr1.Pool(initial=body, t1=30.0, t2=0.6),  # hyperpolarized: m0 is negligible
+        'lactate': mr1.Pool(t1=25.0, t2=0.6, chemical_shift=392.0),
+    },
+    fov=fov,
+    exchange={('pyruvate', 'lactate'): conversion},  # rate [1/s], a scalar or a map
+)
+kdata = mr1.simulate(sequence, phantom)
+```
+
+Every pulse rotates every pool by the rotation of its RF and gradient shape at the off-resonance of the pool, so
+spectrally selective pulses act as they are played. Transverse magnetization does not transfer between pools: a
+pool loses it at the rate to pools of another chemical shift (slow exchange). Relaxation and exchange during the
+pulses are neglected unless the pulses are split (`max_pulse_segment`).
+
 ## Conventions
 
 RF and ADC events mean what Pulseq defines: a pulse is `signal · exp(i (phase offset + 2π f t))` with `t` from the

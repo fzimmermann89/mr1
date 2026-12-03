@@ -201,10 +201,10 @@ def test_readout_matches_reference(device: str, coils: int, moving: bool, monkey
     pairs, samples = len(plan.pair_row), len(plan.adc_event)
     leaves = [
         rng.complex64_tensor((plan.measured_count, voxel_count)),
-        rng.float32_tensor((pairs, 4)),
+        rng.float32_tensor((pairs, 5)),
         rng.float32_tensor((pairs, 3)),
         rng.float32_tensor((pairs,)),
-        rng.float32_tensor((4, voxel_count)),
+        rng.float32_tensor((5, voxel_count)),
         rng.float32_tensor((3, voxel_count)),
         rng.complex64_tensor((voxel_count, coils)),
         *([rng.float32_tensor((samples, voxel_count))] if moving else []),

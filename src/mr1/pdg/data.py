@@ -25,7 +25,7 @@ class Voxels:
     """
 
     m0: torch.Tensor
-    """Equilibrium magnetization (real or complex)."""
+    """Equilibrium magnetization (real or complex): the unit of the magnetization of the voxel."""
     r1: torch.Tensor
     """Longitudinal relaxation rate [1/s]."""
     r2: torch.Tensor
@@ -37,7 +37,8 @@ class Voxels:
     b0: torch.Tensor
     """Off-resonance [Hz]."""
     b1: torch.Tensor
-    """Relative (complex) transmit field."""
+    """Relative (complex) transmit field, in the engine's sense of rotation: the conjugate of a field whose
+    phase adds to Pulseq's pulse phase (see `mr1.pdg.lowering`)."""
     pos: torch.Tensor
     """Position [m], `(voxels, 3)`."""
     coil: torch.Tensor
@@ -48,6 +49,31 @@ class Voxels:
     """Intra-voxel dephasing model."""
     component: torch.Tensor | None = None
     """Tissue component index `(voxels,)` when maps have multiple leading tissue components, else None."""
+    shift: torch.Tensor | None = None
+    """Chemical shift [Hz]: an off-resonance that, unlike `b0`, belongs to the pool, so magnetization that
+    exchanges to another pool continues with the shift of that pool. None: no shift."""
+    initial: torch.Tensor | None = None
+    """Longitudinal magnetization at the first pulse, relative to `m0` (real). None: 1, relaxed."""
+    equilibrium: torch.Tensor | None = None
+    """Longitudinal magnetization at thermal equilibrium, relative to `m0` (real). None: 1.
+    With `m0` as the unit of the magnetization, hyperpolarized voxels have ``initial = 1`` and ``equilibrium = 0``."""
+    exchange: torch.Tensor | None = None
+    """Exchange rates between pools [1/s], `(pools, pools, spatial voxels)`: ``exchange[p, q]`` is the rate from
+    pool ``q`` to pool ``p``, the diagonal a loss rate of each pool (e.g. washout). The voxels are then ordered
+    `(pools, spatial voxels)` and all pools of a spatial voxel share the unit `m0`. None: independent voxels."""
+
+    def __post_init__(self) -> None:
+        """Check the layout of the pools."""
+        if self.exchange is not None:
+            pools = self.exchange.shape[0]
+            if (
+                self.exchange.ndim != 3
+                or self.exchange.shape[1] != pools
+                or pools * self.exchange.shape[2] != len(self)
+            ):
+                raise ValueError(
+                    'exchange needs shape (pools, pools, spatial voxels), for voxels (pools, spatial voxels)'
+                )
 
     @property
     def device(self) -> torch.device:
@@ -57,6 +83,11 @@ class Voxels:
     def __len__(self) -> int:
         """Return the number of voxels."""
         return self.pos.shape[0]
+
+    @property
+    def off_resonance(self) -> torch.Tensor:
+        """Off-resonance during the pulses [Hz]: B0 and the chemical shift."""
+        return self.b0 if self.shift is None else self.b0 + self.shift
 
     def dephasing(self, k: torch.Tensor) -> torch.Tensor:
         """Attenuation of a voxel's signal at k-space positions ``k`` `(..., 3)` [cycles/m].

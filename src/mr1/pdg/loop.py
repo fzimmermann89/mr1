@@ -5,6 +5,11 @@ A layer keeps the values right after its pulse. The next pulse reads them relaxe
 repetition: ``u = x · exp(-exponents · rates)``, plus the T1 regrowth for ``Z(0, 0)``, the first
 state of every layer. Only these values are stored for the backward pass, which runs the
 transposed loop (`Loop`). On CUDA both loops are captured once as CUDA graphs and replayed (`CudaLoop`).
+
+With exchange between pools, the voxels are ordered `(pools, spatial voxels)` and the longitudinal
+states of a layer, its first rows, are first multiplied by the propagator of the repetition, a matrix
+`(pools, pools)` for every spatial voxel (`exchanged`). This runs outside the compiled kernels and
+without CUDA graphs.
 """
 
 from __future__ import annotations
@@ -51,6 +56,26 @@ def relaxed(
     decay = torch.exp(-(exponents @ rates))
     first = (torch.arange(x_re.shape[0], device=x_re.device) == 0).to(x_re.dtype)[:, None]
     return x_re * decay + first * regrowth, x_im * decay, decay
+
+
+def exchanged(x: torch.Tensor, propagator: torch.Tensor, rows: int, transpose: bool = False) -> torch.Tensor:
+    """Apply the exchange between pools to the first ``rows`` rows of a layer, its longitudinal states.
+
+    Parameters
+    ----------
+    x
+        Values of the layer, `(states, voxels)` with the voxels ordered `(pools, spatial voxels)`.
+    propagator
+        Propagator of the longitudinal magnetization, `(pools, pools, spatial voxels)`.
+    rows
+        Number of longitudinal states of the layer.
+    transpose
+        Apply the transposed propagator, for the adjoint.
+    """
+    pools = propagator.shape[0]
+    longitudinal = x[:rows].unflatten(1, (pools, -1))
+    mixed = torch.einsum('qps,nqs->nps' if transpose else 'pqs,nqs->nps', propagator, longitudinal)
+    return torch.cat((mixed.flatten(1), x[rows:]))
 
 
 def add_rows(index: torch.Tensor, values: torch.Tensor, rows: int) -> torch.Tensor:
@@ -148,6 +173,8 @@ def forward(
     exponents: torch.Tensor,
     rates: torch.Tensor,
     regrowth: torch.Tensor,
+    exchange: torch.Tensor | None = None,
+    exchange_index: tuple[int, ...] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run the loop over repetitions.
 
@@ -165,6 +192,10 @@ def forward(
         D, R1 and R2 of the voxels, `(3, voxels)`.
     regrowth
         T1 regrowth of ``Z(0, 0)`` in the repetition before every pulse, `(repetitions, voxels)`.
+    exchange
+        Propagators of the exchange between pools, `(propagators, pools, pools, spatial voxels)`, or None.
+    exchange_index
+        Propagator of the repetition before every pulse; negative: none.
 
     Returns
     -------
@@ -181,6 +212,9 @@ def forward(
     for r in range(len(plan.event_counts)):
         rows = slice(starts[r + 1], starts[r + 2])
         edges = slice(plan.edge_starts[r + 1], plan.edge_starts[r + 2])
+        if exchange is not None and exchange_index is not None and exchange_index[r] >= 0:
+            x_re = exchanged(x_re, exchange[exchange_index[r]], longitudinal[r])
+            x_im = exchanged(x_im, exchange[exchange_index[r]], longitudinal[r])
         x_re, x_im = mix(
             x_re,
             x_im,
@@ -213,7 +247,9 @@ def backward(
     exponents: torch.Tensor,
     rates: torch.Tensor,
     regrowth: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    exchange: torch.Tensor | None = None,
+    exchange_index: tuple[int, ...] | None = None,
+) -> tuple[torch.Tensor, ...]:
     """Run the adjoint of the loop over repetitions.
 
     Parameters
@@ -224,13 +260,13 @@ def backward(
         Values of all states from `forward`, `(states, voxels)`.
     seed_re, seed_im
         Gradient of the values of the measured states, `(measured states, voxels)`.
-    coefficient_re, coefficient_im, exponents, rates, regrowth
+    coefficient_re, coefficient_im, exponents, rates, regrowth, exchange, exchange_index
         As in `forward`.
 
     Returns
     -------
         The gradients of ``init_re``, ``init_im``, ``coefficient_re``, ``coefficient_im``, ``exponents``,
-        ``rates`` and ``regrowth`` of `forward`.
+        ``rates`` and ``regrowth`` of `forward`, and that of ``exchange`` if it is given.
     """
     starts, longitudinal, measured = plan.layer_starts, plan.longitudinal_counts, plan.measured_counts
     repetitions = len(plan.event_counts)
@@ -239,12 +275,20 @@ def backward(
     exponents_gradient = torch.zeros_like(exponents)
     rates_gradient = torch.zeros_like(rates)
     regrowth_gradient = torch.zeros_like(regrowth)
+    exchange_gradient = None if exchange is None else torch.zeros_like(exchange)
     adjoint_re = torch.zeros((starts[-1] - starts[-2], values_re.shape[1]), dtype=rates.dtype, device=rates.device)
     adjoint_im = torch.zeros_like(adjoint_re)
     for layer in range(repetitions, -1, -1):
         rows = slice(starts[layer], starts[layer + 1])
         if layer < repetitions:
             edges = slice(plan.edge_starts[layer + 1], plan.edge_starts[layer + 2])
+            x_re, x_im = values_re[rows], values_im[rows]
+            propagator = None
+            if exchange is not None and exchange_index is not None and exchange_index[layer] >= 0:
+                propagator = exchange[exchange_index[layer]]
+                before_re, before_im = x_re[: longitudinal[layer]], x_im[: longitudinal[layer]]
+                x_re = exchanged(x_re, propagator, longitudinal[layer])
+                x_im = exchanged(x_im, propagator, longitudinal[layer])
             (
                 adjoint_re,
                 adjoint_im,
@@ -253,8 +297,8 @@ def backward(
                 coefficient_re_gradient[layer],
                 coefficient_im_gradient[layer],
             ) = adjoint(
-                values_re[rows],
-                values_im[rows],
+                x_re,
+                x_im,
                 exponents[rows],
                 rates,
                 regrowth[layer],
@@ -268,6 +312,15 @@ def backward(
             )
             exponents_gradient[rows] = exponent_gradient @ rates.T
             rates_gradient += exponents[rows].T @ exponent_gradient
+            if propagator is not None and exchange_gradient is not None and exchange_index is not None:
+                pools = propagator.shape[0]
+                pulled_re = adjoint_re[: longitudinal[layer]].unflatten(1, (pools, -1))
+                pulled_im = adjoint_im[: longitudinal[layer]].unflatten(1, (pools, -1))
+                exchange_gradient[exchange_index[layer]] += torch.einsum(
+                    'nps,nqs->pqs', pulled_re, before_re.unflatten(1, (pools, -1))
+                ) + torch.einsum('nps,nqs->pqs', pulled_im, before_im.unflatten(1, (pools, -1)))
+                adjoint_re = exchanged(adjoint_re, propagator, longitudinal[layer], transpose=True)
+                adjoint_im = exchanged(adjoint_im, propagator, longitudinal[layer], transpose=True)
         if measured[layer]:
             read = slice(longitudinal[layer], longitudinal[layer] + measured[layer])
             seen = slice(plan.measured_starts[layer], plan.measured_starts[layer] + measured[layer])
@@ -281,6 +334,7 @@ def backward(
         exponents_gradient,
         rates_gradient,
         regrowth_gradient,
+        *(() if exchange_gradient is None else (exchange_gradient,)),
     )
 
 
@@ -393,6 +447,8 @@ class Loop(torch.autograd.Function):
         exponents: torch.Tensor,
         rates: torch.Tensor,
         regrowth: torch.Tensor,
+        exchange: torch.Tensor | None = None,
+        exchange_index: tuple[int, ...] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Get the values of the measured states right after their pulse, `(measured states, voxels)`.
 
@@ -406,28 +462,40 @@ class Loop(torch.autograd.Function):
             Initial value of ``Z(0, 0)``, `(voxels,)`.
         coefficient_re, coefficient_im
             RF coefficients of the six relations for every pulse, `(repetitions, 6, voxels)`.
-        exponents, rates, regrowth
+        exponents, rates, regrowth, exchange, exchange_index
             As in `forward`.
         """
+        if (exchange is None) != (exchange_index is None):
+            raise ValueError('exchange and exchange_index must be given together')
+        if exchange_index is not None and len(exchange_index) != len(plan.event_counts):
+            raise ValueError('exchange_index needs one entry per repetition')
         # The kernels must not see tensors that require gradients.
         inputs = tuple(x.detach() for x in (coefficient_re, coefficient_im, exponents, rates, regrowth))
+        propagators = None if exchange is None else exchange.detach()
+        initial = (initial_re.detach(), initial_im.detach())
         cuda_loop = None
-        if plan.device.type == 'cuda' and len(initial_re):  # without voxels there is nothing to capture
+        # Without voxels there is nothing to capture; the exchange runs without CUDA graphs.
+        if plan.device.type == 'cuda' and len(initial_re) and exchange is None:
             if plan.cuda_loop is None or (plan.cuda_loop.voxel_count, plan.cuda_loop.dtype) != (
                 len(initial_re),
                 rates.dtype,
             ):
                 plan.cuda_loop = CudaLoop(plan, len(initial_re), rates.dtype)
             cuda_loop = plan.cuda_loop
-        run = forward if cuda_loop is None else cuda_loop.forward
-        values_re, values_im, measured_re, measured_im = run(plan, initial_re.detach(), initial_im.detach(), *inputs)
-        ctx.saved = (plan, cuda_loop, values_re, values_im, inputs)
+        if cuda_loop is None:
+            result = forward(plan, *initial, *inputs, propagators, exchange_index)
+        else:
+            result = cuda_loop.forward(plan, *initial, *inputs)
+        values_re, values_im, measured_re, measured_im = result
+        ctx.saved = (plan, cuda_loop, values_re, values_im, inputs, propagators, exchange_index)
         return measured_re, measured_im
 
     @staticmethod
     @once_differentiable
     def backward(ctx: Any, seed_re: torch.Tensor, seed_im: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
         """Get the gradients of the arguments of `forward` from those of the measured values."""
-        plan, cuda_loop, values_re, values_im, inputs = ctx.saved
-        run = backward if cuda_loop is None else cuda_loop.backward
-        return (None, *run(plan, values_re, values_im, seed_re, seed_im, *inputs))
+        plan, cuda_loop, values_re, values_im, inputs, propagators, exchange_index = ctx.saved
+        if cuda_loop is not None:
+            return (None, *cuda_loop.backward(plan, values_re, values_im, seed_re, seed_im, *inputs), None, None)
+        gradients = backward(plan, values_re, values_im, seed_re, seed_im, *inputs, propagators, exchange_index)
+        return (None, *gradients[:7], gradients[7] if propagators is not None else None, None)
