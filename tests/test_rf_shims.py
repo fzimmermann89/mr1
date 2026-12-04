@@ -44,7 +44,9 @@ def shimmed(seq: Sequence, weights: list[list[complex]]) -> Sequence:
 def test_make_rf_shim_and_blocks() -> None:
     shim = ms.make_rf_shim([1, 1j])
     assert shim.weights.dtype == torch.complex128 and shim.channels == 2
-    assert ms.make_rf_shim(torch.tensor([0.5, 2.0])).weights.dtype == torch.complex128
+    assert ms.make_rf_shim(torch.tensor([0.5, 2.0])).weights.dtype == torch.float32  # a tensor stays as it is
+    with pytest.raises(TypeError, match='real or complex'):
+        ms.RFShim(torch.tensor([1, 2]))
     assert ms.make_rf_shim([1, 2]).weights.dtype == torch.complex128
     with pytest.raises(ValueError, match='channels'):
         ms.RFShim(torch.ones(2, 2, dtype=torch.complex128))
@@ -363,9 +365,9 @@ def test_voxels_accept_any_shim_tensor() -> None:
     voxels = make_voxels(maps(), flash(N).fov, None)  # type: ignore[arg-type]
     real = dataclasses.replace(voxels, b1=voxels.b1.real)
     shim = torch.tensor([[0.5 + 0.5j], [1.0]], dtype=torch.complex128)
-    torch.testing.assert_close(real.transmit_fields(shim.conj()), shim.conj().to(torch.complex64) * voxels.b1)
+    torch.testing.assert_close(real.transmit_fields(shim.conj())[0], shim.conj().to(torch.complex64) * voxels.b1)
     with_transmit = dataclasses.replace(voxels, transmit=torch.ones(2, len(voxels)))
-    torch.testing.assert_close(with_transmit.transmit_fields(None), 2 * voxels.b1[None])
+    torch.testing.assert_close(with_transmit.transmit_fields(None)[0], 2 * voxels.b1[None])
     with pytest.raises(ValueError, match='at least one channel'):
         dataclasses.replace(voxels, transmit=torch.ones(0, len(voxels)))
     with pytest.raises(ValueError, match='channels, z, y, x'):
@@ -381,3 +383,112 @@ def test_unshimmed_plans_are_unchanged() -> None:
         plan = build_plan(lower(shimmed(flash(N), weights)), tissues, voxels).graph
         assert expected.keys() == plan.keys()
         assert all((plan[name] == expected[name]).all() for name in expected)
+
+
+def two_coil_voxels(transmit: torch.Tensor) -> mr1.pdg.Voxels:
+    """Point voxels at the isocenter, homogeneous B1 and the given transmit fields `(channels, voxels)`."""
+    n = transmit.shape[1]
+    pos = torch.zeros(n, 3, dtype=torch.float64)
+    b1 = torch.ones(n, dtype=torch.complex128)
+    voxels = point_voxels(pos, torch.zeros(n, dtype=torch.float64), b1, 1.0, 0.1)
+    return dataclasses.replace(voxels, transmit=transmit.to(torch.complex128))
+
+
+def pruned_and_exact(seq: Sequence, voxels: mr1.pdg.Voxels) -> tuple[torch.Tensor, torch.Tensor]:
+    events = lower(seq)
+    tissues = [Tissue(1.0, 0.1)]
+    with torch.no_grad():
+        pruned = execute(build_plan(events, tissues, voxels), events, voxels)
+        exact = execute(build_plan(events, tissues, voxels, Pruning.none()), events, voxels)
+    return pruned, exact
+
+
+def hard_pulse_sequence(*pulses: tuple[float, list[complex]]) -> Sequence:
+    """Hard pulses with shims, each followed by a crusher, then a readout."""
+    crusher = ms.make_trapezoid('z', area=1e3, duration=1e-3)
+    blocks = []
+    for angle, weights in pulses:
+        blocks += [Block(rf=pulse(angle, 1e-4), rf_shim=ms.make_rf_shim(weights)), Block(gz=crusher)]
+    return Sequence([*blocks[:-1], Block(adc=ms.ADC(num_samples=4, dwell=1e-5))])
+
+
+def test_prepass_covers_overlapping_coils() -> None:
+    """An excitation by one coil and a refocusing by another: only where both reach is there an echo."""
+    transmit = torch.zeros(2, 12)
+    transmit[0, :5] = torch.tensor([1.4, 1.3, 1.2, 1.1, 1.0])
+    transmit[1, 4:] = torch.tensor([1.0, 0, 0, 1.1, 1.2, 1.3, 1.4, 1.5])
+    seq = hard_pulse_sequence((math.pi / 2, [1, 0]), (math.pi, [0, 1]))
+    pruned, exact = pruned_and_exact(seq, two_coil_voxels(transmit))
+    assert float(exact.abs().max()) > 0.5
+    assert relative_error(pruned, exact) < 1e-2
+
+
+def test_prepass_covers_relative_phases() -> None:
+    """Coils of the same magnitude: the relative phase decides whether echoes add up or cancel."""
+    n = 12
+    relative = torch.zeros(n)
+    relative[[0, n // 2, n - 1]] = math.pi
+    transmit = torch.stack((torch.ones(n, dtype=torch.complex128), torch.polar(torch.ones(n), relative)))
+    seq = hard_pulse_sequence((math.pi / 4, [1, 0]), (math.pi / 2, [0, 1]), (math.pi / 2, [0, 1]))
+    pruned, exact = pruned_and_exact(seq, two_coil_voxels(transmit))
+    assert relative_error(pruned, exact) < 1e-2
+
+
+def test_prepass_voxels_are_bounded() -> None:
+    """Many shims: the prepass still runs at a few voxels, and at one in a homogeneous phantom."""
+    weights = [[1, cmath.exp(0.1j * k)] for k in range(20)]
+    seq = hard_pulse_sequence(*((math.pi / 6, w) for w in weights))
+    tissues = [Tissue(1.0, 0.1)]
+    events = lower(seq)
+    voxels = two_coil_voxels(
+        torch.polar(torch.ones(2, 30), torch.linspace(0, 3, 30).expand(2, 30) * torch.tensor([[0.0], [1.0]]))
+    )
+    fields, shim_of = voxels.transmit_fields(events.rf_shims, events.rf_shim_index)
+    chosen = mr1.pdg.graph.shim_voxels(fields[sorted(set(shim_of))], voxels.m0)
+    assert 2 < len(chosen) <= mr1.pdg.graph.SHIM_VOXELS
+    homogeneous = two_coil_voxels(torch.ones(2, 30))
+    fields, shim_of = homogeneous.transmit_fields(events.rf_shims, events.rf_shim_index)
+    assert len(mr1.pdg.graph.shim_voxels(fields[sorted(set(shim_of))], homogeneous.m0)) == 1
+    assert build_plan(events, tissues, homogeneous).graph['measured_counts'].sum() > 0
+
+
+def test_no_shim_and_a_shim_of_ones_share_a_row() -> None:
+    seq = Sequence([Block(rf=pulse(0.3, 1e-4)), Block(rf=pulse(0.3, 1e-4), rf_shim=ms.make_rf_shim([1, 1]))])
+    events = lower(seq)
+    assert events.rf_shims is not None and len(events.rf_shims) == 1 and events.rf_shim_index == (0, 0)
+
+
+def test_ignored_shims_share_one_field() -> None:
+    voxels = make_voxels(maps(), flash(N).fov, None)  # type: ignore[arg-type]
+    events = lower(shimmed(flash(N), [[1, 1j], [0.5, -1]]))
+    with pytest.warns(UserWarning, match='ignored'):
+        fields, shim_of = voxels.transmit_fields(events.rf_shims, events.rf_shim_index)
+    assert len(fields) == 1 and shim_of == ()
+
+
+@pytest.mark.parametrize('pulses', ['shaped', 'instantaneous'])
+def test_gradients_of_several_shims(pulses: str) -> None:
+    """Different shims per pulse and segmented pulses, with real and complex weights."""
+    n = 4
+    first = torch.tensor([0.8 + 0.1j, 0.3 - 0.4j], dtype=torch.complex128, requires_grad=True)
+    second = torch.tensor([0.5, 0.9], dtype=torch.float64, requires_grad=True)
+    shims = [ms.make_rf_shim(first), ms.make_rf_shim(second)]
+    seq = flash(n)
+    rf_blocks = [k for k, b in enumerate(seq) if b.rf is not None]
+    seq.blocks = [
+        b if k not in rf_blocks else b.replace(rf_shim=shims[rf_blocks.index(k) % 2]) for k, b in enumerate(seq)
+    ]
+    assert seq.parameters() == [first, second]
+    m0 = torch.ones(1, n, n, dtype=torch.float64)
+    t1, t2 = torch.tensor(1.0, dtype=torch.float64), torch.tensor(0.1, dtype=torch.float64)
+    transmit = transmit_maps(n).to(torch.complex128)
+    voxels = make_voxels({'m0': m0, 't1': t1, 't2': t2}, seq.fov, None, 'point', None, transmit=transmit)
+    max_segment = None if pulses == 'instantaneous' else 2e-5
+    plan = build_plan(lower(seq, max_segment), [Tissue(1.0, 0.1)], voxels)
+
+    def signal(first: torch.Tensor, second: torch.Tensor) -> torch.Tensor:
+        shims[0].weights, shims[1].weights = first, second
+        events = lower(seq, max_segment)
+        return torch.view_as_real(execute(plan, events, voxels, pulses=pulses))  # type: ignore[arg-type]
+
+    assert torch.autograd.gradcheck(signal, (first, second), eps=1e-7, atol=1e-6, fast_mode=True)

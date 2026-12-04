@@ -563,7 +563,8 @@ def make_rf_shim(weights: torch.Tensor | SequenceType[complex]) -> RFShim:
     Parameters
     ----------
     weights
-        One complex weight per transmit channel, `(channels,)`; a tensor that requires gradients stays connected.
+        One complex weight per transmit channel, `(channels,)`; a real or complex tensor is used as it is, so
+        one that requires gradients stays a parameter of the sequence.
     """
     if not isinstance(weights, torch.Tensor):
         weights = torch.as_tensor(weights, dtype=torch.complex128)

@@ -698,9 +698,9 @@ class RFShim(Event):
     adds to its phase like `RF.phase_offset`."""
 
     def __post_init__(self) -> None:
-        """Check the shape, making real weights complex."""
-        if not self.weights.is_complex():
-            self.weights = self.weights.to(torch.complex128)
+        """Check the shape and dtype: real or complex weights, kept as they are so that a leaf stays a leaf."""
+        if not (self.weights.is_complex() or self.weights.is_floating_point()):
+            raise TypeError(f'RF shim weights need a real or complex dtype, got {self.weights.dtype}')
         if self.weights.ndim != 1 or len(self.weights) == 0:
             raise ValueError(f'RF shim weights need shape (channels,), got {tuple(self.weights.shape)}')
 

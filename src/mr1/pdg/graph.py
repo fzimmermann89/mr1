@@ -28,8 +28,13 @@ if TYPE_CHECKING:
     from mr1.pdg.loop import CudaLoop
 
 B1_QUANTILES = (0.0, 0.5, 1.0)
-"""The prepass runs at these quantiles of the |B1| distribution of the voxels, weighted by |m0|; with RF shims, at
-the voxels at these quantiles for each shim."""
+"""The prepass runs at these quantiles of the |B1| distribution of the voxels, weighted by |m0|."""
+
+SHIM_VOXELS = 8
+"""With RF shims that give the pulses different transmit fields, the prepass runs at up to this many voxels."""
+
+SHIM_TOLERANCE = 1e-3
+"""Fields closer than this, relative to the largest, count as the same in the choice of `SHIM_VOXELS`."""
 
 
 def b1_quantiles(magnitude: torch.Tensor, m0: torch.Tensor) -> torch.Tensor:
@@ -42,6 +47,29 @@ def b1_quantiles(magnitude: torch.Tensor, m0: torch.Tensor) -> torch.Tensor:
     weight = m0[voxel][order].cumsum(0)
     quantiles = torch.tensor(B1_QUANTILES, dtype=weight.dtype, device=weight.device) * weight[-1]
     return voxel[order[torch.searchsorted(weight, quantiles).clamp(max=len(weight) - 1)]]
+
+
+def shim_voxels(fields: torch.Tensor, m0: torch.Tensor) -> torch.Tensor:
+    """Get up to `SHIM_VOXELS` voxels whose transmit fields `(shims, voxels)` together cover those of all voxels.
+
+    Farthest-point sampling of the voxels with m0, from the strongest field, in the space of the fields of all
+    shims at once: the combinations matter, an excitation by one shim and a refocusing by another need a voxel
+    with both. Each voxel's fields are rotated so that the strongest is real: a phase common to all pulses does
+    not change the magnitude of any state.
+    """
+    voxel = (m0 > 0).nonzero().flatten()
+    field = fields[:, voxel].T
+    field = field * torch.sgn(field.gather(1, field.abs().argmax(1, keepdim=True))).conj()
+    norm = torch.linalg.vector_norm(field, dim=1)
+    chosen = [int(norm.argmax())]
+    distance = torch.linalg.vector_norm(field - field[chosen[0]], dim=1)
+    while len(chosen) < SHIM_VOXELS:
+        far = int(distance.argmax())
+        if not bool(distance[far] > SHIM_TOLERANCE * norm.max()):
+            break
+        chosen.append(far)
+        distance = torch.minimum(distance, torch.linalg.vector_norm(field - field[far], dim=1))
+    return voxel[torch.tensor(chosen, device=voxel.device)]
 
 
 def readout_pairs(
@@ -287,8 +315,9 @@ def build_plan(
         Voxels whose B1 distribution (quantiles weighted by ``|m0|``), Nyquist frequency, voxel shape
         and chemical shifts the prepass uses: with chemical shifts, every tissue gets one prepass per
         shift, with the flip angles that pool sees (`mr1.pdg.pulses.pool_pulses`). With RF shims that give
-        the pulses different transmit fields (`mr1.pdg.Voxels.transmit_fields`), the prepass runs at the voxels
-        at the B1 quantiles of every shim, each with the flip angle and phase that every pulse has there.
+        the pulses different transmit fields (`mr1.pdg.Voxels.transmit_fields`), the prepass runs at a few
+        voxels that cover the combinations of these fields (`shim_voxels`), each with the flip angle and phase
+        that every pulse has there.
         None: homogeneous B1 without RF shims, no intra-voxel dephasing, one pool.
     pruning
         Which states to keep.
@@ -314,14 +343,14 @@ def build_plan(
     if voxels is not None and bool(voxels.m0.detach().abs().sum() > 0):
         m0 = voxels.m0.detach().abs().double()
         with torch.no_grad():
-            fields = voxels.transmit_fields(seq.rf_shims)
-        used = sorted(set(seq.rf_shim_index)) if len(fields) > 1 else [0]
+            fields, shim_of = voxels.transmit_fields(seq.rf_shims, seq.rf_shim_index)
+        used = sorted(set(shim_of)) or [0]
         if len(used) == 1:
             magnitude = fields[used[0]].abs().double()
             b1 = sorted(set(magnitude[b1_quantiles(magnitude, m0)].tolist()))
         else:  # one pulse set per pool and voxel, with the field of every pulse at that voxel
-            voxel = torch.cat([b1_quantiles(fields[s].abs().double(), m0) for s in used]).unique()
-            field = fields[torch.as_tensor(seq.rf_shim_index, device=fields.device)][:, voxel].T.to(angle.device)
+            voxel = shim_voxels(fields[used].to(torch.complex128), m0)
+            field = fields[torch.as_tensor(shim_of, device=fields.device)][:, voxel].T.to(angle.device)
             angle = (angle[:, None] * field.abs().double()).flatten(0, 1)
             phase = (phase[:, None] + field.angle().double()).flatten(0, 1)
     phase = phase + math.pi * (angle < 0)

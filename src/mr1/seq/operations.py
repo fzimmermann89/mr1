@@ -250,7 +250,9 @@ def rotate(
     return [*bypass, *result]
 
 
-EventT = TypeVar('EventT', bound=RF | TrapezoidGradient | ArbitraryGradient | ADC | Delay | Label | Trigger | SoftDelay)
+EventT = TypeVar(
+    'EventT', bound=RF | TrapezoidGradient | ArbitraryGradient | ADC | Delay | Label | Trigger | SoftDelay | RFShim
+)
 
 
 def align(**alignments: EventT | list[EventT] | tuple[EventT, ...]) -> list[EventT]:

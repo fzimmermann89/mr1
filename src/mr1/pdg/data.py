@@ -107,37 +107,42 @@ class Voxels:
         """Off-resonance during the pulses [Hz]: B0 and the chemical shift."""
         return self.b0 if self.shift is None else self.b0 + self.shift
 
-    def transmit_fields(self, rf_shims: torch.Tensor | None) -> torch.Tensor:
-        """Get the relative transmit field that the pulses with each RF shim see, complex `(shims, voxels)`.
+    def transmit_fields(
+        self, rf_shims: torch.Tensor | None, rf_shim_index: tuple[int, ...] = ()
+    ) -> tuple[torch.Tensor, tuple[int, ...]]:
+        """Get the relative transmit fields that the pulses see, complex `(fields, voxels)`, and the field of each.
 
         Parameters
         ----------
         rf_shims
-            Transmit weights `(shims, channels)`, see `mr1.pdg.EventSequence.rf_shims`. None: one row, the
-            field of a pulse without a shim.
+            Transmit weights `(shims, channels)`, see `mr1.pdg.EventSequence.rf_shims`. None: the pulses have
+            no shims.
+        rf_shim_index
+            The shim of each pulse, see `mr1.pdg.EventSequence.rf_shim_index`.
 
         Returns
         -------
-            ``b1 · Σ_c rf_shims[:, c] · transmit[c]``. Without `transmit`, a single channel: one-channel weights
-            scale `b1`, weights of several channels are ignored with a warning.
+            ``b1 · Σ_c rf_shims[:, c] · transmit[c]`` per shim, and the row of each pulse: empty if every pulse
+            sees row 0. Without `transmit`, a single channel: one-channel weights scale `b1`, weights of several
+            channels are ignored with a warning.
         """
         b1 = self.b1.to(self.complex_dtype)
         if rf_shims is None:
-            return (b1 if self.transmit is None else b1 * self.transmit.to(self.complex_dtype).sum(0))[None]
+            return (b1 if self.transmit is None else b1 * self.transmit.to(self.complex_dtype).sum(0))[None], ()
         weights = rf_shims.to(self.device, self.complex_dtype)
         if self.transmit is None:
             if weights.shape[1] == 1:
-                return weights * b1
+                return weights * b1, rf_shim_index
             warn(
                 f'The RF shims of {weights.shape[1]} channels are ignored: '
                 'the voxels have no transmit field per channel'
             )
-            return b1.expand(len(weights), -1)
+            return b1[None], ()
         if self.transmit.shape[0] != weights.shape[1]:
             raise ValueError(
                 f'The RF shims have {weights.shape[1]} channels, the transmit field {self.transmit.shape[0]}'
             )
-        return (weights @ self.transmit.to(self.complex_dtype)) * b1
+        return (weights @ self.transmit.to(self.complex_dtype)) * b1, rf_shim_index
 
     def dephasing(self, k: torch.Tensor) -> torch.Tensor:
         """Attenuation of a voxel's signal at k-space positions ``k`` `(..., 3)` [cycles/m].

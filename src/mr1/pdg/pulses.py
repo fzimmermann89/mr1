@@ -81,8 +81,7 @@ def pulse_rotations(
     """
     dtype, complex_dtype = voxels.dtype, voxels.complex_dtype
     off_resonance = voxels.off_resonance
-    fields = voxels.transmit_fields(seq.rf_shims)
-    shim_of = seq.rf_shim_index if len(fields) > 1 else ()
+    fields, shim_of = voxels.transmit_fields(seq.rf_shims, seq.rf_shim_index)
     if pulses == 'instantaneous':
         b1 = fields[torch.as_tensor(shim_of, device=fields.device)] if shim_of else fields[0]
         w = torch.polar(seq.angle.double(), seq.phase.double()).to(complex_dtype)[:, None] * b1

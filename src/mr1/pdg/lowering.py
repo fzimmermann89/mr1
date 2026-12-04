@@ -630,7 +630,7 @@ def rf_shims(shims: list[RFShim | None], device: torch.device) -> tuple[torch.Te
     index = []
     for shim in shims:
         if shim is None:
-            key: Any = None
+            key: Any = (1 + 0j,) * channels[0]  # as a shim of 1 on every channel
             weights = torch.ones(channels[0], dtype=torch.complex128, device=device)
         else:
             weights = shim.weights
