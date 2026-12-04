@@ -22,6 +22,7 @@ dependencies = [
     "torch>=2.3.1",
     "torchvision",  # from the CUDA index together with torch; mr2 imports it
     "mrtwo",
+    "scipy>=1.10",  # linear programs for the spectral filters of mr1.seq.rf; mr2 needs it too
     "typing-extensions>=4.15",  # TypedDict(extra_items=...)
 ]
 

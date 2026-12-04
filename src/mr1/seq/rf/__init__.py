@@ -25,17 +25,27 @@ Design
   minimum or maximum phase (centered at their `isodelay`). The transforms are `slr_filter`,
   `b_to_a`, `ab_to_rotation` and `rotation_to_ab`.
 - `small_tip`: least squares in the small-tip approximation (`small_tip_matrix`).
+- `spsp`: spectral-spatial excitation, a flip angle per frequency band in a slice, on a flyback or
+  echo-planar gradient (as the toolbox of Kerr and Larson), as a `SpectralSpatialPulse`. Its parts:
+  `Band`, `alias_bands`, `spectral_filter` (minimum-, maximum- or linear-phase multiband filters),
+  `spectral_correction` and `verse`.
 """
 
 from mr1.seq.rf._profile import PulseProfile, profile
 from mr1.seq.rf._slice import SlicePulse, slice_select
 from mr1.seq.rf._slr import ab_to_rotation, b_to_a, firls, isodelay, rotation_to_ab, slr, slr_filter
 from mr1.seq.rf._small_tip import small_tip, small_tip_matrix
+from mr1.seq.rf._spectral import Band, alias_bands, spectral_correction, spectral_filter
+from mr1.seq.rf._spsp import SpectralSpatialPulse, spsp
+from mr1.seq.rf._verse import verse
 
 __all__ = [
+    'Band',
     'PulseProfile',
     'SlicePulse',
+    'SpectralSpatialPulse',
     'ab_to_rotation',
+    'alias_bands',
     'b_to_a',
     'firls',
     'isodelay',
@@ -46,4 +56,8 @@ __all__ = [
     'slr_filter',
     'small_tip',
     'small_tip_matrix',
+    'spectral_correction',
+    'spectral_filter',
+    'spsp',
+    'verse',
 ]

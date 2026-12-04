@@ -56,3 +56,12 @@ def designed_rf(
     rf.phase_ppm = rf.phase_ppm - 2 * math.pi * rf.center * rf.freq_ppm
     raise_delay_to_dead_time(rf)
     return rf
+
+
+def recenter(rf: RF, center: torch.Tensor) -> None:
+    """Move the center of a designed pulse, keeping the profile phase at the RF frequency (see `designed_rf`)."""
+    shift = center - rf.center
+    carrier = (-2 * math.pi * shift * rf.freq_offset).to(rf.signal.device)
+    rf.signal = rf.signal * torch.polar(torch.ones_like(carrier), carrier)
+    rf.phase_ppm = rf.phase_ppm - 2 * math.pi * shift * rf.freq_ppm
+    rf.center = center

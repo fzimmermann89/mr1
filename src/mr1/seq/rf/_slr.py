@@ -24,7 +24,7 @@ import torch
 
 from mr1.seq.events import RF, Scalar, as_float64
 from mr1.seq.pulses import _dwell
-from mr1.seq.rf._common import designed_rf, samples_of
+from mr1.seq.rf._common import designed_rf, recenter, samples_of
 from mr1.seq.rf._profile import profile
 from mr1.seq.system import Opts
 
@@ -89,9 +89,12 @@ def _fft_size(n: int) -> int:
 
 
 def _minimum_phase(magnitude: torch.Tensor, n: int) -> torch.Tensor:
-    """Get the first `n` taps of the minimum-phase filter with the `magnitude` response on the FFT grid (cepstrum)."""
+    """Get the first `n` taps of the minimum-phase filter with the `magnitude` response on the FFT grid (cepstrum).
+
+    The magnitude need not be symmetric: an asymmetric one gives complex taps.
+    """
     size = len(magnitude)
-    cepstrum = torch.fft.ifft(torch.log(magnitude)).real
+    cepstrum = torch.fft.ifft(torch.log(magnitude))
     fold = torch.zeros(size, dtype=torch.float64, device=magnitude.device)
     fold[0], fold[size // 2] = 1, 1
     fold[1 : size // 2] = 2
@@ -228,7 +231,7 @@ def rotation_to_ab(rotation: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return a[:n], b[1:]
 
 
-def isodelay(rf: RF, bandwidth: float) -> torch.Tensor:
+def isodelay(rf: RF, bandwidth: float, frequency: float = 0.0) -> torch.Tensor:
     """Get the time [s] after the pulse start that its passband refocuses to: the best linear fit of the phase.
 
     Parameters
@@ -236,14 +239,16 @@ def isodelay(rf: RF, bandwidth: float) -> torch.Tensor:
     rf
         The pulse.
     bandwidth
-        Bandwidth of the pulse [Hz]; the fit spans the inner 80 % of it, around the RF frequency.
+        Bandwidth of the pulse [Hz]; the fit spans the inner 80 % of it, around `frequency`.
+    frequency
+        Center of the band [Hz], relative to the RF frequency.
 
     Returns
     -------
         The isodelay, 0-d float64.
     """
     duration = rf.duration
-    offset = torch.linspace(-0.4 * bandwidth, 0.4 * bandwidth, 81, dtype=torch.float64)
+    offset = frequency + torch.linspace(-0.4 * bandwidth, 0.4 * bandwidth, 81, dtype=torch.float64)
     zero = torch.zeros((), dtype=torch.float64)
     at_end = rf.replace(center=duration, delay=zero, freq_offset=zero, phase_offset=zero, freq_ppm=zero, phase_ppm=zero)
     phase = profile(at_end, offset=offset)
@@ -333,9 +338,5 @@ def slr(
         use=use,
     )
     if filter_type in ('min', 'max'):  # move the center, and with it the profile phase, to the isodelay
-        center = isodelay(rf, time_bw_product / duration)
-        carrier = (-2 * math.pi * (center - rf.center) * rf.freq_offset).to(rf.signal.device)
-        rf.signal = rf.signal * torch.polar(torch.ones_like(carrier), carrier)
-        rf.phase_ppm = rf.phase_ppm - 2 * math.pi * (center - rf.center) * rf.freq_ppm
-        rf.center = center
+        recenter(rf, isodelay(rf, time_bw_product / duration))
     return rf

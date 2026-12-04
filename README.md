@@ -132,6 +132,11 @@ model = mr1.PDGSignalModel(seq, fov=SpatialDimension(3 * thickness, fov, fov), s
   flip angle.
 - `rf.small_tip`: a fit to any target profile in the small-tip approximation, by regularized least squares;
   differentiable with respect to target, weights, offsets and regularization.
+- `rf.spsp`: spectral-spatial excitation, a flip angle per frequency band in a slice (e.g. one metabolite of
+  hyperpolarized 13C), on a flyback or echo-planar gradient, as the toolbox of Kerr and Larson: the sampling
+  frequency, the spectral filter (minimum, maximum or linear phase, or given taps), VERSE onto the ramps, the
+  spectral correction and the rewinder. Its parts are public: `rf.spectral_filter`, `rf.alias_bands`,
+  `rf.spectral_correction`, `rf.verse`.
 - `rf.slice_select`: the slice-select gradient and rephaser of any pulse, on any channel.
 - `rf.profile`: the exact rotation of a shaped pulse with its gradients, off-resonance and B1, as the model
   simulates it.
@@ -154,6 +159,13 @@ rf = pp.rf.small_tip(
     weight=(passband | stopband).double(),
     dwell=1e-5,
 )
+
+# lactate (395 Hz above pyruvate at 3 T) at 30°, in a 2 cm slice; pyruvate, its hydrate, alanine and
+# bicarbonate not at all: bands [Hz] with a flip angle and its ripple [rad]
+system = pp.Opts(max_grad=32, grad_unit='mT/m', max_slew=120, slew_unit='T/m/s', gamma=10.7084e6, b0=3)
+lactate = pp.rf.Band(375, 415, math.radians(30), math.radians(1.5))
+others = [pp.rf.Band(f - 20, f + 20, 0, math.radians(0.3)) for f in (0, 260, 185, -320)]
+pulse = pp.rf.spsp([lactate, *others], 20e-3, system=system)  # .rf, .gradient (with the rewinder), .taps
 ```
 
 ## Pools: chemical shift, exchange and hyperpolarization
