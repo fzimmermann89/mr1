@@ -6,9 +6,11 @@ from typing import Any
 import pytest
 import torch
 
-from mr1.seq import RF, Block, Opts, Sequence, make_adc, make_sinc_pulse, make_trapezoid
+from mr1.seq import RF, Block, Opts, Sequence, make_adc, make_arbitrary_grad, make_sinc_pulse, make_trapezoid
 from mr1.seq.rf import (
+    Band,
     ab_to_rotation,
+    alias_bands,
     firls,
     profile,
     rotation_to_ab,
@@ -16,6 +18,10 @@ from mr1.seq.rf import (
     slr,
     small_tip,
     small_tip_matrix,
+    spectral_correction,
+    spectral_filter,
+    spsp,
+    verse,
 )
 from tests import bloch
 
@@ -289,3 +295,170 @@ def test_slr_minimum_phase_with_frequency_offset() -> None:
     inside = OFFSET_SLR.abs() < 1000
     assert float((result.flip_angle[inside] - math.pi / 2).abs().max()) < 0.03
     assert float(result.phase[inside].abs().max()) < 0.15
+
+
+GAMMA_13C = 10.7084e6
+"""Gyromagnetic ratio of 13C [Hz/T]."""
+
+SYSTEM_13C = Opts(max_grad=32, grad_unit='mT/m', max_slew=120, slew_unit='T/m/s', rf_dead_time=0, gamma=GAMMA_13C)
+
+
+def test_verse_is_the_identity_for_a_constant_gradient() -> None:
+    signal = torch.polar(torch.rand(40, dtype=torch.float64), torch.rand(40, dtype=torch.float64))
+    torch.testing.assert_close(verse(signal, torch.full((40,), 3.0, dtype=torch.float64)), signal)
+
+
+def test_verse_keeps_the_small_tip_slice_profile() -> None:
+    """A sinc VERSE-d onto a trapezoid with ramps has the slice profile of the sinc on a constant gradient."""
+    n, dwell = 400, 4e-6
+    rf = make_sinc_pulse(math.radians(10), duration=n * dwell, time_bw_product=4, dwell=dwell, system=SYSTEM)
+    assert isinstance(rf, RF)
+    time = (torch.arange(n, dtype=torch.float64) + 0.5) * dwell
+    shape = torch.clamp(torch.minimum(time, n * dwell - time) / (0.3 * n * dwell), max=1.0) + 0.05
+    constant = torch.full((n,), float(shape.mean()) * 2e5, dtype=torch.float64)
+    ramped = shape * 2e5
+    z = torch.linspace(-0.01, 0.01, 81, dtype=torch.float64)
+    position = torch.stack((z, 0 * z, 0 * z), -1)
+
+    def slice_profile(signal: torch.Tensor, gradient: torch.Tensor) -> torch.Tensor:
+        grad = make_arbitrary_grad('z', gradient, first=gradient[0], last=gradient[-1], dwell=dwell, system=SYSTEM)
+        return profile(rf.replace(signal=signal), grad, position=position).rotation
+
+    reference = slice_profile(rf.signal, constant)
+    versed = slice_profile(verse(rf.signal, ramped), ramped)
+    assert float((versed - reference).abs().max()) < 0.02 * math.radians(10)
+
+
+def test_alias_bands() -> None:
+    """Bands fold into one period, split at its edge, and merge if they agree."""
+    bands = [Band(-16, 16, 1.0, 0.01), Band(150, 350, 0.0, 0.004), Band(-350, -150, 0.0, 0.002)]
+    folded = alias_bands(bands, 652.3)
+    assert folded is not None
+    edges = [(round(b.low, 4), round(b.high, 4)) for b in folded]
+    assert edges == [(-0.5, -0.23), (-0.0245, 0.0245), (0.23, 0.5)]
+    assert folded[0].ripple == folded[2].ripple == 0.002  # the parts beyond ±fs/2 merged into the other stop band
+    assert alias_bands([Band(-16, 16, 1.0, 0.01), Band(600, 700, 0.0, 0.01)], 652.3) is None  # stop over pass
+    assert alias_bands([Band(0, 700, 1.0, 0.01)], 652.3) is None  # wider than the period
+
+
+@pytest.mark.parametrize('filter_type', ['min', 'max', 'linear'])
+def test_spectral_filter_meets_asymmetric_bands(filter_type: str) -> None:
+    """Asymmetric bands give complex taps; the fewest taps that meet the bands, one fewer does not."""
+    bands = [
+        Band(-0.03, 0.03, 0.1, 0.01),
+        Band(0.12, 0.2, 0.0, 0.01),
+        Band(0.3, 0.36, 1.0, 0.04),
+        Band(-0.4, -0.2, 0.0, 0.01),
+    ]
+    taps = spectral_filter(bands, filter_type=filter_type)  # type: ignore[arg-type]
+    for band in bands:
+        f = torch.linspace(band.low, band.high, 101, dtype=torch.float64)
+        response = (torch.exp(-2j * math.pi * f[:, None] * torch.arange(len(taps))) @ taps).abs()
+        assert float((response - band.amplitude).abs().max()) <= band.ripple * (1 + 1e-6)
+    assert float(taps.imag.abs().max()) > 1e-3
+    with pytest.raises(ValueError, match='No filter'):
+        spectral_filter(bands, len(taps) - 1, filter_type=filter_type)  # type: ignore[arg-type]
+    if filter_type != 'linear':  # minimum phase: the energy first; maximum phase: last
+        energy = taps.abs() ** 2
+        early = float(energy[: len(taps) // 2].sum() / energy.sum())
+        assert early > 0.5 if filter_type == 'min' else early < 0.5
+
+
+def test_spectral_correction() -> None:
+    """Without offsets, the taps themselves; with offsets, taps with the same response in the bands."""
+    taps = spectral_filter([Band(-0.05, 0.05, 1.0, 0.02), Band(0.15, 0.5, 0.0, 0.01), Band(-0.5, -0.15, 0.0, 0.01)])
+    bands = [Band(-0.05, 0.05, 1.0, 0.02), Band(0.15, 0.4, 0.0, 0.01), Band(-0.4, -0.15, 0.0, 0.01)]
+    corrected = spectral_correction(taps, torch.tensor([0.0, 0.2, -0.3]), bands)
+    torch.testing.assert_close(corrected[0], taps)
+    f = torch.linspace(-0.4, 0.4, 161, dtype=torch.float64)
+    inside = (f.abs() <= 0.05) | (f.abs() >= 0.15)
+    k = torch.arange(len(taps), dtype=torch.float64)
+    reference = torch.exp(-2j * math.pi * f[:, None] * k) @ taps
+    shifted = torch.exp(-2j * math.pi * f[:, None] * (k + 0.2)) @ corrected[1]
+    assert float((shifted - reference)[inside].abs().max()) < 0.02
+
+
+def _excitation(pulse: Any, z: torch.Tensor, f: torch.Tensor) -> torch.Tensor:
+    """Flip angle [°] of a spectral-spatial pulse at positions z [m] and frequencies f [Hz], `(z, f)`."""
+    position = torch.stack((z, 0 * z, 0 * z), -1)[:, None]
+    return torch.rad2deg(profile(pulse.rf, pulse.gradient, position=position, offset=f).flip_angle)
+
+
+@pytest.mark.parametrize('trajectory', ['flyback', 'echo-planar'])
+def test_spsp_profile(trajectory: str) -> None:
+    """The exact profile: the flip angle in the slice and the band, nothing in the stop bands or outside the slice."""
+    thickness, flip_angle = 20e-3, 20.0
+    bands = [
+        Band(-20, 20, math.radians(flip_angle), math.radians(0.6)),
+        Band(150, 400, 0, math.radians(0.2)),
+        Band(-400, -150, 0, math.radians(0.2)),
+    ]
+    pulse = spsp(bands, thickness, trajectory=trajectory, dwell=4e-6, system=SYSTEM_13C)  # type: ignore[arg-type]
+    z = torch.linspace(-2 * thickness, 2 * thickness, 81, dtype=torch.float64)
+    f = torch.linspace(-400, 400, 161, dtype=torch.float64)
+    excitation = _excitation(pulse, z, f)
+    inside, outside = z.abs() <= 0.2 * thickness, z.abs() >= 0.8 * thickness
+    passband, stopband = f.abs() <= 20, f.abs() >= 150
+    assert float((excitation[inside][:, passband] - flip_angle).abs().max()) < 1.5
+    assert float(excitation[inside][:, stopband].max()) < 0.3
+    assert float(excitation[outside].max()) < 0.5
+    assert len(pulse.taps) * (2 if trajectory == 'echo-planar' else 1) > 4
+    assert pulse.gradient.channel == 'z' and float(pulse.gradient.delay) == float(pulse.rf.delay)
+
+
+def test_spsp_rewinder_refocuses_the_slice() -> None:
+    """After the rewinder, the isochromat simulation of the band has a flat phase across the slice."""
+    thickness = 20e-3
+    bands = [Band(380, 420, math.radians(30), math.radians(1.5)), Band(-100, 200, 0, math.radians(0.6))]
+    pulse = spsp(bands, thickness, dwell=4e-6, system=SYSTEM_13C)
+    seq = Sequence([Block.from_events(pulse.rf, pulse.gradient), Block(adc=make_adc(1, dwell=4e-6))])
+    z = torch.linspace(-0.25 * thickness, 0.25 * thickness, 21, dtype=torch.float64)
+    position = torch.stack((z, 0 * z, 0 * z), -1)
+    signal = bloch.simulate(
+        seq, position, torch.full_like(z, 400.0), torch.ones_like(z), math.inf, math.inf, step=4e-6
+    )[0]
+    phase = torch.angle(signal / signal[len(z) // 2])
+    assert float(phase.abs().max()) < 0.1
+    assert float(signal.abs().min()) > 0.45  # sin 30° = 0.5
+    assert pulse.rewinder_area == pytest.approx(-0.5 * pulse.lobe_area, rel=0.05)
+
+
+def test_spsp_with_given_taps_as_the_toolbox() -> None:
+    """The original 13C pulse from its taps (toolbox γ 1070.5 Hz/G, designed for 40° and 5 cm): peak and lobes."""
+    taps = [
+        0.014634475 - 0.001049106j, 0.052743646 - 0.001608231j, 0.114416235 - 0.001252824j,
+        0.176658863 - 0.000360229j, 0.206728009 + 0.000787512j, 0.186992877 + 0.001625677j,
+        0.128925138 + 0.001431755j, 0.063680387 + 0.000546723j, 0.018876836 + 0.000000641j,
+    ]  # fmt: skip
+    scale = GAMMA_13C / 1070.5e4
+    flip_angle = math.radians(40) * scale
+    bands = [Band(-16, 16, flip_angle, 0.02), Band(-350, -150, 0, 0.002), Band(150, 350, 0, 0.002)]
+    pulse = spsp(
+        bands,
+        50e-3 / scale,
+        time_bw_product=3.5,
+        taps=torch.tensor(taps).conj(),  # the toolbox's RF is the conjugate of Pulseq's
+        sampling_frequency=1 / 1533e-6,
+        verse_fraction=0.9,
+        slice_ripples=(0.0732153, 0.0070714),
+        dwell=1e-6,
+        max_slew=66 * GAMMA_13C,
+        system=SYSTEM_13C,
+    )
+    assert len(pulse.rf.signal) == 13166  # 9 lobes of 901 samples, 8 flybacks of 632, one more after averaging
+    assert float(pulse.rf.signal.abs().max()) == pytest.approx(100.352, rel=1e-5)
+    assert float(pulse.gradient.waveform.max()) == pytest.approx(90844.67, rel=1e-6)  # 8.4835 mT/m
+    assert pulse.rewinder_area / pulse.lobe_area == pytest.approx(-0.5007, abs=2e-4)
+    assert pulse.sampling_frequency == pytest.approx(652.3157, rel=1e-6)
+
+
+def test_spsp_validation() -> None:
+    bands = [Band(-20, 20, 0.3, 0.01), Band(150, 400, 0, 0.005)]
+    with pytest.raises(ValueError, match='trajectory'):
+        spsp(bands, 0.02, trajectory='spiral', system=SYSTEM_13C)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match='positive flip angle'):
+        spsp([Band(150, 400, 0, 0.005)], 0.02, system=SYSTEM_13C)
+    with pytest.raises(ValueError, match='overlap'):
+        spsp(bands, 0.02, sampling_frequency=200.0, system=SYSTEM_13C)
+    with pytest.raises(ValueError, match='highest possible'):
+        spsp(bands, 0.02, sampling_frequency=1e5, system=SYSTEM_13C)
