@@ -6,7 +6,18 @@ after the small changes in ``docs/migrating_from_pypulseq.md``.
 
 from mr1.seq.analysis import Issue
 from mr1.seq.definitions import Definitions
-from mr1.seq.events import ADC, RF, ArbitraryGradient, Delay, Event, Label, SoftDelay, TrapezoidGradient, Trigger
+from mr1.seq.events import (
+    ADC,
+    RF,
+    ArbitraryGradient,
+    Delay,
+    Event,
+    Label,
+    RFShim,
+    SoftDelay,
+    TrapezoidGradient,
+    Trigger,
+)
 from mr1.seq.make import (
     make_adc,
     make_arbitrary_grad,
@@ -14,6 +25,7 @@ from mr1.seq.make import (
     make_extended_trapezoid,
     make_extended_trapezoid_area,
     make_label,
+    make_rf_shim,
     make_soft_delay,
     make_trapezoid,
     make_trigger,
@@ -43,6 +55,7 @@ __all__ = [
     'Issue',
     'Label',
     'Opts',
+    'RFShim',
     'Rasters',
     'Sequence',
     'SoftDelay',
@@ -61,6 +74,7 @@ __all__ = [
     'make_extended_trapezoid_area',
     'make_gauss_pulse',
     'make_label',
+    'make_rf_shim',
     'make_rotation',
     'make_sinc_pulse',
     'make_soft_delay',

@@ -27,7 +27,20 @@ if TYPE_CHECKING:
     from mr1.pdg.loop import CudaLoop
 
 B1_QUANTILES = (0.0, 0.5, 1.0)
-"""The prepass runs at these quantiles of the |B1| distribution of the voxels, weighted by |m0|."""
+"""The prepass runs at these quantiles of the |B1| distribution of the voxels, weighted by |m0|; with RF shims, at
+the voxels at these quantiles for each shim."""
+
+
+def b1_quantiles(magnitude: torch.Tensor, m0: torch.Tensor) -> torch.Tensor:
+    """Get the voxels at `B1_QUANTILES` of the transmit field magnitude, weighted by ``m0`` (nonnegative, not all 0).
+
+    Voxels without m0 do not count.
+    """
+    voxel = (m0 > 0).nonzero().flatten()
+    magnitude, order = magnitude[voxel].sort()
+    weight = m0[voxel][order].cumsum(0)
+    quantiles = torch.tensor(B1_QUANTILES, dtype=weight.dtype, device=weight.device) * weight[-1]
+    return voxel[order[torch.searchsorted(weight, quantiles).clamp(max=len(weight) - 1)]]
 
 
 def readout_pairs(
@@ -271,8 +284,10 @@ def build_plan(
     voxels
         Voxels whose B1 distribution (quantiles weighted by ``|m0|``), Nyquist frequency, voxel shape
         and chemical shifts the prepass uses: with chemical shifts, every tissue gets one prepass per
-        shift, with the flip angles that pool sees (`mr1.pdg.pulses.pool_pulses`). None: homogeneous B1,
-        no intra-voxel dephasing, one pool.
+        shift, with the flip angles that pool sees (`mr1.pdg.pulses.pool_pulses`). With RF shims that give
+        the pulses different transmit fields (`mr1.pdg.Voxels.transmit_fields`), the prepass runs at the voxels
+        at the B1 quantiles of every shim, each with the flip angle and phase that every pulse has there.
+        None: homogeneous B1 without RF shims, no intra-voxel dephasing, one pool.
     pruning
         Which states to keep.
     pulses
@@ -293,20 +308,26 @@ def build_plan(
             pools = pool_pulses(seq, voxels)
         if pools is not None:
             angle, phase = (x.double().to(angle.device) for x in pools)
+    b1 = [1.0]
+    if voxels is not None and bool(voxels.m0.detach().abs().sum() > 0):
+        m0 = voxels.m0.detach().abs().double()
+        with torch.no_grad():
+            fields = voxels.transmit_fields(seq.rf_shims)
+        used = sorted(set(seq.rf_shim_index)) if len(fields) > 1 else [0]
+        if len(used) == 1:
+            magnitude = fields[used[0]].abs().double()
+            b1 = sorted(set(magnitude[b1_quantiles(magnitude, m0)].tolist()))
+        else:  # one pulse set per pool and voxel, with the field of every pulse at that voxel
+            voxel = torch.cat([b1_quantiles(fields[s].abs().double(), m0) for s in used]).unique()
+            field = fields[torch.as_tensor(seq.rf_shim_index, device=fields.device)][:, voxel].T.to(angle.device)
+            angle = (angle[:, None] * field.abs().double()).flatten(0, 1)
+            phase = (phase[:, None] + field.angle().double()).flatten(0, 1)
     phase = phase + math.pi * (angle < 0)
     kt_grid = None
     if pruning.merge_tolerance is not None:
         if voxels is None:
             raise ValueError('Pruning.merge_tolerance needs the voxels: their extent and off-resonance')
         kt_grid = list(merge_grid(seq, voxels, pruning.merge_tolerance))
-    b1 = [1.0]
-    if voxels is not None and bool(voxels.m0.detach().abs().sum() > 0):
-        m0 = voxels.m0.detach().abs().double()
-        magnitude, order = voxels.b1.detach().abs().double()[m0 > 0].sort()  # voxels without m0 do not count
-        weight = m0[m0 > 0][order].cumsum(0)
-        quantiles = torch.tensor(B1_QUANTILES, dtype=torch.float64, device=weight.device) * weight[-1]
-        index = torch.searchsorted(weight, quantiles).clamp(max=len(weight) - 1)
-        b1 = sorted(set(magnitude[index].tolist()))
     nyquist = [math.inf] * 3 if voxels is None else [float(x) for x in voxels.nyquist]
     adc = seq.adc.cpu().numpy()
     graph = build_graph(

@@ -7,6 +7,8 @@ from typing import Literal
 
 import torch
 
+from mr1._warn import warn
+
 SINC_EDGE_OFFSET = 0.5
 """Half-step offset of the smoothed `'sinc'` voxel cutoff [cycles/m]."""
 SINC_EDGE_STEEPNESS = 100.0
@@ -61,9 +63,17 @@ class Voxels:
     """Exchange rates between pools [1/s], `(pools, pools, spatial voxels)`: ``exchange[p, q]`` is the rate from
     pool ``q`` to pool ``p``, the diagonal a loss rate of each pool (e.g. washout). The voxels are then ordered
     `(pools, spatial voxels)` and all pools of a spatial voxel share the unit `m0`. None: independent voxels."""
+    transmit: torch.Tensor | None = None
+    """Transmit field of each channel relative to `b1`, complex `(channels, voxels)`, in the engine's sense of
+    rotation like `b1`: a pulse with RF shim weights ``w`` sees ``b1 · Σ_c w_c · transmit[c]``, one without a shim
+    ``b1 · Σ_c transmit[c]``. None: a single channel of 1."""
 
     def __post_init__(self) -> None:
-        """Check the layout of the pools."""
+        """Check the layout of the pools and of the transmit channels."""
+        if self.transmit is not None and (
+            self.transmit.ndim != 2 or self.transmit.shape[0] == 0 or self.transmit.shape[1] != len(self)
+        ):
+            raise ValueError('transmit needs shape (channels, voxels), with at least one channel')
         if self.exchange is not None:
             pools = self.exchange.shape[0]
             if (
@@ -88,6 +98,38 @@ class Voxels:
     def off_resonance(self) -> torch.Tensor:
         """Off-resonance during the pulses [Hz]: B0 and the chemical shift."""
         return self.b0 if self.shift is None else self.b0 + self.shift
+
+    def transmit_fields(self, rf_shims: torch.Tensor | None) -> torch.Tensor:
+        """Get the relative transmit field that the pulses with each RF shim see, complex `(shims, voxels)`.
+
+        Parameters
+        ----------
+        rf_shims
+            Transmit weights `(shims, channels)`, see `mr1.pdg.EventSequence.rf_shims`. None: one row, the
+            field of a pulse without a shim.
+
+        Returns
+        -------
+            ``b1 · Σ_c rf_shims[:, c] · transmit[c]``. Without `transmit`, a single channel: one-channel weights
+            scale `b1`, weights of several channels are ignored with a warning.
+        """
+        b1 = self.b1.to(self.complex_dtype)
+        if rf_shims is None:
+            return (b1 if self.transmit is None else b1 * self.transmit.to(self.complex_dtype).sum(0))[None]
+        weights = rf_shims.to(self.device, self.complex_dtype)
+        if self.transmit is None:
+            if weights.shape[1] == 1:
+                return weights * b1
+            warn(
+                f'The RF shims of {weights.shape[1]} channels are ignored: '
+                'the voxels have no transmit field per channel'
+            )
+            return b1.expand(len(weights), -1)
+        if self.transmit.shape[0] != weights.shape[1]:
+            raise ValueError(
+                f'The RF shims have {weights.shape[1]} channels, the transmit field {self.transmit.shape[0]}'
+            )
+        return (weights @ self.transmit.to(self.complex_dtype)) * b1
 
     def dephasing(self, k: torch.Tensor) -> torch.Tensor:
         """Attenuation of a voxel's signal at k-space positions ``k`` `(..., 3)` [cycles/m].

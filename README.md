@@ -146,6 +146,22 @@ spectrally selective pulses act as they are played. Transverse magnetization doe
 pool loses it at the rate to pools of another chemical shift (slow exchange). Relaxation and exchange during the
 pulses are neglected unless the pulses are split (`max_pulse_segment`).
 
+## RF shims: multichannel transmit
+
+A block can hold an RF shim (Pulseq 1.5.1's RF_SHIMS extension, MATLAB's `mr.makeRfShim`): one complex weight per
+transmit channel for the pulse of the block. `Sequence.read` and `write` keep them. Give the model the transmit
+field of each channel, and every pulse sees `relative_b1 · Σ_c w_c · transmit[c]`; a pulse without a shim plays
+every channel with weight 1:
+
+```python
+seq.add_block(rf, gz, pp.make_rf_shim([1, cmath.exp(2j * math.pi / 3)]))
+model = mr1.PDGSignalModel(seq, transmit=b1_maps)  # (channels, z, y, x), complex
+```
+
+The phase of a weight adds to the pulse phase, as for MATLAB Pulseq. The simulation is differentiable with respect
+to the weights and the transmit maps. Without `transmit`, one-channel shims scale the pulses and others are ignored
+with a warning.
+
 ## Conventions
 
 RF and ADC events mean what Pulseq defines: a pulse is `signal · exp(i (phase offset + 2π f t))` with `t` from the
