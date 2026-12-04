@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import torch
 
 from mr1.pdg import readout
+from mr1.pdg._func import differentiated
 from mr1.pdg.data import Voxels
 from mr1.pdg.graph import ExecutionPlan
 from mr1.pdg.loop import Loop
@@ -155,7 +156,7 @@ def relaxation(voxels: Voxels, duration: torch.Tensor) -> Relaxation:
         (torch.cat((generator, source[:, None]), 1), torch.zeros_like(generator[:1, :1]).expand(1, pools + 1, -1))
     )
     # Repetitions of the same duration share their propagator, unless the durations are optimized.
-    if before.requires_grad:
+    if differentiated(before):
         unique, inverse = before, torch.arange(len(before), device=before.device)
     else:
         unique, inverse = torch.unique(before, return_inverse=True)
@@ -278,7 +279,7 @@ def execute(
         if initial_mag is None
         else initial_mag.to(complex_dtype) / 2
     )
-    measured_re, measured_im = Loop.apply(
+    measured_re, measured_im, *_ = Loop.apply(
         plan,
         initial.real.contiguous(),
         initial.imag.contiguous(),

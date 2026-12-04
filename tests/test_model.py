@@ -553,7 +553,7 @@ def test_double_backward_is_rejected(device: str) -> None:
     loss = model(**maps(device, m0=m0, t1=t1))[0].abs().square().sum()
     grad_m0, grad_t1 = torch.autograd.grad(loss, (m0, t1), create_graph=True)
     for grad in (grad_m0, grad_t1):
-        with pytest.raises(RuntimeError, match='once_differentiable'):
+        with pytest.raises(NotImplementedError, match='custom autograd'):
             grad.sum().backward()
 
 
