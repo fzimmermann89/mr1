@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import torch
+
+if TYPE_CHECKING:
+    from mr1.model.inflow import LongitudinalInput
 
 SINC_EDGE_OFFSET = 0.5
 """Half-step offset of the smoothed `'sinc'` voxel cutoff [cycles/m]."""
@@ -61,6 +64,11 @@ class Voxels:
     """Exchange rates between pools [1/s], `(pools, pools, spatial voxels)`: ``exchange[p, q]`` is the rate from
     pool ``q`` to pool ``p``, the diagonal a loss rate of each pool (e.g. washout). The voxels are then ordered
     `(pools, spatial voxels)` and all pools of a spatial voxel share the unit `m0`. None: independent voxels."""
+
+    integration_weight: torch.Tensor | None = None
+    """Cell volumes [m³] `(voxels,)` in density mode. Readout only; `m0` shares these over slice samples."""
+    inflow: LongitudinalInput | None = None
+    """Input with flattened values `(knots, voxels)`, in longitudinal magnetization per second."""
 
     def __post_init__(self) -> None:
         """Check the layout of the pools."""
