@@ -24,6 +24,7 @@ from mr1.seq.events import (
     Event,
     Gradient,
     Label,
+    RFShim,
     Scalar,
     SoftDelay,
     TrapezoidGradient,
@@ -267,11 +268,11 @@ def align(**alignments: EventT | list[EventT] | tuple[EventT, ...]) -> list[Even
         for name, events in alignments.items()
         for event in (events if isinstance(events, list | tuple) else [events])
     ]
-    ends = [event.end for _, event in pairs if not isinstance(event, Label)]
+    ends = [event.end for _, event in pairs if not isinstance(event, Label | RFShim)]
     duration = torch.stack([e.to(ends[0].device) for e in ends]).max() if ends else as_float64(0.0)
     aligned: list[EventT] = []
     for name, event in pairs:
-        if isinstance(event, Delay | Label | SoftDelay):
+        if isinstance(event, Delay | Label | SoftDelay | RFShim):
             aligned.append(event)
             continue
         own = event.end.to(duration.device)

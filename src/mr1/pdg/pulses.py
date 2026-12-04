@@ -63,7 +63,9 @@ def compose(
     return a[0], b[0]
 
 
-def distinct_shapes(shapes: PulseShapes, voxels: Voxels) -> tuple[list[int], torch.Tensor, torch.Tensor]:
+def distinct_shapes(
+    shapes: PulseShapes, voxels: Voxels, groups: tuple[int, ...] = ()
+) -> tuple[list[int], torch.Tensor, torch.Tensor]:
     """Find the pulses that rotate every voxel in the same way up to a constant RF phase.
 
     A constant phase φ maps the rotation ``(a, b)`` of a pulse to ``(a, e^{iφ} b)``, so each distinct
@@ -78,6 +80,8 @@ def distinct_shapes(shapes: PulseShapes, voxels: Voxels) -> tuple[list[int], tor
         The pulse shapes of a sequence.
     voxels
         The voxels.
+    groups
+        Group of every pulse, e.g. its RF shim: only pulses of the same group match. Empty: one group.
 
     Returns
     -------
@@ -96,9 +100,12 @@ def distinct_shapes(shapes: PulseShapes, voxels: Voxels) -> tuple[list[int], tor
     reach = torch.cat((voxels.pos.detach().abs().amax(0), off_resonance.detach().abs().max()[None])).double()
     shape_of = torch.zeros_like(pulse)
     known = torch.zeros((), dtype=torch.int64, device=device)
-    for count in np.unique(counts):  # only pulses with the same number of RF cells can match
-        members = torch.as_tensor(np.flatnonzero(counts == count), device=device)
-        cells = torch.as_tensor(starts[counts == count], device=device)[:, None] + torch.arange(count, device=device)
+    group = np.asarray(groups if groups else np.zeros(len(counts)), dtype=np.int64)
+    # only pulses with the same number of RF cells (and of the same group) can match
+    for count, which in np.unique(np.stack((counts, group), 1), axis=0):
+        chosen = (counts == count) & (group == which)
+        members = torch.as_tensor(np.flatnonzero(chosen), device=device)
+        cells = torch.as_tensor(starts[chosen], device=device)[:, None] + torch.arange(count, device=device)
         aligned = rotation[cells] * torch.polar(torch.ones_like(phase[members]), -phase[members])[:, None]
         angles = torch.cat((torch.view_as_real(aligned), 2 * math.pi * reach * steps[cells]), dim=2).flatten(1)
         # Matching pulses are neighbours when sorted along any direction: compare each with its predecessor.
@@ -129,13 +136,17 @@ def pulse_rotations(
         ``'instantaneous'``: right-handed rotations by ``angle`` about the axis at ``phase``, scaled and
         shifted by the complex B1. ``'shaped'``: the product of the rotations of the RF cells of
         ``seq.pulses`` with the gradients and off-resonance (B0 and chemical shift) during them, relative to
-        the precession that the events already contain.
+        the precession that the events already contain. Both with the transmit field of the RF shim of each
+        pulse, see `mr1.pdg.Voxels.transmit_fields`.
     """
     dtype, complex_dtype = voxels.dtype, voxels.complex_dtype
     off_resonance = voxels.off_resonance
+    fields = voxels.transmit_fields(seq.rf_shims)
+    shim_of = seq.rf_shim_index if len(fields) > 1 else ()
     if pulses == 'instantaneous':
-        w = torch.polar(seq.angle.double(), seq.phase.double()).to(complex_dtype)[:, None] * voxels.b1
-        theta = seq.angle.abs().to(dtype)[:, None] * voxels.b1.abs()
+        b1 = fields[torch.as_tensor(shim_of, device=fields.device)] if shim_of else fields[0]
+        w = torch.polar(seq.angle.double(), seq.phase.double()).to(complex_dtype)[:, None] * b1
+        theta = seq.angle.abs().to(dtype)[:, None] * b1.abs()
         return torch.cos(theta / 2).to(complex_dtype), -1j * w * torch.sinc(theta / (2 * math.pi)) / 2
     if pulses != 'shaped':
         raise ValueError(f'Unknown pulse model {pulses!r}')
@@ -143,22 +154,23 @@ def pulse_rotations(
     if shapes is None:
         raise ValueError("The sequence has no pulse shapes: use pulses='instantaneous'")
     rotation, steps = shapes.rotation, shapes.steps
-    first, shape_of, offset = distinct_shapes(shapes, voxels)
+    first, shape_of, offset = distinct_shapes(shapes, voxels, shim_of)
     starts = np.concatenate(([0], np.cumsum(shapes.counts)))
     chunk = max(1, CHUNK_ELEMENTS // max(shapes.counts))
     recompute = torch.is_grad_enabled() and any(
-        x.requires_grad for x in (rotation, steps, voxels.b1, voxels.pos, off_resonance)
+        x.requires_grad for x in (rotation, steps, fields, voxels.pos, off_resonance)
     )
     a_shapes, b_shapes = [], []
     for r in first:
         cell_rotation = rotation[starts[r] : starts[r + 1]].to(complex_dtype)
         cell_steps = steps[starts[r] : starts[r + 1]].to(dtype)
+        b1 = fields[shim_of[r] if shim_of else 0]
         parts = []
         for lo in range(0, len(voxels), chunk):
-            inputs = (cell_rotation, cell_steps, *(x[lo : lo + chunk] for x in (voxels.b1, voxels.pos, off_resonance)))
+            inputs = (cell_rotation, cell_steps, *(x[lo : lo + chunk] for x in (b1, voxels.pos, off_resonance)))
             # Checkpointing recomputes the products in the backward pass instead of storing them.
             parts.append(checkpoint(compose, *inputs, use_reentrant=False) if recompute else compose(*inputs))
-        empty = voxels.b1.new_zeros(0)
+        empty = fields.new_zeros(0)
         a_shapes.append(torch.cat([part[0] for part in parts]) if parts else empty)
         b_shapes.append(torch.cat([part[1] for part in parts]) if parts else empty)
     a = torch.stack(a_shapes)[shape_of]
@@ -181,8 +193,8 @@ def pool_pulses(seq: EventSequence, voxels: Voxels) -> tuple[torch.Tensor, torch
     A pulse that selects one pool by its spectrum barely rotates the others, so a prepass with the nominal
     flip angles would keep the wrong states. For each chemical shift, the flip angle and phase of every pulse
     are those of the shaped rotation at the voxel that the pulse rotates most, among a subset of the voxels
-    of that shift: the spins in its slice. The rotation is that of the nominal transmit field: the prepass
-    scales the flip angles by B1.
+    of that shift: the spins in its slice. The rotation is that of the nominal transmit field, without RF shims:
+    the prepass scales the flip angles by B1.
 
     Parameters
     ----------
@@ -207,8 +219,8 @@ def pool_pulses(seq: EventSequence, voxels: Voxels) -> tuple[torch.Tensor, torch
             name: getattr(voxels, name).detach().index_select(0, members) for name in ('pos', 'b0', 'shift')
         }
         fields['b1'] = torch.ones_like(voxels.b1[members])
-        subset = dataclasses.replace(voxels, **fields, exchange=None)
-        a, b = pulse_rotations(seq, subset)
+        subset = dataclasses.replace(voxels, **fields, exchange=None, transmit=None)
+        a, b = pulse_rotations(dataclasses.replace(seq, rf_shims=None, rf_shim_index=()), subset)
         most = b.abs().argmax(1, keepdim=True)
         a, b = a.gather(1, most)[:, 0], b.gather(1, most)[:, 0]
         # b = -i exp(i phase) sin(angle / 2)

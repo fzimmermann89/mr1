@@ -1,4 +1,4 @@
-"""Sequence events: RF pulses, gradients, ADCs, delays and the Pulseq extensions (labels, triggers, soft delays).
+"""Sequence events: RF pulses, gradients, ADCs, delays and the Pulseq extensions (labels, triggers, RF shims, ...).
 
 Every numeric field is a tensor (numbers are converted); units are SI. The fields follow
 pypulseq, e.g. ``rf.signal``, ``grad.waveform``, ``grad.area`` and ``rf.duration``, so
@@ -680,6 +680,37 @@ class SoftDelay(Event):
     def end(self) -> torch.Tensor:
         """The default block duration [s]."""
         return self.default_duration
+
+
+@dataclass(eq=False)
+class RFShim(Event):
+    """Transmit weights of the RF pulse in the same block, one complex number per channel (Pulseq's RF shim).
+
+    Channel ``c`` plays the pulse times ``weights[c]``, so the B1 field of the pulse is
+    ``Σ_c weights[c] · B1_c`` with the field ``B1_c`` of each channel. A block without a shim plays
+    every channel with weight 1; a shim in a block without an RF pulse has no effect.
+    """
+
+    weights: torch.Tensor
+    """Complex weight of each transmit channel, `(channels,)`: the magnitude scales the channel's pulse, the phase
+    adds to its phase like `RF.phase_offset`."""
+
+    def __post_init__(self) -> None:
+        """Check the shape, making real weights complex."""
+        if not self.weights.is_complex():
+            self.weights = self.weights.to(torch.complex128)
+        if self.weights.ndim != 1 or len(self.weights) == 0:
+            raise ValueError(f'RF shim weights need shape (channels,), got {tuple(self.weights.shape)}')
+
+    @property
+    def channels(self) -> int:
+        """Number of transmit channels."""
+        return len(self.weights)
+
+    @property
+    def end(self) -> torch.Tensor:
+        """Zero: a shim does not last."""
+        return torch.zeros((), dtype=torch.float64, device=self.weights.device)
 
 
 Gradient = TrapezoidGradient | ArbitraryGradient
