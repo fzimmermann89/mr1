@@ -148,6 +148,11 @@ pulses are neglected unless the pulses are split (`max_pulse_segment`).
 
 ## Conventions
 
+For opt-in magnetization-density integration, prescribed compartment bolus input
+and washout, and independently specified receiver noise, see
+[physical signal units and input](docs/physical_signal.md) and the
+[small CPU example](examples/hyperpolarized_compartment.py).
+
 RF and ADC events mean what Pulseq defines: a pulse is `signal · exp(i (phase offset + 2π f t))` with `t` from the
 start of its shape (a phase ramp of the shape is a frequency offset), and the receiver demodulates with
 `exp(−i (phase offset + 2π f t))` with `t` from the start of the ADC. Pulseq's spins, like raw scanner data, precess

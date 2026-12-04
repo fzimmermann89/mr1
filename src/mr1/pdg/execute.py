@@ -141,6 +141,9 @@ def relaxation(voxels: Voxels, duration: torch.Tensor) -> Relaxation:
     first = torch.zeros_like(voxels.r1)[None]
     if voxels.exchange is None:
         regrowth = -torch.expm1(-before[:, None] * voxels.r1.double()) * equilibrium.double() / 2
+        if voxels.inflow is not None:
+            generator = -voxels.r1.double()[:, None, None]
+            regrowth = regrowth + voxels.inflow.integrate(generator, duration) / 2
         return Relaxation(torch.stack((voxels.d, voxels.r1, voxels.r2)), torch.cat((first, regrowth.to(dtype))))
     rate = voxels.exchange.double()
     pools = rate.shape[0]
@@ -163,6 +166,8 @@ def relaxation(voxels: Voxels, duration: torch.Tensor) -> Relaxation:
     regrowth = (
         propagator[..., :pools, pools].transpose(1, 2).reshape(len(unique), len(voxels)).index_select(0, inverse) / 2
     )
+    if voxels.inflow is not None:
+        regrowth = regrowth + voxels.inflow.integrate(generator.permute(2, 0, 1), duration) / 2
     exchange = propagator[..., :pools, :pools].permute(0, 2, 3, 1)
     # Transverse magnetization leaves a pool with the exchange to pools of another shift.
     leaving = loss
