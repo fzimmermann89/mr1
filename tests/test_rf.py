@@ -23,6 +23,7 @@ from mr1.seq.rf import (
     spsp,
     verse,
 )
+from mr1.seq.rf._spsp import _lobes
 from tests import bloch
 
 SYSTEM = Opts(max_grad=math.inf, max_slew=math.inf, rf_dead_time=0, rf_ringdown_time=0, adc_dead_time=0)
@@ -462,3 +463,49 @@ def test_spsp_validation() -> None:
         spsp(bands, 0.02, sampling_frequency=200.0, system=SYSTEM_13C)
     with pytest.raises(ValueError, match='highest possible'):
         spsp(bands, 0.02, sampling_frequency=1e5, system=SYSTEM_13C)
+
+
+def test_lobes_keep_the_area_at_the_slew_limit() -> None:
+    """A lobe whose shortest triangle reaches the slew rate exactly keeps its area (review finding)."""
+    dwell, step = 4e-6, 1e9 * 4e-6
+    for fraction, area in ((0.0, 10 * dwell * step), (1.0, 100 * dwell * step)):
+        up, played, down, back = _lobes(area, None, fraction, 1e9, 1e9, dwell, False)
+        assert sum(played) * dwell == pytest.approx(area, rel=1e-9)
+        assert sum(up + played + down + back) == pytest.approx(0, abs=1e-6 * max(played))
+
+
+def test_alias_bands_across_the_edge_of_the_period() -> None:
+    """A band at +fs/2 meets one at -fs/2: different flip angles there are incompatible."""
+    assert alias_bands([Band(100.0, 300.0, 1.0, 0.01), Band(-300.0, -100.0, 0.0, 0.01)], 600.0) is None
+
+
+def test_linear_phase_filter_with_a_band_across_the_edge() -> None:
+    """An even number of taps meets a pass band across ±1/2 (the edge is moved into a gap)."""
+    bands = alias_bands([Band(450, 550, 1.0, 0.02), Band(-250, 250, 0.0, 0.02)], 1000.0)
+    assert bands is not None
+    taps = spectral_filter(bands, 10, filter_type='linear')
+    torch.testing.assert_close(taps.flip(0).conj(), taps)
+    for band in bands:
+        f = torch.linspace(band.low, band.high, 51, dtype=torch.float64)
+        response = (torch.exp(-2j * math.pi * f[:, None] * torch.arange(10)) @ taps).abs()
+        assert float((response - band.amplitude).abs().max()) <= band.ripple * (1 + 1e-6)
+
+
+def test_spsp_and_spectral_input_validation() -> None:
+    bands = [Band(-20, 20, 0.3, 0.01), Band(150, 400, 0, 0.005)]
+    with pytest.raises(ValueError, match='positive'):
+        spsp(bands, 0.0, system=SYSTEM_13C)
+    with pytest.raises(ValueError, match='finite gradient limits'):
+        spsp(bands, 0.02, system=SYSTEM)
+    with pytest.raises(ValueError, match='sampling frequency must be positive'):
+        spsp(bands, 0.02, sampling_frequency=0.0, system=SYSTEM_13C)
+    with pytest.raises(ValueError, match='taps'):
+        spsp(bands, 0.02, taps=[0.0, 0.0], system=SYSTEM_13C)
+    with pytest.raises(ValueError, match='maximum duration'):
+        spsp([Band(-20, 20, 0.3, 0.01)], 0.02, max_duration=1e-4, dwell=4e-6, system=SYSTEM_13C)
+    with pytest.raises(ValueError, match='at least one tap'):
+        spectral_filter([Band(-0.1, 0.1, 1.0, 0.1)], 0)
+    with pytest.raises(ValueError, match='at least 4'):
+        verse(torch.ones(3), torch.ones(3))
+    with pytest.raises(ValueError, match='positive'):
+        verse(torch.ones(8), torch.zeros(8))
