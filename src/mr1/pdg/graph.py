@@ -242,7 +242,7 @@ class ExecutionPlan:
         """Get the plan on ``device``; CUDA graphs are not carried over."""
         if torch.empty(0, device=device).device == self.device:
             return self
-        return ExecutionPlan(self.graph, self.event_counts, self.adc.cpu().numpy(), device)
+        return ExecutionPlan(self.graph, self.event_counts, np.asarray(self.adc.tolist()), device)
 
     def __repr__(self) -> str:
         """Summarize the size of the plan."""
@@ -308,14 +308,15 @@ def build_plan(
         index = torch.searchsorted(weight, quantiles).clamp(max=len(weight) - 1)
         b1 = sorted(set(magnitude[index].tolist()))
     nyquist = [math.inf] * 3 if voxels is None else [float(x) for x in voxels.nyquist]
-    adc = seq.adc.cpu().numpy()
+    # Values are read with `tolist`: inside `torch.func` transforms, tensors have no storage for `Tensor.numpy`.
+    adc = np.asarray(seq.adc.tolist())
     graph = build_graph(
-        angle=angle.abs().cpu().numpy(),
-        phase=phase.cpu().numpy(),
+        angle=np.asarray(angle.abs().tolist()),
+        phase=np.asarray(phase.tolist()),
         b1=b1,
         event_counts=list(seq.event_counts),
-        event_time=seq.event_time.detach().double().cpu().numpy(),
-        gradm=seq.gradm.detach().double().cpu().numpy(),
+        event_time=np.asarray(seq.event_time.detach().tolist(), dtype=np.float64),
+        gradm=np.asarray(seq.gradm.detach().tolist(), dtype=np.float64),
         adc=adc,
         tissues=np.array([[t.t1, t.t2, t.t2dash, t.adc] for t in tissues], dtype=np.float64),
         min_emitted_signal=pruning.min_emitted_signal,
