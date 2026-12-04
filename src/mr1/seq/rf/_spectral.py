@@ -5,6 +5,7 @@ After the Spectral-Spatial RF Pulse Design toolbox of Kerr and Larson (BSD-3-Cla
 
 from __future__ import annotations
 
+import itertools
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -88,6 +89,15 @@ def alias_bands(bands: Sequence[Band], sampling_frequency: float) -> list[Band] 
             merged[-1] = replace(last, high=max(last.high, band.high), ripple=min(last.ripple, band.ripple))
         else:
             merged.append(band)
+    # The spectrum is periodic: a band at +1/2 meets one at -1/2.
+    first, last = merged[0], merged[-1]
+    if (
+        len(merged) > 1
+        and math.isclose(first.low, -0.5, abs_tol=1e-9)
+        and math.isclose(last.high, 0.5, abs_tol=1e-9)
+        and not math.isclose(first.amplitude, last.amplitude, rel_tol=1e-9, abs_tol=1e-12)
+    ):
+        return None
     return merged
 
 
@@ -216,9 +226,29 @@ def _minimum_phase_filter(n: int, bands: Sequence[Band]) -> torch.Tensor | None:
     return taps if _meets(taps, bands) else None
 
 
+def _shifted_linear_phase(n: int, bands: Sequence[Band]) -> torch.Tensor | None:
+    """Design a linear-phase filter with the edge of the period in the widest gap between the bands.
+
+    The amplitude of an even number of taps changes sign from -1/2 to 1/2, so a band across the edge
+    cannot be met; the bands are shifted by ``s`` to put the edge into a gap, and the taps shifted back.
+    """
+    ordered = sorted(bands, key=lambda band: band.low)
+    gaps = [(b.low - a.high, (a.high + b.low) / 2) for a, b in itertools.pairwise(ordered)]
+    gaps.append((ordered[0].low + 1 - ordered[-1].high, (ordered[-1].high + ordered[0].low + 1) / 2))
+    shift = 0.5 - max(gaps)[1]
+    moved = alias_bands([replace(b, low=b.low + shift, high=b.high + shift) for b in bands], 1.0)
+    if moved is None:
+        return None
+    taps = _linear_phase(n, moved)
+    if taps is None:
+        return None
+    phase = -2 * math.pi * shift * (torch.arange(n, dtype=torch.float64) - (n - 1) / 2)  # keeps the symmetry
+    return taps * torch.polar(torch.ones_like(phase), phase)
+
+
 def _design(n: int, bands: Sequence[Band], filter_type: SpectralFilter) -> torch.Tensor | None:
     if filter_type == 'linear':
-        taps = _linear_phase(n, bands)
+        taps = _shifted_linear_phase(n, bands)
         return taps if taps is not None and _meets(taps, bands) else None
     taps = _minimum_phase_filter(n, bands)
     if taps is None or filter_type == 'min':
@@ -231,7 +261,7 @@ def spectral_filter(
     num_taps: int | None = None,
     *,
     filter_type: SpectralFilter = 'min',
-    max_taps: int = 64,
+    max_taps: int = 32,
 ) -> torch.Tensor:
     """Design a multiband FIR filter whose magnitude response stays within bands.
 
@@ -261,15 +291,44 @@ def spectral_filter(
     if not bands or any(band.low < -0.5 - 1e-12 or band.high > 0.5 + 1e-12 for band in bands):
         raise ValueError('Give bands within [-1/2, 1/2] cycles per sample')
     if num_taps is not None:
+        if num_taps < 1:
+            raise ValueError('A filter needs at least one tap')
         taps = _design(num_taps, bands, filter_type)
         if taps is None:
             raise ValueError(f'No filter of {num_taps} taps meets the bands: use more taps or larger ripples')
         return taps
-    for n in range(1, max_taps + 1):
-        taps = _design(n, bands, filter_type)
-        if taps is not None:
-            return taps
-    raise ValueError(f'No filter of up to {max_taps} taps meets the bands: allow more taps or larger ripples')
+    # More taps meet the bands if fewer do (one more for minimum phase, two more, one per side, for linear
+    # phase): double the number of taps until the bands are met, then bisect; for linear phase separately
+    # for odd and even numbers.
+    found: list[tuple[int, torch.Tensor]] = []
+    for numbers in (
+        [list(range(1, max_taps + 1))]
+        if filter_type != 'linear'
+        else [
+            list(range(1, max_taps + 1, 2)),
+            list(range(2, max_taps + 1, 2)),
+        ]
+    ):
+        if not numbers:
+            continue
+        failed, index = -1, 0
+        best = _design(numbers[0], bands, filter_type)
+        while best is None and index < len(numbers) - 1:
+            failed, index = index, min(2 * index + 1, len(numbers) - 1)
+            best = _design(numbers[index], bands, filter_type)
+        if best is None:
+            continue
+        while index - failed > 1:  # numbers[index] meets the bands, numbers[failed] does not
+            middle = (failed + index) // 2
+            taps = _design(numbers[middle], bands, filter_type)
+            if taps is None:
+                failed = middle
+            else:
+                index, best = middle, taps
+        found.append((numbers[index], best))
+    if not found:
+        raise ValueError(f'No filter of up to {max_taps} taps meets the bands: allow more taps or larger ripples')
+    return min(found, key=lambda item: item[0])[1]
 
 
 def spectral_correction(
@@ -305,6 +364,8 @@ def spectral_correction(
         The taps of each sample `(m, n)`.
     """
     n = len(taps)
+    if n == 0 or not bands:
+        raise ValueError('Give taps and bands')
     width = sum(band.high - band.low for band in bands)
     spacing = width / (15 * n)
     frequency = torch.cat(

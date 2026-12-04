@@ -134,9 +134,9 @@ def _lobes(
         nb = math.ceil(area / (2 * dwell) / step)
     na = 0
     slope = area / (ramp_area(nb) * dwell)
-    if not (nb * slope <= max_grad and slope < step):
+    if not (nb * slope <= max_grad * (1 + 1e-12) and slope <= step * (1 + 1e-12)):
         nb = math.ceil(max_grad / step)
-        na = math.ceil((area - ramp_area(nb) * (max_grad / nb) * dwell) / dwell / max_grad)
+        na = max(0, math.ceil((area - ramp_area(nb) * (max_grad / nb) * dwell) / dwell / max_grad))
         slope = area / ((ramp_area(nb) + nb * na) * dwell)
         if nb * slope > max_grad * (1 + 1e-9) or slope > step * (1 + 1e-9):
             raise ValueError('The slice gradient exceeds the gradient limits')
@@ -168,6 +168,8 @@ def _lobes(
     if nb * slope >= 1.001 * max_grad or slope > 1.001 * step:
         raise ValueError('The slice gradient exceeds the gradient limits')
     pieces = _ramps(nb, played(nb), na, slope)
+    if abs(sum(pieces[1]) * dwell - area) > 1e-9 * area:
+        raise RuntimeError('The played area of the slice gradient is wrong')  # an internal error
     lobe = [*pieces[0], *pieces[1], *pieces[2]]
     if equal:
         return (*pieces, [-value for value in lobe])
@@ -225,8 +227,8 @@ def spsp(
       the RF plays on all, time-reversed on the negative ones.
     - Without a sampling frequency, the highest is taken at which the bands, folded into one period, do
       not overlap with different flip angles, and the filter meets them within `max_duration`.
-    - The sub-pulse is a least-squares (or windowed sinc) filter, VERSE-d onto the ramps (`verse`) in the
-      frame of the band with the largest flip angle.
+    - The sub-pulse is a least-squares filter, VERSE-d onto the ramps (`verse`); without the spectral
+      correction, in the frame of the band with the largest flip angle.
     - The spectral correction (`spectral_correction`) gives each sample its own taps, so the spectral
       response holds although the samples of a sub-pulse do not play at its center.
     - The rewinder refocuses the band with the largest flip angle across the slice, from the phase of the
@@ -249,7 +251,8 @@ def spsp(
         ``'flyback'`` or ``'echo-planar'``.
     taps
         Taps of the spectral filter, one per sub-pulse, in time order, with the response 1 at the largest
-        flip angle; None: designed from the bands.
+        flip angle; None: designed from the bands. Taps of ``spectral_filter(..., filter_type='max')`` in
+        time order make a ``'min'`` pulse here.
     filter_type
         ``'min'``: the largest sub-pulses at the end, so the excitation refocuses late, close to the end of
         the pulse (the toolbox's minimum phase); ``'max'``: its reverse; ``'linear'``: symmetric.
@@ -258,7 +261,7 @@ def spsp(
     sampling_frequency
         Sub-pulses per second [Hz]; None: the highest feasible.
     max_duration
-        Longest pulse [s], limits the number of sub-pulses.
+        Longest pulse [s], limits the number of designed sub-pulses (also with `num_taps`).
     verse_fraction
         Fraction of the gradient ramps that the RF plays on.
     slice_ripples
@@ -294,6 +297,18 @@ def spsp(
         raise ValueError(f"Unknown trajectory {trajectory!r}; use 'flyback' or 'echo-planar'")
     if not bands or max(band.amplitude for band in bands) <= 0:
         raise ValueError('Give at least one band with a positive flip angle')
+    if not (slice_thickness > 0 and time_bw_product > 0 and max_duration > 0):
+        raise ValueError('The slice thickness, time-bandwidth product and maximum duration must be positive')
+    if not (0 < max_grad < math.inf and 0 < max_slew < math.inf):
+        raise ValueError('A spectral-spatial pulse needs finite gradient limits')
+    if sampling_frequency is not None and not sampling_frequency > 0:
+        raise ValueError('The sampling frequency must be positive')
+    if num_taps is not None and num_taps < 1:
+        raise ValueError('A spectral filter needs at least one tap')
+    if taps is not None:
+        taps = torch.as_tensor(taps, dtype=torch.complex128)
+        if taps.ndim != 1 or len(taps) == 0 or not bool((taps != 0).any()):
+            raise ValueError('Give the taps as a non-empty, nonzero one-dimensional sequence')
     if not 0 <= verse_fraction <= 1:
         raise ValueError('The VERSE fraction must lie in [0, 1]')
     echo = trajectory == 'echo-planar'
@@ -320,6 +335,9 @@ def spsp(
     else:
         widths = sorted((band.high - band.low for band in bands), reverse=True)
         longest = math.ceil(1 / (sum(widths[:2]) / 2 * dwell)) if len(widths) > 1 else 10 * shortest
+        longest = min(longest, math.floor(max_duration / dwell))  # at least one period within the duration
+        if longest < shortest:
+            raise ValueError('The maximum duration is shorter than one period of the slice gradient')
         ok = [feasible(samples) for samples in range(shortest, longest + 1)] + [False]
         # Up to 10 sampling frequencies of each range of feasible ones, from the highest (as ss_design).
         candidates = []
@@ -328,8 +346,7 @@ def spsp(
             if good and start is None:
                 start = i
             elif not good and start is not None:
-                step = max(1, (i - start) // 10)
-                candidates += [shortest + j for j in range(start, i, step)][:10]
+                candidates += [shortest + j for j in range(start, i, math.ceil((i - start) / 10))]
                 start = None
         if not candidates:
             raise ValueError('The bands overlap when folded at every possible sampling frequency')
@@ -340,7 +357,7 @@ def spsp(
             area, 2 * samples if echo else samples, verse_fraction, max_grad, max_slew, dwell, echo
         )
         if taps is not None:
-            spectral = torch.as_tensor(taps, dtype=torch.complex128)
+            spectral = taps
             break
         lobe_time = (len(up) + len(played) + len(down)) * dwell
         most = (
@@ -348,6 +365,8 @@ def spsp(
             if echo
             else math.floor((max_duration - lobe_time) / (samples * dwell)) + 1
         )
+        if most < 1 or (num_taps is not None and num_taps > most):
+            continue
         folded = alias_bands(relative, fs)
         assert folded is not None
         try:
@@ -362,7 +381,9 @@ def spsp(
     n = len(played)
     gradient_played = torch.tensor(played, dtype=torch.float64)
     sub = slr_filter(n, time_bw_product, 'ls', *slice_ripples).real
-    shift = 0.0 if echo else frequency * dwell
+    # Without the spectral correction, the sub-pulse is VERSE-d as the main band sees it; the correction
+    # already removes the precession within the sub-pulses at every band.
+    shift = 0.0 if echo or correct_spectrum else frequency * dwell
     mod = torch.polar(torch.ones(n, dtype=torch.float64), -2 * math.pi * shift * torch.arange(n, dtype=torch.float64))
     shape = verse(sub * mod, gradient_played) * mod.conj() if verse_fraction > 0 else sub.to(torch.complex128)
     period = len(up) + n + len(down) + (0 if echo else len(back))

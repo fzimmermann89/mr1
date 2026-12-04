@@ -22,15 +22,15 @@ def _spline(values: torch.Tensor, query: torch.Tensor) -> torch.Tensor:
     n = len(values)
     if n < 4:
         raise ValueError('The spline needs at least 4 samples')
-    dtype = values.dtype if values.is_complex() else torch.float64
+    dtype = torch.complex128 if values.is_complex() else torch.float64
     values = values.to(dtype)
     # Second derivatives m: m[i-1] + 4 m[i] + m[i+1] = 6 (y[i+1] - 2 y[i] + y[i-1]) inside, and a
     # continuous third derivative at the second and the second-to-last knot (not-a-knot).
     system = torch.zeros(n, n, dtype=torch.float64, device=values.device)
     inner = torch.arange(1, n - 1, device=values.device)
     system[inner, inner - 1], system[inner, inner], system[inner, inner + 1] = 1.0, 4.0, 1.0
-    system[0, :3] = torch.tensor([1.0, -2.0, 1.0], dtype=torch.float64)
-    system[-1, -3:] = torch.tensor([1.0, -2.0, 1.0], dtype=torch.float64)
+    knot = torch.tensor([1.0, -2.0, 1.0], dtype=torch.float64, device=values.device)
+    system[0, :3], system[-1, -3:] = knot, knot
     rhs = torch.zeros_like(values)
     rhs[1:-1] = 6 * (values[2:] - 2 * values[1:-1] + values[:-2])
     second = torch.linalg.solve(system.to(dtype), rhs)
