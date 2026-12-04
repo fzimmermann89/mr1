@@ -10,11 +10,12 @@ only what it relies on: block durations, and events that end within their block.
 Sense of rotation: Pulseq describes RF and ADC for spins that precess as
 ``exp(+2πi f t)``: a pulse is ``signal · exp(i (phase_offset + 2π f t))`` and the
 receiver demodulates with ``exp(-i (phase_offset + 2π f t))``, ``t`` from the start
-of the RF shape or of the ADC. Raw scanner data follow this sense. The engine
+of the RF shape or of the ADC; the phase of an RF shim weight adds to the pulse phase.
+Raw scanner data follow this sense. The engine
 simulates the mirror image, spins that precess as ``exp(-2πi (f t + k·r))``, and so
 returns the conjugate: k-space as `mr2.data.KData` holds it (mr2 conjugates
 scanner data when it reads them). Lowering therefore conjugates all RF and ADC
-phases: this module is the only place where the two senses meet.
+phases and RF shim weights: this module is the only place where the two senses meet.
 """
 
 from __future__ import annotations
@@ -32,7 +33,7 @@ from typing_extensions import Self
 
 from mr1._func import differentiated, is_wrapped
 from mr1._warn import warn
-from mr1.seq.events import ADC, EPS, RF, ArbitraryGradient, Gradient, PulseRole, pulse_role
+from mr1.seq.events import ADC, EPS, RF, ArbitraryGradient, Gradient, PulseRole, RFShim, pulse_role
 from mr1.seq.layout import label_values
 from mr1.seq.timing import Timing, stack_scalars
 
@@ -145,6 +146,11 @@ class EventSequence:
     the dwell time [µs]. Sample ``n`` of an acquisition is taken ``(n + 0.5)`` dwell times after its start."""
     pulses: PulseShapes | None = None
     """Finite-duration RF pulse shapes for ``pulses='shaped'``. None: instantaneous only."""
+    rf_shims: torch.Tensor | None = None
+    """Distinct transmit weights of the pulses, complex `(shims, channels)`, in the engine's sense of rotation (the
+    conjugate of Pulseq's weights); a pulse without an RF shim has weight 1 on every channel. None: no RF shims."""
+    rf_shim_index: tuple[int, ...] = ()
+    """Row of `rf_shims` of each pulse, one per repetition; empty without RF shims."""
 
     def __post_init__(self) -> None:
         """Check shapes."""
@@ -165,6 +171,13 @@ class EventSequence:
             raise ValueError('labels and acq_info need shape (acquisitions,)')
         if self.pulses is not None and len(self.pulses) != reps:
             raise ValueError('pulses needs one entry per repetition')
+        if self.rf_shims is None:
+            if self.rf_shim_index:
+                raise ValueError('rf_shim_index needs rf_shims')
+        elif self.rf_shims.ndim != 2 or self.rf_shims.shape[1] == 0 or len(self.rf_shim_index) != reps:
+            raise ValueError('rf_shims needs shape (shims, channels) and rf_shim_index one entry per repetition')
+        elif not all(0 <= i < len(self.rf_shims) for i in self.rf_shim_index):
+            raise ValueError('rf_shim_index must index rows of rf_shims')
 
     def __len__(self) -> int:
         """Return the number of repetitions."""
@@ -363,6 +376,7 @@ class _PreparedPulses:
     shape_phase: torch.Tensor
     grad_queries: list[torch.Tensor]
     grad_query_counts: list[int]
+    source: tuple[int, ...]
     shape_grad_sources: list[tuple[int | None, int, int, torch.Tensor]]
 
 
@@ -536,6 +550,7 @@ def _prepare_pulses(timing: Timing, larmor: float | None, max_segment: float | N
         shape_phase=shape_phase,
         grad_queries=grad_queries,
         grad_query_counts=grad_query_counts,
+        source=tuple(p for p,b in enumerate(rf_base) for _ in range(base_segments[b])),
         shape_grad_sources=stored_grad_sources,
     )
 
@@ -598,6 +613,38 @@ def pulses(
     return _finish_pulses(prepared, edge_moments, m_first, m_center, m_last)
 
 
+def rf_shims(shims: list[RFShim | None], device: torch.device) -> tuple[torch.Tensor | None, tuple[int, ...]]:
+    """Get the distinct transmit weights in the engine's sense of rotation and the row of each pulse.
+
+    Weights that require gradients are distinct per tensor, others per value; a pulse without a shim gets weights
+    of 1. Returns None and an empty index without shims.
+    """
+    if all(shim is None for shim in shims):
+        return None, ()
+    channels = sorted({shim.channels for shim in shims if shim is not None})
+    if len(channels) > 1:
+        raise ValueError(f'The RF shims of a sequence need the same number of channels, got {channels}')
+    by_object: dict[int, Any] = {}
+    rows: dict[Any, torch.Tensor] = {}
+    position: dict[Any, int] = {}
+    index = []
+    for shim in shims:
+        if shim is None:
+            key: Any = None
+            weights = torch.ones(channels[0], dtype=torch.complex128, device=device)
+        else:
+            weights = shim.weights
+            if id(weights) not in by_object:
+                by_object[id(weights)] = id(weights) if differentiated(weights) or is_wrapped(weights) else tuple(weights.detach().tolist())
+            key = by_object[id(weights)]
+        if key not in rows:
+            position[key] = len(rows)
+            rows[key] = weights
+        index.append(position[key])
+    table = torch.stack([w.to(device, torch.complex128) for w in rows.values()])
+    return table.conj().resolve_conj(), tuple(index)
+
+
 def adc_samples(timing: Timing, larmor: float | None = None) -> tuple[torch.Tensor, torch.Tensor, np.ndarray]:
     """Get the time and receiver phase of every ADC sample, and the number of samples of each ADC."""
     adcs, device = timing.adcs, timing.device
@@ -653,6 +700,7 @@ def lower(seq: Sequence, max_segment: float | None = None) -> EventSequence:
     start = timing.start
     prepared = _prepare_pulses(timing, larmor, max_segment)
     center = prepared.center
+    shims, pulse_shim = rf_shims([seq.blocks[block].rf_shim for block in timing.rf_blocks], device)
     adc_time, adc_phase, counts = adc_samples(timing, larmor)
 
     # Acquisitions that start at or before the first pulse center are dropped.
@@ -717,4 +765,6 @@ def lower(seq: Sequence, max_segment: float | None = None) -> EventSequence:
         labels=labels,
         acq_info=acq_info,
         pulses=pulse_shapes,
+        rf_shims=shims,
+        rf_shim_index=tuple(pulse_shim[p] for p in prepared.source) if shims is not None else (),
     )
