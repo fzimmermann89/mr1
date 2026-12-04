@@ -1,0 +1,387 @@
+"""Spectral filters for spectral-spatial pulses: frequency bands, multiband FIR design and spectral correction.
+
+After the Spectral-Spatial RF Pulse Design toolbox of Kerr and Larson (BSD-3-Clause), in torch.
+"""
+
+from __future__ import annotations
+
+import itertools
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
+from typing import Literal
+
+import torch
+
+from mr1.seq.rf._slr import _minimum_phase
+
+SpectralFilter = Literal['min', 'max', 'linear']
+"""Phase of a spectral filter: minimum, maximum or linear."""
+
+_POINTS_PER_TAP = 32
+"""Frequency grid of the filter design: points per tap and unit of normalized frequency."""
+
+
+@dataclass(frozen=True)
+class Band:
+    """A frequency band of a spectral filter or pulse: the response stays within ``amplitude ± ripple``.
+
+    For `mr1.seq.rf.spsp`, frequencies are in Hz relative to the RF frequency, and the amplitude and
+    ripple are flip angles [rad]; for `spectral_filter`, frequencies are in cycles per sample.
+    """
+
+    low: float
+    """Lower edge."""
+
+    high: float
+    """Upper edge."""
+
+    amplitude: float
+    """Response in the band: 0 for a stop band."""
+
+    ripple: float
+    """Largest allowed deviation from the amplitude."""
+
+    def __post_init__(self) -> None:
+        """Check the band."""
+        if not self.low < self.high:
+            raise ValueError(f'A band needs low < high, got {self.low} and {self.high}')
+        if not self.ripple > 0 or self.amplitude < 0:
+            raise ValueError('A band needs a positive ripple and a non-negative amplitude')
+
+
+def alias_bands(bands: Sequence[Band], sampling_frequency: float) -> list[Band] | None:
+    """Fold bands into one period of a sampled spectrum (``ss_alias`` of the toolbox).
+
+    A filter of samples every ``1 / sampling_frequency`` has a response that repeats with the sampling
+    frequency, so each band acts in ``[-1/2, 1/2)`` cycles per sample; a band across the edge is split.
+    Overlapping bands merge if their amplitudes agree, with the smaller ripple.
+
+    Parameters
+    ----------
+    bands
+        Bands, frequencies in Hz.
+    sampling_frequency
+        Samples per second [Hz].
+
+    Returns
+    -------
+        The bands in cycles per sample, sorted, or None if bands of different amplitudes overlap, or a
+        band is wider than the sampling frequency.
+    """
+    folded = []
+    for band in bands:
+        if band.high - band.low >= sampling_frequency:
+            return None
+        low = (band.low / sampling_frequency + 0.5) % 1 - 0.5
+        high = low + (band.high - band.low) / sampling_frequency
+        if high > 0.5:
+            folded += [replace(band, low=low, high=0.5), replace(band, low=-0.5, high=high - 1)]
+        else:
+            folded.append(replace(band, low=low, high=high))
+    folded.sort(key=lambda band: band.low)
+    merged: list[Band] = []
+    for band in folded:
+        if merged and band.low <= merged[-1].high:
+            last = merged[-1]
+            if not math.isclose(band.amplitude, last.amplitude, rel_tol=1e-9, abs_tol=1e-12):
+                return None
+            merged[-1] = replace(last, high=max(last.high, band.high), ripple=min(last.ripple, band.ripple))
+        else:
+            merged.append(band)
+    # The spectrum is periodic: a band at +1/2 meets one at -1/2.
+    first, last = merged[0], merged[-1]
+    if (
+        len(merged) > 1
+        and math.isclose(first.low, -0.5, abs_tol=1e-9)
+        and math.isclose(last.high, 0.5, abs_tol=1e-9)
+        and not math.isclose(first.amplitude, last.amplitude, rel_tol=1e-9, abs_tol=1e-12)
+    ):
+        return None
+    return merged
+
+
+def _grid(bands: Sequence[Band], points: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Sample the bands: frequencies, amplitudes and ripples at `points` points per unit, at least 4 per band."""
+    frequency, amplitude, ripple = [], [], []
+    for band in bands:
+        count = max(4, math.ceil((band.high - band.low) * points) + 1)
+        frequency.append(torch.linspace(band.low, band.high, count, dtype=torch.float64))
+        amplitude.append(torch.full((count,), band.amplitude, dtype=torch.float64))
+        ripple.append(torch.full((count,), band.ripple, dtype=torch.float64))
+    return torch.cat(frequency), torch.cat(amplitude), torch.cat(ripple)
+
+
+def _between(bands: Sequence[Band], points: float) -> torch.Tensor:
+    """Get frequencies of one period, at `points` points per unit, that lie in no band."""
+    frequency = torch.arange(-0.5, 0.5, 1 / points, dtype=torch.float64)
+    inside = torch.zeros_like(frequency, dtype=torch.bool)
+    for band in bands:
+        inside |= (frequency >= band.low) & (frequency <= band.high)
+    return frequency[~inside]
+
+
+def _linear_program(cost: torch.Tensor, matrix: torch.Tensor, bound: torch.Tensor) -> torch.Tensor | None:
+    """Minimize ``cost @ x`` subject to ``matrix @ x <= bound`` (HiGHS), or None if infeasible."""
+    from scipy.optimize import linprog  # imported here: scipy loads slowly
+
+    result = linprog(cost.numpy(), A_ub=matrix.numpy(), b_ub=bound.numpy(), bounds=(None, None), method='highs')
+    return torch.as_tensor(result.x, dtype=torch.float64) if result.success else None
+
+
+def _response(taps: torch.Tensor, frequency: torch.Tensor) -> torch.Tensor:
+    """Get ``Σ_k taps_k exp(-2πi f k)`` at frequencies in cycles per sample."""
+    phase = -2 * math.pi * frequency[:, None] * torch.arange(len(taps), dtype=torch.float64)
+    return torch.polar(torch.ones_like(phase), phase) @ taps.to(torch.complex128)
+
+
+def _meets(taps: torch.Tensor, bands: Sequence[Band]) -> bool:
+    """Check that the magnitude response of the taps stays within each band."""
+    frequency, amplitude, ripple = _grid(bands, _POINTS_PER_TAP * max(len(taps), 8))
+    return bool(((_response(taps, frequency).abs() - amplitude).abs() <= ripple * (1 + 1e-6)).all())
+
+
+def _linear_phase(n: int, bands: Sequence[Band]) -> torch.Tensor | None:
+    """Design a linear-phase filter of `n` taps (conjugate symmetric, so complex for asymmetric bands).
+
+    Minimax: the largest deviation relative to the ripple of its band is minimized by a linear program;
+    between the bands, the response stays below the largest band limit. None if the bands are not met.
+    """
+    frequency, amplitude, ripple = _grid(bands, _POINTS_PER_TAP * n)
+    between = _between(bands, _POINTS_PER_TAP * n)
+    center = (n - 1) / 2
+    lags = center - torch.arange(n // 2, dtype=torch.float64)  # taps k < center, at distance center - k
+
+    def basis(f: torch.Tensor) -> torch.Tensor:
+        angle = 2 * math.pi * f[:, None] * lags
+        columns = [2 * torch.cos(angle), -2 * torch.sin(angle)]
+        return torch.cat(columns + ([torch.ones_like(f)[:, None]] if n % 2 else []), 1)
+
+    # Variables: the coefficients and the relative deviation δ, with |A - a| <= δ ripple in the bands.
+    in_bands = torch.cat((basis(frequency), -ripple[:, None]), 1)
+    upper = torch.cat((in_bands, torch.cat((basis(between), torch.zeros_like(between)[:, None]), 1)))
+    lower = torch.cat((torch.cat((basis(frequency), ripple[:, None]), 1), upper[len(frequency) :]))
+    limit = max(b.amplitude + b.ripple for b in bands)
+    matrix = torch.cat((upper, -lower))
+    bound = torch.cat((amplitude, torch.full_like(between, limit), -amplitude, torch.full_like(between, limit)))
+    cost = torch.zeros(matrix.shape[1], dtype=torch.float64)
+    cost[-1] = 1
+    x = _linear_program(cost, matrix, bound)
+    if x is None or x[-1] > 1:
+        return None
+    half = torch.complex(x[: n // 2], x[n // 2 : 2 * (n // 2)])
+    middle = x[2 * (n // 2) : 2 * (n // 2) + 1].to(torch.complex128) if n % 2 else half[:0]
+    return torch.cat((half, middle, half.conj().flip(0)))
+
+
+def _minimum_phase_filter(n: int, bands: Sequence[Band]) -> torch.Tensor | None:
+    """Design a minimum-phase filter of `n` taps from its squared magnitude, or None if the bands are not met.
+
+    As ``fir_minphase_power`` of the toolbox: the squared magnitude, a Hermitian autocorrelation of
+    ``2n - 1`` lags, is fitted to the squared band limits, kept above 2 % of the narrowest of them so
+    that it can be factored, and its minimum-phase root found with the cepstrum. Of the squared
+    magnitudes within the limits, a linear program finds the one of the lowest power, as the toolbox
+    intends; between the bands, it stays within the lowest and the highest band limit.
+    """
+    points = 16 * _POINTS_PER_TAP * n  # the fine grid that the result must meet
+    frequency, amplitude, ripple = _grid(bands, points)
+    upper, lower = (
+        (amplitude + 0.98 * ripple) ** 2,
+        (amplitude - 0.98 * ripple).clamp_min(0) ** 2,
+    )  # margin for the factor
+    lower = lower.clamp_min(0.02 * float((upper - lower).min()))
+    between = _between(bands, points)
+    frequency = torch.cat((frequency, between))
+    upper = torch.cat((upper, torch.full_like(between, float(upper.max()))))
+    lower = torch.cat((lower, torch.full_like(between, float(lower.min()))))
+    lags = torch.arange(1, n, dtype=torch.float64)
+    angle = 2 * math.pi * frequency[:, None] * lags
+    basis = torch.cat((torch.ones_like(frequency)[:, None], 2 * torch.cos(angle), 2 * torch.sin(angle)), 1)
+    cost = torch.zeros(basis.shape[1], dtype=torch.float64)
+    cost[0] = 1  # the power of the filter, Σ |taps|²
+    # Cutting planes: solve on every 16th point, add the points of the fine grid that the solution violates.
+    active = torch.zeros(len(frequency), dtype=torch.bool)
+    active[::16] = True
+    for _ in range(20):
+        x = _linear_program(
+            cost, torch.cat((basis[active], -basis[active])), torch.cat((upper[active], -lower[active]))
+        )
+        if x is None:
+            return None
+        power = basis @ x
+        slack = 1e-3 * (upper - lower).min()
+        violated = (power > upper + slack) | (power < lower - slack)
+        if not bool(violated[~active].any()):
+            break
+        active |= violated
+    size = max(4096, 1 << (64 * n - 1).bit_length())
+    correlation = torch.zeros(size, dtype=torch.complex128)
+    positive = torch.complex(x[1:n], x[n:])  # P(f) = r_0 + 2 Re Σ r_k exp(-2πi f k)
+    correlation[0] = x[0]
+    correlation[1:n] = positive
+    correlation[size - n + 1 :] = positive.conj().flip(0)
+    power = torch.fft.fft(correlation).real
+    power = power - power.min().clamp_max(0) * (1 + 1e-6)  # non-negative also between the bands
+    taps = _minimum_phase(power.clamp_min(1e-300).sqrt(), n)
+    return taps if _meets(taps, bands) else None
+
+
+def _shifted_linear_phase(n: int, bands: Sequence[Band]) -> torch.Tensor | None:
+    """Design a linear-phase filter with the edge of the period in the widest gap between the bands.
+
+    The amplitude of an even number of taps changes sign from -1/2 to 1/2, so a band across the edge
+    cannot be met; the bands are shifted by ``s`` to put the edge into a gap, and the taps shifted back.
+    """
+    ordered = sorted(bands, key=lambda band: band.low)
+    gaps = [(b.low - a.high, (a.high + b.low) / 2) for a, b in itertools.pairwise(ordered)]
+    gaps.append((ordered[0].low + 1 - ordered[-1].high, (ordered[-1].high + ordered[0].low + 1) / 2))
+    shift = 0.5 - max(gaps)[1]
+    moved = alias_bands([replace(b, low=b.low + shift, high=b.high + shift) for b in bands], 1.0)
+    if moved is None:
+        return None
+    taps = _linear_phase(n, moved)
+    if taps is None:
+        return None
+    phase = -2 * math.pi * shift * (torch.arange(n, dtype=torch.float64) - (n - 1) / 2)  # keeps the symmetry
+    return taps * torch.polar(torch.ones_like(phase), phase)
+
+
+def _design(n: int, bands: Sequence[Band], filter_type: SpectralFilter) -> torch.Tensor | None:
+    if filter_type == 'linear':
+        taps = _shifted_linear_phase(n, bands)
+        return taps if taps is not None and _meets(taps, bands) else None
+    taps = _minimum_phase_filter(n, bands)
+    if taps is None or filter_type == 'min':
+        return taps
+    return taps.conj().flip(0)  # maximum phase, the same magnitude
+
+
+def spectral_filter(
+    bands: Sequence[Band],
+    num_taps: int | None = None,
+    *,
+    filter_type: SpectralFilter = 'min',
+    max_taps: int = 32,
+) -> torch.Tensor:
+    """Design a multiband FIR filter whose magnitude response stays within bands.
+
+    The response is ``H(f) = Σ_k taps_k exp(-2πi f k)`` at ``f`` in cycles per sample. Bands that are
+    not symmetric about 0 give complex taps. Linear programs (scipy's HiGHS) find minimum- and
+    maximum-phase filters of the lowest power and minimax linear-phase filters; the toolbox of Kerr and
+    Larson reaches similar filters with complex Parks-McClellan designs, so the taps differ slightly.
+
+    Parameters
+    ----------
+    bands
+        Bands in cycles per sample, within ``[-1/2, 1/2]`` (see `alias_bands`).
+    num_taps
+        Number of taps; None: the fewest that meet the bands, up to `max_taps`.
+    filter_type
+        ``'min'``: minimum phase, the largest taps first; ``'max'``: maximum phase, its reverse;
+        ``'linear'``: linear phase, conjugate symmetric.
+    max_taps
+        Most taps to try without `num_taps`.
+
+    Returns
+    -------
+        The taps, complex128.
+    """
+    if filter_type not in ('min', 'max', 'linear'):
+        raise ValueError(f"Unknown spectral filter {filter_type!r}; use 'min', 'max' or 'linear'")
+    if not bands or any(band.low < -0.5 - 1e-12 or band.high > 0.5 + 1e-12 for band in bands):
+        raise ValueError('Give bands within [-1/2, 1/2] cycles per sample')
+    if num_taps is not None:
+        if num_taps < 1:
+            raise ValueError('A filter needs at least one tap')
+        taps = _design(num_taps, bands, filter_type)
+        if taps is None:
+            raise ValueError(f'No filter of {num_taps} taps meets the bands: use more taps or larger ripples')
+        return taps
+    # More taps meet the bands if fewer do (one more for minimum phase, two more, one per side, for linear
+    # phase): double the number of taps until the bands are met, then bisect; for linear phase separately
+    # for odd and even numbers.
+    found: list[tuple[int, torch.Tensor]] = []
+    for numbers in (
+        [list(range(1, max_taps + 1))]
+        if filter_type != 'linear'
+        else [
+            list(range(1, max_taps + 1, 2)),
+            list(range(2, max_taps + 1, 2)),
+        ]
+    ):
+        if not numbers:
+            continue
+        failed, index = -1, 0
+        best = _design(numbers[0], bands, filter_type)
+        while best is None and index < len(numbers) - 1:
+            failed, index = index, min(2 * index + 1, len(numbers) - 1)
+            best = _design(numbers[index], bands, filter_type)
+        if best is None:
+            continue
+        while index - failed > 1:  # numbers[index] meets the bands, numbers[failed] does not
+            middle = (failed + index) // 2
+            taps = _design(numbers[middle], bands, filter_type)
+            if taps is None:
+                failed = middle
+            else:
+                index, best = middle, taps
+        found.append((numbers[index], best))
+    if not found:
+        raise ValueError(f'No filter of up to {max_taps} taps meets the bands: allow more taps or larger ripples')
+    return min(found, key=lambda item: item[0])[1]
+
+
+def spectral_correction(
+    taps: torch.Tensor,
+    offsets: torch.Tensor,
+    bands: Sequence[Band],
+    *,
+    alternate: bool = False,
+    regularization: float = 0.0,
+) -> torch.Tensor:
+    """Get taps for samples that play off the sub-pulse centers, with the response of `taps` in the bands.
+
+    The spectral response of a spectral-spatial pulse is that of its taps if each sub-pulse plays at one
+    instant. A sample that plays ``offset`` periods after its sub-pulse center sees taps at the times
+    ``k + offset``; the least-squares taps for these times keep the response within the bands
+    (``ss_spect_correct`` of the toolbox).
+
+    Parameters
+    ----------
+    taps
+        Taps of the filter, one per sub-pulse `(n,)`.
+    offsets
+        Time of each sample after the center of its sub-pulse, in periods `(m,)`.
+    bands
+        Bands in cycles per period, not folded: the response is not periodic once the samples are offset.
+    alternate
+        Offsets alternate in sign from sub-pulse to sub-pulse, as on an echo-planar gradient.
+    regularization
+        Tikhonov weight added to the normal equations, as the toolbox's regularization of echo-planar pulses.
+
+    Returns
+    -------
+        The taps of each sample `(m, n)`.
+    """
+    n = len(taps)
+    if n == 0 or not bands:
+        raise ValueError('Give taps and bands')
+    width = sum(band.high - band.low for band in bands)
+    spacing = width / (15 * n)
+    frequency = torch.cat(
+        [
+            torch.linspace(band.low, band.high, math.ceil((band.high - band.low) / spacing) + 1, dtype=torch.float64)
+            for band in bands
+        ]
+    )
+    index = torch.arange(n, dtype=torch.float64)
+    sign = (-1.0) ** index if alternate else torch.ones_like(index)
+    times = index + offsets.to(torch.float64)[:, None] * sign  # (m, n)
+    phase = -2 * math.pi * frequency[:, None] * index
+    reference = torch.polar(torch.ones_like(phase), phase) @ taps.to(torch.complex128)
+    phase = -2 * math.pi * frequency[None, :, None] * times[:, None, :]
+    actual = torch.polar(torch.ones_like(phase), phase)  # (m, frequencies, n)
+    if regularization == 0:
+        return torch.einsum('mnf,f->mn', torch.linalg.pinv(actual), reference)
+    gram = actual.mH @ actual + regularization * torch.eye(n, dtype=torch.complex128)
+    return torch.linalg.solve(gram, torch.einsum('mfn,f->mn', actual.conj(), reference))

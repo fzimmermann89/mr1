@@ -123,6 +123,51 @@ model = mr1.PDGSignalModel(seq, fov=SpatialDimension(3 * thickness, fov, fov), s
 (`header.acq_info.acquisition_time_stamp`, from the start of the sequence [s]) and its dwell time
 (`header.acq_info.sample_time_us`).
 
+## RF pulse design
+
+`mr1.seq.rf` designs pulses and verifies them, in torch:
+
+- `rf.slr`: Shinnar-Le Roux pulses (as sigpy's `dzrf`) for excitation, refocusing, inversion and saturation, with
+  linear-phase (least squares, windowed sinc), minimum- or maximum-phase filters; differentiable with respect to the
+  flip angle.
+- `rf.small_tip`: a fit to any target profile in the small-tip approximation, by regularized least squares;
+  differentiable with respect to target, weights, offsets and regularization.
+- `rf.spsp`: spectral-spatial excitation, a flip angle per frequency band in a slice (e.g. one metabolite of
+  hyperpolarized 13C), on a flyback or echo-planar gradient, as the toolbox of Kerr and Larson: the sampling
+  frequency, the spectral filter (minimum, maximum or linear phase, or given taps), VERSE onto the ramps, the
+  spectral correction and the rewinder. Its parts are public: `rf.spectral_filter`, `rf.alias_bands`,
+  `rf.spectral_correction`, `rf.verse`.
+- `rf.slice_select`: the slice-select gradient and rephaser of any pulse, on any channel.
+- `rf.profile`: the exact rotation of a shaped pulse with its gradients, off-resonance and B1, as the model
+  simulates it.
+
+Profiles are complex flip angles θ·exp(iφ) with φ the RF phase, in Pulseq's sense (see Conventions), referenced to
+the pulse center: the middle of linear-phase pulses, the isodelay of the others.
+
+```python
+rf = pp.rf.slr(math.radians(90), 2e-3, time_bw_product=6, filter_type='min')
+rf, gz, gz_rephase = pp.rf.slice_select(rf, 5e-3, time_bw_product=6)
+z = torch.linspace(-0.01, 0.01, 201, dtype=torch.float64)  # [m]
+profile = pp.rf.profile(rf, gz, position=torch.stack((z, 0 * z, 0 * z), -1))
+profile.flip_angle, profile.phase, profile.mxy, profile.mz, profile.refocusing
+
+passband, stopband = z.abs() <= 2.5e-3, z.abs() >= 4.5e-3  # a custom profile
+rf = pp.rf.small_tip(
+    math.radians(10) * passband,
+    5e5 * z,
+    5.12e-3,  # offsets G·z [Hz]
+    weight=(passband | stopband).double(),
+    dwell=1e-5,
+)
+
+# lactate (395 Hz above pyruvate at 3 T) at 30°, in a 2 cm slice; pyruvate, its hydrate, alanine and
+# bicarbonate not at all: bands [Hz] with a flip angle and its ripple [rad]
+system = pp.Opts(max_grad=32, grad_unit='mT/m', max_slew=120, slew_unit='T/m/s', gamma=10.7084e6, b0=3)
+lactate = pp.rf.Band(375, 415, math.radians(30), math.radians(1.5))
+others = [pp.rf.Band(f - 20, f + 20, 0, math.radians(0.3)) for f in (0, 260, 185, -320)]
+pulse = pp.rf.spsp([lactate, *others], 20e-3, system=system)  # .rf, .gradient (with the rewinder), .taps
+```
+
 ## Pools: chemical shift, exchange and hyperpolarization
 
 The tissue components of a voxel can be pools, e.g. the metabolites of a hyperpolarized 13C experiment. Each pool
