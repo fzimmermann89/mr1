@@ -85,7 +85,7 @@ def weights(
     if motion is not None:
         cycles = cycles + motion
     angle = (-2 * math.pi) * cycles
-    magnitude = torch.exp(-(decay[0] * voxel_decay[0] + decay[1] * voxel_decay[1] + decay[2] * voxel_decay[2]))
+    magnitude = torch.exp(-(sum(decay[i] * voxel_decay[i] for i in range(voxel_decay.shape[0]))))
     return magnitude * torch.cos(angle), magnitude * torch.sin(angle)
 
 
@@ -181,7 +181,7 @@ def adjoint_voxels(
     log_gradient = x_re[:, :, None] * a_re + x_im[:, :, None] * a_im
     cycles_gradient = (-2 * math.pi) * (x_re[:, :, None] * a_im - x_im[:, :, None] * a_re)
     rows = [a_re.sum(2), a_im.sum(2)]
-    rows += [-(log_gradient * decay[:, None, :, i]).sum(2) for i in range(3)]
+    rows += [-(log_gradient * decay[:, None, :, i]).sum(2) for i in range(voxel_decay.shape[0])]
     rows += [(cycles_gradient * phase[:, None, :, i]).sum(2) for i in range(5)]
     v_re = scale[:, None] * (x_re[:, :, None] * w_re - x_im[:, :, None] * w_im)
     v_im = scale[:, None] * (x_re[:, :, None] * w_im + x_im[:, :, None] * w_re)
@@ -229,7 +229,7 @@ def adjoint_pairs(
     pair_log = v_re * y_re + v_im * y_im  # without the scale
     pair_cycles = (-2 * math.pi) * scale[:, :, None] * (v_re * y_im - v_im * y_re)
     pairs = [pair_log.sum(2)]
-    pairs += [-(scale[:, :, None] * pair_log * voxel_decay[i]).sum(2) for i in range(3)]
+    pairs += [-(scale[:, :, None] * pair_log * voxel_decay[i]).sum(2) for i in range(voxel_decay.shape[0])]
     pairs += [(pair_cycles * voxel_phase[i]).sum(2) for i in range(5)]
     return torch.stack(pairs)
 
@@ -335,8 +335,10 @@ class Readout(torch.autograd.Function):
         by_voxels = any(ctx.needs_input_grad[i] for i in (1, 2, 6, 7, 8, 9, 10))
         by_pairs = any(ctx.needs_input_grad[3:6])
         seed_re, seed_im = torch.zeros_like(measured_re), torch.zeros_like(measured_im)
-        pair_gradient = torch.zeros((9, len(plan.pair_sample)), dtype=scale.dtype, device=scale.device)
-        voxel_gradient = torch.zeros((8, coil_re.shape[0]), dtype=scale.dtype, device=scale.device)
+        pair_gradient = torch.zeros(
+            (6 + decay.shape[-1], len(plan.pair_sample)), dtype=scale.dtype, device=scale.device
+        )
+        voxel_gradient = torch.zeros((5 + decay.shape[-1], coil_re.shape[0]), dtype=scale.dtype, device=scale.device)
         coil_gradient = torch.zeros((2, *coil_re.shape), dtype=scale.dtype, device=scale.device)
         motion_gradient = None if motion is None else torch.zeros_like(motion)
         for first_row, rows, first_pair, samples in blocks(plan, coil_re.shape[0]):
@@ -372,11 +374,11 @@ class Readout(torch.autograd.Function):
             None,
             seed_re,
             seed_im,
-            pair_gradient[4:].T,
-            pair_gradient[1:4].T,
+            pair_gradient[1 + decay.shape[-1] :].T,
+            pair_gradient[1 : 1 + decay.shape[-1]].T,
             pair_gradient[0],
-            voxel_gradient[3:],
-            voxel_gradient[:3],
+            voxel_gradient[decay.shape[-1] :],
+            voxel_gradient[: decay.shape[-1]],
             coil_gradient[0],
             coil_gradient[1],
             motion_gradient,
@@ -414,10 +416,12 @@ def measure(
         measured_re,
         measured_im,
         torch.cat((pairs.tau[:, None], pairs.k, pairs.time[:, None]), dim=1).to(dtype),
-        torch.stack((pairs.tau.abs(), pairs.time, pairs.b), dim=1).to(dtype),
+        torch.cat(
+            (pairs.tau.abs()[:, None], pairs.time[:, None], pairs.b[:, None] if pairs.b.ndim == 1 else pairs.b), dim=1
+        ).to(dtype),
         pairs.scale.to(dtype),
         torch.cat((voxels.b0[None], voxels.pos.T, shift[None])),
-        torch.stack((voxels.r2dash, voxels.r2, voxels.d)),
+        torch.cat((voxels.r2dash[None], voxels.r2[None], voxels.diffusion_rates)),
         coil.real.contiguous(),
         coil.imag.contiguous(),
         motion,

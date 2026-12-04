@@ -146,6 +146,18 @@ spectrally selective pulses act as they are played. Transverse magnetization doe
 pool loses it at the rate to pools of another chemical shift (slow exchange). Relaxation and exchange during the
 pulses are neglected unless the pulses are split (`max_pulse_segment`).
 
+For two pools at equilibrium, pass `exchange_rate=k01` to `PDGSignalModel`. The forward rate in s⁻¹
+can be a scalar or a spatial map. The reverse rate follows detailed balance,
+`k10 = k01 * abs(m0[0]) / abs(m0[1])`. Exchanging pools must share B0 and T2′. Use the
+`chemical_shift` map for pool-specific resonance offsets.
+
+Use `adc` for isotropic diffusion, or pass `diffusion_tensor=D` to `PDGSignalModel` for anisotropic
+diffusion. The final two dimensions of `D` form a symmetric positive semidefinite 3×3 matrix
+in (z, y, x) coordinates, in m²/s. The leading dimensions broadcast over the tissue maps.
+Each pathway accumulates a b-matrix and attenuates by `exp(-sum(B * D))`. The rate and tensor
+support gradients. The prepass estimates state importance with independent pools and zero
+diffusion for tensor maps. Use `Pruning.none()` on short sequences to check pruning accuracy.
+
 ## Conventions
 
 RF and ADC events mean what Pulseq defines: a pulse is `signal · exp(i (phase offset + 2π f t))` with `t` from the
