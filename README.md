@@ -142,13 +142,18 @@ the pulse center: the middle of linear-phase pulses, the isodelay of the others.
 ```python
 rf = pp.rf.slr(math.radians(90), 2e-3, time_bw_product=6, filter_type='min')
 rf, gz, gz_rephase = pp.rf.slice_select(rf, 5e-3, time_bw_product=6)
-z = torch.linspace(-0.01, 0.01, 201, dtype=torch.float64)            # [m]
+z = torch.linspace(-0.01, 0.01, 201, dtype=torch.float64)  # [m]
 profile = pp.rf.profile(rf, gz, position=torch.stack((z, 0 * z, 0 * z), -1))
 profile.flip_angle, profile.phase, profile.mxy, profile.mz, profile.refocusing
 
-passband, stopband = z.abs() <= 2.5e-3, z.abs() >= 4.5e-3             # a custom profile
-rf = pp.rf.small_tip(math.radians(10) * passband, 5e5 * z, 5.12e-3,  # offsets G·z [Hz]
-                     weight=(passband | stopband).double(), dwell=1e-5)
+passband, stopband = z.abs() <= 2.5e-3, z.abs() >= 4.5e-3  # a custom profile
+rf = pp.rf.small_tip(
+    math.radians(10) * passband,
+    5e5 * z,
+    5.12e-3,  # offsets G·z [Hz]
+    weight=(passband | stopband).double(),
+    dwell=1e-5,
+)
 ```
 
 ## Pools: chemical shift, exchange and hyperpolarization
