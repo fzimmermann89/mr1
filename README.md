@@ -179,9 +179,9 @@ print(report)
 Errors are relative to the strongest ADC of each component, so a suppressed metabolite or a nulled echo neither
 inflates nor hides them, and the phase of ADCs below `phase_floor` of the strongest is not reported. The error of
 the tightest setting from the reference is what no setting of the ladders reduces: a looser setting whose
-difference from the tightest is below it is `'within reference error'`; one that agrees with the reference better
-than the tightest setting does is `'closer to reference'` (the reference makes the same approximation, or the
-tightest setting is wrong); a ladder whose last step exceeds `tolerance` marks the tightest setting as unconverged.
+difference from the tightest is below it is `'within reference error'`; one whose difference from the reference is
+less than half that of the tightest setting is `'closer to reference'` (the reference makes the same approximation,
+or the tightest setting is wrong); a ladder whose last step exceeds `tolerance` marks the tightest setting as unconverged.
 
 ## Conventions
 
