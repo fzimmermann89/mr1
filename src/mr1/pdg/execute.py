@@ -30,6 +30,23 @@ def within_repetitions(plan: ExecutionPlan, values: torch.Tensor) -> torch.Tenso
     return total - before[plan.event_repetition]
 
 
+def moments(plan: ExecutionPlan, seq: EventSequence) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Get the gradient moments at the end of every event, relative to the start of its repetition, in float64.
+
+    Within an event, k is taken to change linearly.
+
+    Returns
+    -------
+        k (z, y, x) [cycles/m] and time [s] `(events, 4)`, ∫ k dt `(events, 3)` and ∫ |k|² dt `(events,)`.
+    """
+    step = torch.cat((seq.gradm, seq.event_time[:, None]), dim=1).double()
+    end = within_repetitions(plan, step)
+    k_start, k_end, duration = (end - step)[:, :3], end[:, :3], step[:, 3]
+    first = within_repetitions(plan, duration[:, None] * (k_start + k_end) / 2)
+    second = within_repetitions(plan, duration * (k_start.square() + k_start * k_end + k_end.square()).sum(1) / 3)
+    return end, first, second
+
+
 def trajectories(
     plan: ExecutionPlan, seq: EventSequence, voxels: Voxels
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, readout.Pairs]:
@@ -52,14 +69,7 @@ def trajectories(
         ``exponents``: what multiplies the rates (D, R1, R2) in the decay of every state over its
         repetition, `(states, 3)`. ``duration``: duration of every repetition [s]. The readout pairs.
     """
-    # Moment and time at the end of every event, relative to the start of its repetition.
-    step = torch.cat((seq.gradm, seq.event_time[:, None]), dim=1).double()
-    end = within_repetitions(plan, step)
-    k_start, k_end, duration = (end - step)[:, :3], end[:, :3], step[:, 3]
-    first = within_repetitions(plan, duration[:, None] * (k_start + k_end) / 2)  # ∫ k dt
-    second = within_repetitions(
-        plan, duration * (k_start.square() + k_start * k_end + k_end.square()).sum(1) / 3
-    )  # ∫ |k|² dt
+    end, first, second = moments(plan, seq)
     total, first_total, second_total = end[plan.last_event], first[plan.last_event], second[plan.last_event]
 
     # A state starts at sign · (start of its parent + what the parent moved in its repetition). This
@@ -210,6 +220,74 @@ def motion_phase(
     return cycles[plan.last_event], cycles[plan.adc_event]
 
 
+@dataclass(frozen=True)
+class LoopInputs:
+    """What the loop over repetitions and the readout need, see `loop_inputs`."""
+
+    initial: torch.Tensor
+    """Initial value of ``Z(0, 0)``, complex `(voxels,)`; Z stands for Mz / 2."""
+    coefficients: torch.Tensor
+    """RF coefficients of every pulse with the phase of the repetition before it, complex `(repetitions, 6, voxels)`."""
+    exponents: torch.Tensor
+    """Decay exponents of every state over its repetition, `(states, 3)`, see `trajectories`."""
+    kt: torch.Tensor
+    """k (z, y, x) [cycles/m] and τ [s] of every state at the start of its repetition, `(states, 4)`, float64."""
+    duration: torch.Tensor
+    """Duration of every repetition [s], float64."""
+    pairs: readout.Pairs
+    """The readout pairs."""
+    relaxation: Relaxation
+    """Relaxation and exchange over the repetition before each pulse."""
+    motion: torch.Tensor | None
+    """Phase of moving voxels at every ADC sample since its pulse [cycles], `(samples, voxels)`, or None."""
+
+
+def loop_inputs(
+    plan: ExecutionPlan,
+    seq: EventSequence,
+    voxels: Voxels,
+    initial_mag: torch.Tensor | None = None,
+    voxel_motion: VoxelMotion | None = None,
+    pulses: PulseModel = 'shaped',
+) -> LoopInputs:
+    """Get the inputs of the loop over repetitions and of the readout, see `execute` for the parameters."""
+    if voxels.device != plan.device or seq.device != plan.device:
+        raise ValueError(f'The plan is on {plan.device}, the sequence on {seq.device}, the voxels on {voxels.device}')
+    if seq.event_counts != plan.event_counts or not torch.equal(seq.adc, plan.adc):
+        raise ValueError('The event layout of the sequence differs from that of the plan: build a new plan')
+    dtype, complex_dtype = voxels.dtype, voxels.complex_dtype
+
+    kt, exponents, duration, pairs = trajectories(plan, seq, voxels)
+    coefficients = rf_coefficients(seq, voxels, pulses)
+    motion, over_repetition = None, None
+    if voxel_motion is not None:
+        over_repetition, motion = motion_phase(plan, seq, voxels, voxel_motion)
+    if voxels.shift is not None:
+        # Unlike B0, which acts on the dephasing time τ of a state at the readout, the chemical shift rotates
+        # the magnetization itself, so it stays with the pool when longitudinal magnetization exchanges.
+        turns = duration[:, None] * voxels.shift.double()
+        turns = (turns - turns.detach().round()).to(dtype)
+        over_repetition = turns if over_repetition is None else over_repetition + turns
+    if over_repetition is not None:
+        # The pulse reads transverse states (relations ++, z+ and, conjugated, -+) with the phase of
+        # the repetition before it.
+        moved = torch.polar(torch.ones_like(over_repetition), (-2 * math.pi) * over_repetition)
+        moved = torch.cat((torch.ones_like(moved[:1]), moved[:-1]))
+        one = torch.ones_like(moved)
+        coefficients = coefficients * torch.stack((moved, one, moved, one, moved.conj(), one), dim=1)
+
+    # Relaxation in the repetition before every pulse; Z stands for Mz / 2.
+    relax = relaxation(voxels, duration)
+    if initial_mag is None:
+        initial_mag = voxels.initial
+    initial = (
+        torch.full((len(voxels),), 0.5, dtype=complex_dtype, device=plan.device)
+        if initial_mag is None
+        else initial_mag.to(complex_dtype) / 2
+    )
+    return LoopInputs(initial, coefficients, exponents.to(dtype), kt, duration, pairs, relax, motion)
+
+
 def execute(
     plan: ExecutionPlan,
     seq: EventSequence,
@@ -244,47 +322,15 @@ def execute(
     -------
         The signal of every ADC sample (in time order) and coil, complex `(samples, coils)`.
     """
-    if voxels.device != plan.device or seq.device != plan.device:
-        raise ValueError(f'The plan is on {plan.device}, the sequence on {seq.device}, the voxels on {voxels.device}')
-    if seq.event_counts != plan.event_counts or not torch.equal(seq.adc, plan.adc):
-        raise ValueError('The event layout of the sequence differs from that of the plan: build a new plan')
-    dtype, complex_dtype = voxels.dtype, voxels.complex_dtype
-
-    _, exponents, duration, pairs = trajectories(plan, seq, voxels)
-    coefficients = rf_coefficients(seq, voxels, pulses)
-    motion, over_repetition = None, None
-    if voxel_motion is not None:
-        over_repetition, motion = motion_phase(plan, seq, voxels, voxel_motion)
-    if voxels.shift is not None:
-        # Unlike B0, which acts on the dephasing time τ of a state at the readout, the chemical shift rotates
-        # the magnetization itself, so it stays with the pool when longitudinal magnetization exchanges.
-        turns = duration[:, None] * voxels.shift.double()
-        turns = (turns - turns.detach().round()).to(dtype)
-        over_repetition = turns if over_repetition is None else over_repetition + turns
-    if over_repetition is not None:
-        # The pulse reads transverse states (relations ++, z+ and, conjugated, -+) with the phase of
-        # the repetition before it.
-        moved = torch.polar(torch.ones_like(over_repetition), (-2 * math.pi) * over_repetition)
-        moved = torch.cat((torch.ones_like(moved[:1]), moved[:-1]))
-        one = torch.ones_like(moved)
-        coefficients = coefficients * torch.stack((moved, one, moved, one, moved.conj(), one), dim=1)
-
-    # Relaxation in the repetition before every pulse; Z stands for Mz / 2.
-    relax = relaxation(voxels, duration)
-    if initial_mag is None:
-        initial_mag = voxels.initial
-    initial = (
-        torch.full((len(voxels),), 0.5, dtype=complex_dtype, device=plan.device)
-        if initial_mag is None
-        else initial_mag.to(complex_dtype) / 2
-    )
+    inputs = loop_inputs(plan, seq, voxels, initial_mag, voxel_motion, pulses)
+    relax = inputs.relaxation
     measured_re, measured_im = Loop.apply(
         plan,
-        initial.real.contiguous(),
-        initial.imag.contiguous(),
-        coefficients.real.contiguous(),
-        coefficients.imag.contiguous(),
-        exponents.to(dtype),
+        inputs.initial.real.contiguous(),
+        inputs.initial.imag.contiguous(),
+        inputs.coefficients.real.contiguous(),
+        inputs.coefficients.imag.contiguous(),
+        inputs.exponents,
         relax.rates,
         relax.regrowth,
         relax.exchange,
@@ -292,6 +338,6 @@ def execute(
     )
     if relax.exchange is not None:  # the readout decays with the R2 that includes the exchange
         voxels = dataclasses.replace(voxels, r2=relax.rates[2])
-    signal = readout.measure(plan, pairs, voxels, measured_re, measured_im, motion)
+    signal = readout.measure(plan, inputs.pairs, voxels, measured_re, measured_im, inputs.motion)
     receiver = seq.adc_phase[plan.adc_event]
-    return signal * torch.polar(torch.ones_like(receiver), receiver).to(complex_dtype)[:, None]
+    return signal * torch.polar(torch.ones_like(receiver), receiver).to(voxels.complex_dtype)[:, None]
