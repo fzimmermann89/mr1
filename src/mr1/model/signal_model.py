@@ -14,10 +14,12 @@ from mr2.data.acq_filters import is_image_acquisition
 from mr2.operators.SignalModel import SignalModel
 from typing_extensions import Self
 
+from mr1.inspection import Checkpoint, nearest_voxels
 from mr1.model.phantom import MAP_NAMES, SimPhantom, make_voxels, maps_shape
 from mr1.pdg.data import Voxels, VoxelShape
 from mr1.pdg.execute import PulseModel, execute
 from mr1.pdg.graph import ExecutionPlan, Pruning, Tissue, build_plan
+from mr1.pdg.inspection import PDGInspector, PDGMagnetization
 from mr1.pdg.lowering import EventSequence, lower
 from mr1.seq.layout import AcquisitionFilter, ReadoutLayout, encoding_matrix
 from mr1.seq.sequence import Sequence
@@ -387,20 +389,67 @@ class PDGSignalModel(
             header.protocol_name = str(protocol_name)
         return KData(header, data, trajectory)
 
-    def _simulate(
-        self, maps: Maps, acquisition_filter_criterion: AcquisitionFilter | None = is_image_acquisition
-    ) -> tuple[torch.Tensor, EventSequence, ReadoutLayout]:
-        """Simulate; return the data, the lowered sequence and the readout layout of the current sequence."""
-        device = maps['m0'].device  # ty: ignore[missing-union-attribute]
-        events = lower(self.sequence, self.max_pulse_segment).to(device)
+    def _current_plan(self, maps: Maps, events: EventSequence) -> ExecutionPlan:
+        """Get the plan for these maps and the lowered sequence, built again as `rebuild` says."""
         plan = self.plan
-        key = self._plan_rebuild_key(events, maps, device)
+        key = self._plan_rebuild_key(events, maps, events.device)
         stale = plan is None or self._plan_key != key
         if self.rebuild == 'never' and stale and plan is not None:
             raise ValueError("The sequence layout or model settings changed; call build_plan (rebuild='never')")
         if stale or self.rebuild == 'always':
             plan = self._build_plan(maps, events)
         assert plan is not None  # mypy
+        return plan
+
+    def inspect(
+        self,
+        checkpoints: SequenceType[Checkpoint],
+        positions: torch.Tensor,
+        m0: torch.Tensor,
+        t1: torch.Tensor,
+        t2: torch.Tensor,
+        t2dash: torch.Tensor | None = None,
+        adc: torch.Tensor | None = None,
+        b0: torch.Tensor | None = None,
+        relative_b1: torch.Tensor | None = None,
+        initial: torch.Tensor | None = None,
+        chemical_shift: torch.Tensor | None = None,
+        exchange: torch.Tensor | None = None,
+    ) -> PDGMagnetization:
+        """Inspect the magnetization at checkpoints of the sequence, for debugging; see `mr1.inspection`.
+
+        Simulates only the voxels at ``positions``, with the plan of the model: with pruning, states that do not
+        matter for the signal are missing from the magnetization (see `mr1.pdg.inspection`). Does not change the
+        simulation of the signal.
+
+        Parameters
+        ----------
+        checkpoints
+            Where to inspect, e.g. ``Checkpoint.after(0)`` or ``Checkpoint.at(0, te, name='echo')``.
+        positions
+            Positions [m] (z, y, x), `(positions, 3)`: the voxels nearest to them are inspected.
+        m0, t1, t2, t2dash, adc, b0, relative_b1, initial, chemical_shift, exchange
+            Parameter maps, see `__call__`.
+
+        Returns
+        -------
+            The magnetization and the states of the voxels `(components · positions)`, ordered
+            `(components, positions)` for several tissue components or pools, see `mr1.inspection.nearest_voxels`.
+        """
+        maps = _pack_maps(m0, t1, t2, t2dash, adc, b0, relative_b1, initial, chemical_shift, exchange)
+        events = lower(self.sequence, self.max_pulse_segment).to(m0.device)
+        plan = self._current_plan(maps, events)
+        voxels = make_voxels(maps, self.fov, self.csm, self.voxel_shape, self.m0_threshold, self.slice_samples)
+        inspector = PDGInspector(self.sequence, plan, self.pulses, self.max_pulse_segment)
+        return inspector(voxels, checkpoints, nearest_voxels(voxels, positions))
+
+    def _simulate(
+        self, maps: Maps, acquisition_filter_criterion: AcquisitionFilter | None = is_image_acquisition
+    ) -> tuple[torch.Tensor, EventSequence, ReadoutLayout]:
+        """Simulate; return the data, the lowered sequence and the readout layout of the current sequence."""
+        device = maps['m0'].device  # ty: ignore[missing-union-attribute]
+        events = lower(self.sequence, self.max_pulse_segment).to(device)
+        plan = self._current_plan(maps, events)
         encoding_fov = self.fov if self.sequence.fov is None else self.sequence.fov
         layout = ReadoutLayout(
             events.acquisitions, events.labels, encoding_fov, acquisition_filter_criterion, events.acq_info

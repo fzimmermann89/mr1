@@ -4,7 +4,9 @@ Steps point isochromats through the block sequence on a fine time grid, in time
 order: relaxation for half a step, the exact rotation about the effective field
 of RF, gradient and off-resonance, relaxation for the other half. No phase
 graph, no events, no pulse centers. Only the waveform evaluation (RF samples,
-gradient moments, ADC times) comes from `mr1.pdg.lowering`.
+gradient moments, ADC times) comes from `mr1.pdg.lowering`. `BlochInspector`
+records the isochromats at checkpoints, the direct counterpart of
+`mr1.pdg.PDGInspector`.
 
 Several pools per isochromat follow the Bloch-McConnell equations: each pool has
 its chemical shift and relaxation times, and all components of the magnetization
@@ -12,10 +14,12 @@ exchange between the pools.
 """
 
 import math
+from collections.abc import Sequence as SequenceType
 
 import torch
 
-from mr1.pdg import lowering
+from mr1.inspection import Checkpoint, Magnetization
+from mr1.pdg import Voxels, lowering
 from mr1.seq import Sequence
 
 
@@ -105,6 +109,30 @@ def simulate_pools(
     step
         Time step [s].
     """
+    adc_time, adc_phase, _ = lowering.adc_samples(lowering.Timing(seq), seq.larmor_frequency)
+    m = evolve(seq, pos, b0, b1, shift, t1, t2, exchange, initial, equilibrium, transverse_exchange, adc_time, step)
+    return (torch.complex(m[..., 0], m[..., 1]) * torch.exp(1j * adc_phase.double())[:, None, None]).transpose(1, 2)
+
+
+def evolve(
+    seq: Sequence,
+    pos: torch.Tensor,
+    b0: torch.Tensor,
+    b1: torch.Tensor,
+    shift: list[float],
+    t1: list[float],
+    t2: list[float],
+    exchange: torch.Tensor | None,
+    initial: list[float] | None,
+    equilibrium: list[float] | None,
+    transverse_exchange: bool,
+    times: torch.Tensor,
+    step: float = 1e-6,
+) -> torch.Tensor:
+    """Get ``(Mx, My, Mz)`` of each isochromat and pool at ``times`` [s] from the start of the sequence.
+
+    In the engine's sense of rotation, `(times, voxels, pools, 3)`; see `simulate_pools` for the parameters.
+    """
     timing = lowering.Timing(seq)
     start = timing.start
     total = float(start[-1] + timing.duration[-1])
@@ -122,10 +150,11 @@ def simulate_pools(
         rf[round(first) : round(first) + count] = rotation[cell : cell + count]
         cell += count
 
-    adc_time, adc_phase, _ = lowering.adc_samples(timing, seq.larmor_frequency)
-    sample_step = adc_time.double() / step
-    assert torch.allclose(sample_step, sample_step.round(), atol=1e-6), 'ADC samples off the time grid'
-    sample_at = {int(i): k for k, i in enumerate(sample_step.round().long().tolist())}
+    at_step = times.double() / step
+    assert torch.allclose(at_step, at_step.round(), atol=1e-6), 'Times off the time grid'
+    record: dict[int, list[int]] = {}
+    for k, i in enumerate(at_step.round().long().tolist()):
+        record.setdefault(i, []).append(k)
 
     pools = len(shift)
     ones = torch.ones(pools, dtype=torch.float64)
@@ -145,13 +174,12 @@ def simulate_pools(
 
     m = torch.zeros(len(pos), pools, 3, dtype=torch.float64)
     m[..., 2] = ones if initial is None else torch.tensor(initial, dtype=torch.float64)
-    out = torch.zeros(len(adc_time), pools, len(pos), dtype=torch.complex128)
+    out = torch.zeros(len(times), len(pos), pools, 3, dtype=torch.float64)
     pos, b1 = pos.double(), b1.to(torch.complex128)
     off_resonance = b0.double()[:, None] + torch.tensor(shift, dtype=torch.float64)
     for i in range(steps + 1):
-        if i in sample_at:
-            k = sample_at[i]
-            out[k] = (torch.complex(m[..., 0], m[..., 1]) * torch.exp(1j * adc_phase[k].double())).T
+        for k in record.get(i, []):
+            out[k] = m
         if i == steps:
             break
         field = (rf[i] * b1)[:, None].expand(-1, pools)
@@ -231,3 +259,73 @@ def simulate_pulseq(
         field = rf[i] * b1
         m = _rotate(m, torch.stack((field.real, field.imag, 2 * math.pi * (moment[i] @ pos.T + b0 * step)), -1))
     return out
+
+
+class BlochInspector:
+    """`mr1.inspection.Inspector` by stepping isochromats: the magnetization read off at the checkpoints.
+
+    The voxels must be point isochromats without R2' and diffusion, and all voxels of a pool must share their
+    relaxation times, chemical shift, magnetization and exchange rates. Transverse magnetization stays in its
+    pool (the slow-exchange limit, as in the engine).
+    """
+
+    def __init__(self, seq: Sequence, step: float = 1e-6) -> None:
+        """Get the times of the pulses and ADC samples of ``seq``."""
+        self.seq, self.step = seq, step
+        timing = lowering.Timing(seq)
+        self.center, *_, shapes = lowering.pulses(timing, seq.larmor_frequency, None)
+        self.halves = shapes.halves
+        self.adc_time = lowering.adc_samples(timing, seq.larmor_frequency)[0]
+
+    def time(self, checkpoint: Checkpoint) -> float:
+        """Get the time of a checkpoint from the start of the sequence [s]."""
+        index = checkpoint.index
+        if checkpoint.kind == 'before_pulse':
+            return float(self.center[index] - self.halves[index, 0, 3])
+        if checkpoint.kind == 'after_pulse':
+            return float(self.center[index] + self.halves[index, 1, 3])
+        if checkpoint.kind == 'sample':
+            return float(self.adc_time[index])
+        return float(self.center[index]) + checkpoint.delay
+
+    def __call__(
+        self, voxels: Voxels, checkpoints: SequenceType[Checkpoint], voxel: torch.Tensor | None = None
+    ) -> Magnetization:
+        """Simulate all voxels and return those selected."""
+        assert voxels.voxel_shape == 'point' and not voxels.r2dash.any() and not voxels.d.any()
+        pools = 1 if voxels.exchange is None else voxels.exchange.shape[0]
+
+        def per_pool(value: torch.Tensor | None, default: float) -> list[float]:
+            if value is None:
+                return [default] * pools
+            value = value.double().unflatten(0, (pools, -1))
+            assert (value == value[:, :1]).all(), 'the voxels of a pool must share their properties'
+            return value[:, 0].tolist()
+
+        spatial = len(voxels) // pools
+        times = torch.tensor([self.time(c) for c in checkpoints], dtype=torch.float64)
+        m = (
+            evolve(
+                self.seq,
+                voxels.pos[:spatial].cpu(),
+                voxels.b0[:spatial].cpu(),
+                voxels.b1[:spatial].cpu(),
+                per_pool(voxels.shift, 0.0),
+                [1 / r if r > 0 else math.inf for r in per_pool(voxels.r1, 0.0)],
+                [1 / r if r > 0 else math.inf for r in per_pool(voxels.r2, 0.0)],
+                None if voxels.exchange is None else voxels.exchange[..., 0].cpu(),
+                per_pool(voxels.initial, 1.0),
+                per_pool(voxels.equilibrium, 1.0),
+                False,
+                times.round(decimals=9),
+                self.step,
+            )
+            .transpose(1, 2)
+            .flatten(1, 2)
+        )  # (checkpoints, voxels ordered (pools, spatial voxels), 3)
+        voxel = torch.arange(len(voxels)) if voxel is None else voxel.flatten().cpu()
+        m = m[:, voxel]
+        # The engine's sense of rotation is the mirror image of the sequence's.
+        return Magnetization(
+            tuple(checkpoints), times - float(self.center[0]), voxel, torch.complex(m[..., 0], -m[..., 1]), m[..., 2]
+        )
