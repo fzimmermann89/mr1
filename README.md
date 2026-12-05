@@ -257,6 +257,30 @@ The phase of a weight adds to the pulse phase, as for MATLAB Pulseq. The simulat
 to the weights and the transmit maps. Without `transmit`, one-channel shims scale the pulses and others are ignored
 with a warning.
 
+## Inspecting the magnetization
+
+For debugging, `inspect` returns the magnetization of the voxels nearest to some positions at named checkpoints:
+before or after a pulse, at an ADC sample, or at a time after a pulse center. It simulates only those voxels, so
+the signal and the cost of the ordinary simulation stay as they are:
+
+```python
+from mr1.inspection import Checkpoint
+
+model = mr1.PDGSignalModel(sequence, fov=phantom.fov, pruning=mr1.pdg.Pruning.none())
+state = model.inspect(
+    [Checkpoint.before(0), Checkpoint.after(0), Checkpoint.at(0, 0.01, name='echo')],
+    positions=torch.tensor([[0.0, 0.0, 0.0]]),  # (z, y, x) [m]
+    **phantom.maps(),
+)
+mx, my, mz = state['echo'].unbind(-1)  # every pool or tissue component at every position
+pathways = state.pathways_at('echo')  # the PDG states behind it: k, τ, amplitude and contribution of each
+```
+
+`Mx`, `My` and `Mz` are the physical magnetization, relative to `m0` and in the sense of the sequence (a 90° pulse of
+phase 0 turns `Mz` into `My`), as a Bloch simulation would show it; `mr1.inspection.Inspector` is the interface for
+any backend. The pathways are the engine's decomposition of it. With pruning, states that do not matter for the
+signal are missing from the magnetization: inspect with `Pruning.none()` where the sequence is short enough.
+
 ## Conventions
 
 For opt-in magnetization-density integration, prescribed compartment bolus input
