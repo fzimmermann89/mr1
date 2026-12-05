@@ -235,3 +235,95 @@ def test_rf_dwell_and_explicit_times_are_differentiable() -> None:
     )
     torch.testing.assert_close(d_angle, 2 * math.pi * 1000.0)
     torch.testing.assert_close(d_length, 1.0)  # the cells stretch with the last sample time
+
+
+def test_phase_spoiled_and_add_block_pulses_share_one_stored_shape() -> None:
+    rf = pulse(0.2, 2e-4, use='excitation')
+    gz = TrapezoidGradient(amplitude=1e4, rise_time=1e-5, flat_time=2e-4, fall_time=1e-5, channel='z')
+    phases = [0.0, 0.7, -1.2, 2.1]
+    direct = Sequence([Block(rf=rf.replace(phase_offset=p), gz=gz) for p in phases])
+    snapshotted = Sequence()
+    for p in phases:
+        snapshotted.add_block(rf.replace(phase_offset=p), gz)
+    for seq in (direct, snapshotted):
+        events = lower(seq)
+        assert events.pulses is not None
+        assert len(events.pulses.counts) == 1
+        assert len(events.pulses) == len(phases)
+        assert events.pulses.index == (0,) * len(phases)
+        for rep, p in enumerate(phases):
+            single = lower(Sequence([Block(rf=rf.replace(phase_offset=p), gz=gz)]))
+            assert single.pulses is not None
+            torch.testing.assert_close(events.pulses.repetition_rotation(rep), single.pulses.repetition_rotation(0))
+            torch.testing.assert_close(events.pulses.halves[rep], single.pulses.halves[0])
+
+
+def test_negative_rf_delay_is_not_merged_across_blocks() -> None:
+    rf_in = RF(signal=torch.ones(4, dtype=torch.complex128) * 1000.0, center=2e-5, dwell=1e-5, use='excitation')
+    rf_neg = rf_in.replace(delay=-2e-5)
+    gx = TrapezoidGradient(amplitude=5e3, rise_time=0.0, flat_time=1e-4, fall_time=0.0, channel='x')
+    seq = Sequence([Block(rf=rf_in), Block(gx=gx), Block(rf=rf_neg)])
+    events = lower(seq)
+    assert events.pulses is not None
+    assert len(events.pulses.counts) == 2
+    # Second pulse overlaps gx for its first two 10 us cells: moment is nonzero, unlike the first pulse.
+    c0 = events.pulses.counts[0]
+    assert float(events.pulses.steps[:c0, :3].abs().max()) == 0.0
+    torch.testing.assert_close(events.pulses.steps[c0:, 2], torch.tensor([0.05, 0.05, 0.0, 0.0], dtype=torch.float64))
+
+
+def test_pulse_shapes_validation_and_defaults() -> None:
+    from mr1.pdg import PulseShapes
+
+    flat = PulseShapes(torch.ones(2, dtype=torch.complex128), torch.zeros(2, 4), (1, 1), torch.zeros(2, 2, 4))
+    assert flat.index == (0, 1) and len(flat) == 2 and flat.phase is None
+    with pytest.raises(ValueError, match='stored shapes'):
+        PulseShapes(torch.ones(1, dtype=torch.complex128), torch.zeros(1, 4), (1,), torch.zeros(2, 2, 4), (0, 1))
+    with pytest.raises(ValueError, match='phase needs shape'):
+        PulseShapes(
+            torch.ones(1, dtype=torch.complex128),
+            torch.zeros(1, 4),
+            (1,),
+            torch.zeros(2, 2, 4),
+            (0, 0),
+            torch.zeros(1),
+        )
+
+
+def test_pulseq_14_shares_identical_arbitrary_gradients() -> None:
+    from mr1.seq.pulseq import parse
+
+    text = """[VERSION]
+major 1
+minor 4
+revision 1
+
+[DEFINITIONS]
+AdcRasterTime 1e-07
+BlockDurationRaster 1e-05
+GradientRasterTime 1e-05
+RadiofrequencyRasterTime 1e-06
+
+[BLOCKS]
+1 2 0 0 0 1 0 0
+2 2 0 0 0 1 0 0
+3 2 0 0 0 2 0 0
+4 2 0 0 0 1 0 0
+
+[GRADIENTS]
+1 1000 1 0 0
+2 2000 1 0 0
+
+[SHAPES]
+shape_id 1
+num_samples 2
+0.5
+1.0
+"""
+    seq = parse(text)
+    # Block 0 has first=0; block 1 follows block 0 (last=1250); block 3 follows block 2 (last=2500).
+    assert seq[0].gz is not seq[1].gz and seq[1].gz is not seq[3].gz
+    # Two blocks with the same inherited `first` share the resolved gradient object.
+    text_repeated = text.replace('3 2 0 0 0 2 0 0', '3 2 0 0 0 0 0 0')
+    seq_rep = parse(text_repeated)
+    assert seq_rep[0].gz is seq_rep[3].gz and seq_rep[0].gz is not seq_rep[1].gz

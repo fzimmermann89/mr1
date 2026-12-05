@@ -332,3 +332,120 @@ def test_a_phase_ramp_of_the_shape_is_a_frequency_offset() -> None:
     rotations = [pulse_rotations(lower(Sequence([Block.from_events(rf)])), voxels) for rf in (ramp, offset)]
     for a, b in zip(*rotations, strict=True):
         torch.testing.assert_close(a, b, rtol=0, atol=1e-9)
+
+
+def test_shared_trainable_rf_via_add_block_composes_once_and_matches_fd(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`add_block` clones constant gradients/scalars while sharing trainable RF: compose still runs once."""
+    from mr1.pdg import pulses as pulses_mod
+
+    rf0, gz, _ = make_sinc_pulse(
+        math.radians(20), duration=4e-4, slice_thickness=SLICE, return_gz=True, system=SYSTEM, use='excitation'
+    )
+    adc = make_adc(4, dwell=1e-5, system=SYSTEM)
+    phases = [0.0, 0.9, -1.4, 2.3]
+    pos, b0, b1 = column('cpu')
+    voxels = point_voxels(pos[4:7].double(), b0[4:7].double(), b1[4:7].to(torch.complex128), 1.0, 0.1)
+
+    def build_and_run(scale: torch.Tensor) -> tuple[torch.Tensor, int]:
+        sig = rf0.signal * scale
+        seq = Sequence()
+        for p in phases:
+            seq.add_block(rf0.replace(signal=sig, phase_offset=p), gz)
+            seq.add_block(adc)
+        events = lower(seq)
+        assert events.pulses is not None
+        a, b = pulse_rotations(events, voxels)
+        weights = torch.arange(1.0, len(phases) + 1, dtype=torch.float64)[:, None]
+        loss = ((a.real + 0.3 * b.imag) * weights).square().sum()
+        return loss, len(events.pulses.counts)
+
+    calls = 0
+    original_compose = pulses_mod.compose
+
+    def counting_compose(*args: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        nonlocal calls
+        calls += 1
+        return original_compose(*args)
+
+    monkeypatch.setattr(pulses_mod, 'compose', counting_compose)
+    scale = torch.tensor(1.0, dtype=torch.float64, requires_grad=True)
+    loss, n_shapes = build_and_run(scale)
+    assert n_shapes == 1 and calls == 1
+    (grad,) = torch.autograd.grad(loss, scale)
+    eps = 1e-6
+    with torch.no_grad():
+        fd = (
+            build_and_run(torch.tensor(1.0 + eps, dtype=torch.float64))[0]
+            - build_and_run(torch.tensor(1.0 - eps, dtype=torch.float64))[0]
+        ) / (2 * eps)
+    torch.testing.assert_close(grad, fd, rtol=1e-5, atol=1e-7)
+
+
+def test_equal_primals_with_different_jvp_tangents_stay_distinct() -> None:
+    """Under forward mode (`jvp`), equal primals with distinct tangents are never merged."""
+    rf0 = make_block_pulse(math.radians(40), duration=1e-4, system=SYSTEM, use='excitation')
+    pos, b0, b1 = column('cpu')
+    voxels = point_voxels(pos[5:7].double(), b0[5:7].double(), b1[5:7].to(torch.complex128), 1.0, 0.1)
+
+    def run(scales: torch.Tensor) -> torch.Tensor:
+        seq = Sequence()
+        for s in scales.unbind():
+            seq.add_block(rf0.replace(signal=rf0.signal * s))
+        a, b = pulse_rotations(lower(seq), voxels)
+        weights = torch.tensor([[1.0], [3.0]], dtype=torch.float64)
+        return ((a.real + b.imag) * weights).sum()
+
+    primals = torch.ones(2, dtype=torch.float64)
+    tangents = torch.tensor([1.0, -2.0], dtype=torch.float64)
+    _, jvp_out = torch.func.jvp(run, (primals,), (tangents,))
+    eps = 1e-6
+    fd = (run(primals + eps * tangents) - run(primals - eps * tangents)) / (2 * eps)
+    torch.testing.assert_close(jvp_out, fd, rtol=1e-5, atol=1e-7)
+
+
+def test_vmap_over_rf_amplitude() -> None:
+    """`vmap` over a sequence parameter works without host reads on batched tensors."""
+    rf0 = make_block_pulse(math.radians(30), duration=1e-4, system=SYSTEM, use='excitation')
+    pos, b0, b1 = column('cpu')
+    voxels = point_voxels(pos[5:7].double(), b0[5:7].double(), b1[5:7].to(torch.complex128), 1.0, 0.1)
+
+    def run(scale: torch.Tensor) -> torch.Tensor:
+        seq = Sequence([Block(rf=rf0.replace(signal=rf0.signal * scale))])
+        a, b = pulse_rotations(lower(seq), voxels)
+        return (a.abs() + b.abs()).sum()
+
+    scales = torch.tensor([0.5, 1.0, 1.5], dtype=torch.float64)
+    batched = torch.func.vmap(run)(scales)
+    expected = torch.stack([run(s) for s in scales])
+    torch.testing.assert_close(batched, expected)
+
+
+def test_split_repeated_pulses_deduplicate_segments_and_match_bloch() -> None:
+    """Split pulses differing only in phase share their stored segment shapes and match Bloch."""
+    rf, gz, gzr = make_sinc_pulse(
+        math.radians(45),
+        duration=1e-3,
+        slice_thickness=SLICE,
+        time_bw_product=4,
+        return_gz=True,
+        system=SYSTEM,
+        use='excitation',
+    )
+    adc = make_adc(4, dwell=1e-5, system=SYSTEM)
+    seq = Sequence(
+        [
+            Block(rf=rf.replace(phase_offset=0.2), gz=gz),
+            Block(gz=gzr),
+            Block(adc=adc),
+            Block(rf=rf.replace(phase_offset=-1.1), gz=gz),
+            Block(gz=gzr),
+            Block(adc=adc),
+        ]
+    )
+    events = lower(seq, max_segment=2.5e-4)
+    assert events.pulses is not None
+    assert len(events.pulses.counts) == 4 and len(events.pulses) == 8
+    pos, b0, b1 = column('cpu')
+    voxels = point_voxels(pos.double(), b0.double(), b1.to(torch.complex128), math.inf, math.inf)
+    reference = bloch.simulate(seq, pos.cpu(), b0.cpu(), b1.cpu(), math.inf, math.inf)
+    assert relative_error(simulate(seq, voxels, math.inf, math.inf, max_segment=2.5e-4), reference) < 1e-10

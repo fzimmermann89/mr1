@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
+from torch._C._functorch import is_functorch_wrapped_tensor
 from torch.autograd import forward_ad
 
 
@@ -16,6 +17,11 @@ def differentiated(*tensors: torch.Tensor) -> bool:
     `torch.autograd.forward_ad`) they carry a tangent instead.
     """
     return any(x.requires_grad or forward_ad.unpack_dual(x).tangent is not None for x in tensors)
+
+
+def is_wrapped(tensor: torch.Tensor) -> bool:
+    """Check whether ``tensor`` is wrapped by a `torch.func` transform (e.g. ``vmap``, ``jvp``, ``grad``)."""
+    return bool(is_functorch_wrapped_tensor(tensor))
 
 
 def jvp(

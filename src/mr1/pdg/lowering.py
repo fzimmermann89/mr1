@@ -30,41 +30,70 @@ import numpy as np
 import torch
 from typing_extensions import Self
 
+from mr1._func import differentiated, is_wrapped
 from mr1._warn import warn
-from mr1.pdg._func import differentiated
-from mr1.seq.events import ADC, EPS, RF, PulseRole, pulse_role, rf_integrals
+from mr1.seq.events import ADC, EPS, RF, ArbitraryGradient, Gradient, PulseRole, pulse_role
 from mr1.seq.layout import label_values
 from mr1.seq.timing import Timing, stack_scalars
 
 if TYPE_CHECKING:
-    from mr1.seq.sequence import Sequence
+    from mr1.seq.sequence import Block, Sequence
 
 
 @dataclass(frozen=True, eq=False)
 class PulseShapes:
-    """Finite-duration RF pulse shapes as cells, in repetition order."""
+    """Distinct finite-duration RF pulse shapes as cells, indexed by repetition.
+
+    Each repetition plays one stored shape ``index[r]`` rotated by the constant RF phase ``phase[r]`` [rad].
+    Without ``index`` or ``phase``, every repetition has its own shape in order with zero phase offset.
+    """
 
     rotation: torch.Tensor
-    """Complex rotation of each RF cell, ``2π · signal · dt`` with carrier phase [rad], `(cells,)`."""
+    """Complex rotation of each RF cell of each distinct shape, ``2π · signal · dt`` with frequency
+    modulation [rad], `(cells,)`."""
     steps: torch.Tensor
     """Gradient moment [cycles/m] in (z, y, x) order and duration [s] of each RF cell, `(cells, 4)`."""
     counts: tuple[int, ...]
-    """Number of RF cells of each pulse."""
+    """Number of RF cells of each distinct shape."""
     halves: torch.Tensor
     """Gradient moment and duration from pulse start to center and center to end, `(repetitions, 2, 4)`.
     The events already contain them, so the pulse rotation is taken relative to them."""
+    index: tuple[int, ...] = ()
+    """Stored shape played by each repetition, `(repetitions,)`. Empty: ``(0, 1, ..., len(counts) - 1)``."""
+    phase: torch.Tensor | None = None
+    """Constant RF phase offset of each repetition relative to its shape [rad], `(repetitions,)`. None: zero."""
 
     def __post_init__(self) -> None:
         """Check shapes."""
         if any(c <= 0 for c in self.counts):
             raise ValueError('counts must be positive')
-        reps, cells = len(self.counts), sum(self.counts)
+        n_shapes, cells = len(self.counts), sum(self.counts)
+        if not self.index:
+            object.__setattr__(self, 'index', tuple(range(n_shapes)))
+        reps = len(self.index)
+        if any(not 0 <= i < n_shapes for i in self.index):
+            raise ValueError('index must refer to stored shapes')
         if self.rotation.shape != (cells,):
             raise ValueError('rotation needs shape (cells,), matching counts')
         if self.steps.shape != (cells, 4):
             raise ValueError('steps needs shape (cells, 4)')
         if self.halves.shape != (reps, 2, 4):
             raise ValueError('halves needs shape (repetitions, 2, 4)')
+        if self.phase is not None and self.phase.shape != (reps,):
+            raise ValueError('phase needs shape (repetitions,)')
+
+    def __len__(self) -> int:
+        """Return the number of repetitions."""
+        return len(self.index)
+
+    def repetition_rotation(self, repetition: int) -> torch.Tensor:
+        """Get the complex cell rotations of one repetition, with its constant RF phase applied."""
+        shape = self.index[repetition]
+        start = sum(self.counts[:shape])
+        rot = self.rotation[start : start + self.counts[shape]]
+        if self.phase is None:
+            return rot
+        return rot * torch.polar(torch.ones((), dtype=self.phase.dtype, device=rot.device), self.phase[repetition])
 
     def to(self, device: torch.device | str | None = None) -> Self:
         """Move all tensors to ``device``."""
@@ -73,6 +102,7 @@ class PulseShapes:
             rotation=self.rotation.to(device),
             steps=self.steps.to(device),
             halves=self.halves.to(device),
+            phase=None if self.phase is None else self.phase.to(device),
         )
 
 
@@ -133,8 +163,8 @@ class EventSequence:
             raise ValueError('acquisitions must add up to the number of ADC samples')
         if any(value.shape != (len(self.acquisitions),) for value in (*self.labels.values(), *self.acq_info.values())):
             raise ValueError('labels and acq_info need shape (acquisitions,)')
-        if self.pulses is not None and len(self.pulses.counts) != reps:
-            raise ValueError('pulses.counts needs one entry per repetition')
+        if self.pulses is not None and len(self.pulses) != reps:
+            raise ValueError('pulses needs one entry per repetition')
 
     def __len__(self) -> int:
         """Return the number of repetitions."""
@@ -182,18 +212,93 @@ def _wrap(phase: torch.Tensor) -> torch.Tensor:
     return torch.remainder(phase + math.pi, 2 * math.pi) - math.pi
 
 
+class _KeyTable:
+    """Intern tensor values to small integer IDs within one lowering call; differentiated tensors keep object id."""
+
+    def __init__(self) -> None:
+        self._by_id: dict[int, int] = {}
+        self._by_value: dict[Any, int] = {}
+
+    def tensor(self, tensor: torch.Tensor) -> int:
+        """Get a compact integer key for ``tensor``."""
+        tid = id(tensor)
+        if tid in self._by_id:
+            return self._by_id[tid]
+        if differentiated(tensor) or is_wrapped(tensor):
+            key = -(len(self._by_id) + 1)
+        else:
+            value: Any = (
+                (tensor.dtype, tensor.item())
+                if tensor.ndim == 0
+                else (tensor.dtype, tensor.shape, tuple(tensor.detach().reshape(-1).tolist()))
+            )
+            key = self._by_value.setdefault(value, len(self._by_value))
+        self._by_id[tid] = key
+        return key
+
+
+def _rf_grid_key(rf: RF, keys: _KeyTable) -> Any:
+    """Key of the RF sample grid (edges relative to delay)."""
+    if rf.explicit:
+        assert rf.time is not None
+        return ('explicit', keys.tensor(rf.time), keys.tensor(rf.dwell))
+    return ('dwell', keys.tensor(rf.dwell), len(rf.signal))
+
+
+def _rf_base_key(rf: RF, larmor: float | None, keys: _KeyTable) -> Any:
+    """Key of an RF pulse's base cell rotations (everything except constant phase, center, delay and use)."""
+    return (
+        keys.tensor(rf.signal),
+        _rf_grid_key(rf, keys),
+        keys.tensor(rf.freq_offset),
+        None if larmor is None else keys.tensor(rf.freq_ppm),
+    )
+
+
+def _grad_key(grad: Gradient | None, keys: _KeyTable) -> Any:
+    """Key of a block gradient event from all of its fields."""
+    if grad is None:
+        return None
+    extra = grad.oversampled if isinstance(grad, ArbitraryGradient) else None
+    return (type(grad), extra, tuple((name, keys.tensor(t)) for name, t in grad.tensors()))
+
+
+def _block_grad_key(block: Block, keys: _KeyTable) -> Any:
+    """Key of all gradients played during a block, including its rotation."""
+    grads = (_grad_key(block.gz, keys), _grad_key(block.gy, keys), _grad_key(block.gx, keys))
+    if grads == (None, None, None):
+        return None
+    rot = block.rotation
+    if rot is None:
+        rot_key: Any = None
+    else:
+        quat = rot.as_quat()
+        rot_key = ('rot', id(rot)) if differentiated(quat) or is_wrapped(quat) else keys.tensor(quat)
+    return (*grads, rot_key)
+
+
+def _touches_differentiated_next(timing: Timing, block: int, end_local: float, block_dur: float) -> bool:
+    """Whether an RF ending at the block boundary touches a differentiated gradient in the next block."""
+    if block + 1 >= len(timing.blocks) or end_local < block_dur - EPS:
+        return False
+    nxt = timing.blocks[block + 1]
+    for grad in (nxt.gz, nxt.gy, nxt.gx):
+        if grad is not None and any(differentiated(t) or is_wrapped(t) for _, t in grad.tensors()):
+            return True
+    return False
+
+
 def _rf_shapes(
     rfs: list[RF], larmor: float | None, device: torch.device
-) -> dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-    """Get ``(rotation, cell_edges, center_phase)`` of each distinct pulse, by id, in the engine's sense of rotation.
+) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Get ``(base_rotation, cell_edges, integral)`` of each distinct base pulse, in the engine's sense of rotation.
 
-    Without explicit times, each sample is a cell of one dwell. With explicit times, each linear piece
-    between two samples is split into cells of about one dwell, whose edges move with the sample times,
-    and each cell gets its integral. The carrier phase advances as +2π f t from the start of the shape, see
-    `RF.carrier`; the rotation is the conjugate of the pulse (see the module documentation).
+    ``base_rotation`` includes the frequency ramp ``2π f t`` from the start of the shape, without the
+    constant phase offset ``phase_offset + phase_ppm * 1e-6 * larmor`` (which is applied per repetition).
+    ``integral`` is the complex integral ``∫ signal dt`` without carrier modulation.
     """
-    groups: dict[tuple, list[RF]] = {}
-    for rf in rfs:
+    groups: dict[tuple, list[tuple[int, RF]]] = {}
+    for idx, rf in enumerate(rfs):
         if rf.explicit:
             assert rf.time is not None
             dwell = float(rf.dwell.detach())
@@ -201,18 +306,22 @@ def _rf_shapes(
             cells = tuple(max(1, round(step / dwell)) if step > 0 else 0 for step in steps)
             if not any(cells):  # all samples at one time: one cell of zero length
                 cells = (1, *cells[1:])
-            grid = ('times', id(rf.time)) if differentiated(rf.time) else tuple(rf.time.tolist())
+            grid = ('times', id(rf.time)) if differentiated(rf.time) or is_wrapped(rf.time) else tuple(rf.time.tolist())
             key: tuple = ('explicit', cells, grid)
         else:
-            dwell_key = ('dwell', id(rf.dwell)) if differentiated(rf.dwell) else float(rf.dwell.detach())
+            dwell_key = (
+                ('dwell', id(rf.dwell))
+                if differentiated(rf.dwell) or is_wrapped(rf.dwell)
+                else float(rf.dwell.detach())
+            )
             key = ('dwell', dwell_key, len(rf.signal))
-        groups.setdefault(key, []).append(rf)
-    shapes = {}
+        groups.setdefault(key, []).append((idx, rf))
+    result: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None] = [None] * len(rfs)
     for key, members in groups.items():
-        signal = torch.stack([rf.signal.to(device, torch.complex128) for rf in members])
+        signal = torch.stack([rf.signal.to(device, torch.complex128) for _, rf in members])
         if key[0] == 'explicit':
             cells = key[1]
-            time = members[0].time.to(device, torch.float64)  # ty: ignore[missing-union-attribute]
+            time = members[0][1].time.to(device, torch.float64)  # ty: ignore[missing-union-attribute]
             piece = torch.repeat_interleave(torch.arange(len(cells), device=device), torch.tensor(cells, device=device))
             count = torch.tensor(cells, dtype=torch.float64, device=device)[piece]
             first = torch.cat([torch.arange(m, dtype=torch.float64, device=device) for m in cells if m])
@@ -223,21 +332,253 @@ def _rf_shapes(
             s0, s1 = signal[:, piece], signal[:, piece + 1]
             area = step * (hi - lo) * (s0 + (s1 - s0) * (lo + hi) / 2)
         else:
-            dwell = members[0].dwell.to(device, torch.float64)
+            dwell = members[0][1].dwell.to(device, torch.float64)
             n = signal.shape[1]
             edges = torch.arange(n + 1, dtype=torch.float64, device=device) * dwell
             midpoints = (edges[:-1] + edges[1:]) / 2
             area = dwell * signal
-        carriers = [rf.carrier(larmor) for rf in members]
-        frequency = torch.stack([f.to(device, torch.float64) for f, _ in carriers])[:, None]
-        phase = torch.stack([p.to(device, torch.float64) for _, p in carriers])
-        center = torch.stack([rf.center.to(device, torch.float64) for rf in members])[:, None]
-        carrier = phase[:, None] + 2 * math.pi * frequency * (midpoints - center)
+        frequency = torch.stack([rf.offsets(larmor)[0].to(device, torch.float64) for _, rf in members])[:, None]
+        carrier = 2 * math.pi * frequency * midpoints
         # polar, not exp of a complex tensor: complex128 exp fails on some CUDA drivers.
         rotation = 2 * math.pi * (area * torch.polar(torch.ones_like(carrier), carrier)).conj()
-        for row, rf in enumerate(members):
-            shapes[id(rf)] = (rotation[row], edges, -phase[row])
-    return shapes
+        integrals = area.sum(-1)
+        for row, (idx, _) in enumerate(members):
+            result[idx] = (rotation[row], edges, integrals[row])
+    return [entry for entry in result if entry is not None]
+
+
+@dataclass(frozen=True)
+class _PreparedPulses:
+    """Pulses prepared for a single `Timing.moments` query."""
+
+    center: torch.Tensor
+    angle: torch.Tensor
+    phase: torch.Tensor
+    roles: tuple[PulseRole, ...]
+    first_edge: torch.Tensor
+    last_edge: torch.Tensor
+    shape_rotations: torch.Tensor
+    shape_counts: tuple[int, ...]
+    shape_index: tuple[int, ...]
+    shape_phase: torch.Tensor
+    grad_queries: list[torch.Tensor]
+    grad_query_counts: list[int]
+    shape_grad_sources: list[tuple[int | None, int, int, torch.Tensor]]
+
+
+def _prepare_pulses(timing: Timing, larmor: float | None, max_segment: float | None) -> _PreparedPulses:
+    """Deduplicate RF shapes and their cell-edge gradient queries before calling `Timing.moments`."""
+    device = timing.device
+    keys = _KeyTable()
+    base_index: dict[Any, int] = {}
+    base_rfs: list[RF] = []
+    base_edges_keys: list[Any] = []
+    rf_base: list[int] = []
+    for rf in timing.rfs:
+        bkey = _rf_base_key(rf, larmor, keys)
+        if bkey not in base_index:
+            base_index[bkey] = len(base_rfs)
+            base_rfs.append(rf)
+            base_edges_keys.append(_rf_grid_key(rf, keys))
+        rf_base.append(base_index[bkey])
+
+    base_shapes = _rf_shapes(base_rfs, larmor, device)
+    base_edge0 = torch.stack([edges[0] for _, edges, _ in base_shapes])
+    base_edge1 = torch.stack([edges[-1] for _, edges, _ in base_shapes])
+    base_integral = torch.stack([integral for _, _, integral in base_shapes])
+    base_angle = 2 * math.pi * base_integral.abs()
+    base_int_angle = base_integral.angle()
+    base_edge0_host = [None if is_wrapped(edges) else float(edges[0].detach()) for _, edges, _ in base_shapes]
+    base_edge1_host = [None if is_wrapped(edges) else float(edges[-1].detach()) for _, edges, _ in base_shapes]
+    base_segments = [
+        1
+        if max_segment is None
+        else min(
+            len(rot),
+            max(1, math.ceil(float((edges[-1] - edges[0]).detach()) / max_segment - EPS)),
+        )
+        for rot, edges, _ in base_shapes
+    ]
+    base_bounds = [
+        [round(i * len(rot) / segs) for i in range(segs + 1)]
+        for (rot, _, _), segs in zip(base_shapes, base_segments, strict=True)
+    ]
+
+    delays = stack_scalars([rf.delay for rf in timing.rfs], device)
+    offsets = timing.start[timing.rf_index] + delays
+    rf_centers = stack_scalars([rf.center for rf in timing.rfs], device)
+    freq_phase = [rf.offsets(larmor) for rf in timing.rfs]
+    rf_freqs = stack_scalars([f for f, _ in freq_phase], device)
+    rf_phases = stack_scalars([p for _, p in freq_phase], device)
+    block_durs_host = None if is_wrapped(timing.duration) else timing.duration[timing.rf_index].detach().tolist()
+    delays_host = None if is_wrapped(delays) else delays.detach().tolist()
+
+    grad_query_index: dict[Any, int] = {}
+    grad_queries: list[torch.Tensor] = []
+    grad_query_counts: list[int] = []
+    shape_group_start: dict[tuple[int, Any], int] = {}
+    stored_rotations: list[torch.Tensor] = []
+    stored_counts: list[int] = []
+    stored_grad_sources: list[tuple[int | None, int, int, torch.Tensor]] = []
+    pulse_skeys: list[tuple[int, Any]] = []
+
+    for p, (block, rf) in enumerate(zip(timing.rf_blocks, timing.rfs, strict=True)):
+        b_idx = rf_base[p]
+        base_rot, shape_edges, _ = base_shapes[b_idx]
+        e0, e1 = base_edge0_host[b_idx], base_edge1_host[b_idx]
+        if block_durs_host is not None and delays_host is not None and e0 is not None and e1 is not None:
+            start_local, end_local = delays_host[p] + e0, delays_host[p] + e1
+            in_block = (
+                start_local >= -EPS
+                and end_local <= block_durs_host[p] + EPS
+                and not _touches_differentiated_next(timing, block, end_local, block_durs_host[p])
+            )
+        else:
+            in_block = False
+        grad_key = _block_grad_key(timing.blocks[block], keys)
+        if in_block and grad_key is None:
+            gkey: Any = None
+            gq_idx: int | None = None
+        else:
+            gkey = (base_edges_keys[b_idx], keys.tensor(rf.delay), grad_key) if in_block else ('block', block, p)
+            if gkey not in grad_query_index:
+                grad_query_index[gkey] = len(grad_queries)
+                grad_queries.append(offsets[p] + shape_edges)
+                grad_query_counts.append(len(base_rot))
+            gq_idx = grad_query_index[gkey]
+
+        skey = (b_idx, gkey)
+        pulse_skeys.append(skey)
+        if skey not in shape_group_start:
+            shape_group_start[skey] = len(stored_counts)
+            for lo, hi in itertools.pairwise(base_bounds[b_idx]):
+                stored_rotations.append(base_rot[lo:hi])
+                stored_counts.append(hi - lo)
+                stored_grad_sources.append((gq_idx, lo, hi, shape_edges[lo : hi + 1].diff()))
+
+    if all(segs == 1 for segs in base_segments):
+        rep_base = torch.tensor(rf_base, dtype=torch.long, device=device)
+        center = offsets + rf_centers
+        first_edge = offsets + base_edge0[rep_base]
+        last_edge = offsets + base_edge1[rep_base]
+        angle = base_angle[rep_base]
+        phase = -(rf_phases + 2 * math.pi * rf_freqs * rf_centers) - base_int_angle[rep_base]
+        shape_phase = -rf_phases
+        base_angle_host = None if is_wrapped(base_angle) else base_angle.detach().tolist()
+        roles = tuple(
+            pulse_role(
+                rf.use,
+                0.0
+                if rf.use != 'undefined'
+                else float(base_angle_host[b] if base_angle_host is not None else base_angle[b].detach()),
+            )
+            for rf, b in zip(timing.rfs, rf_base, strict=True)
+        )
+        shape_index = tuple(shape_group_start[skey] for skey in pulse_skeys)
+    else:
+        centers_list, angles_list, phases_list, shape_phases_list = [], [], [], []
+        first_edges_list, last_edges_list = [], []
+        roles_list: list[PulseRole] = []
+        shape_index_list: list[int] = []
+        for p, rf in enumerate(timing.rfs):
+            b_idx = rf_base[p]
+            base_rot, shape_edges, _ = base_shapes[b_idx]
+            segs = base_segments[b_idx]
+            bounds = base_bounds[b_idx]
+            start_idx = shape_group_start[pulse_skeys[p]]
+            role = pulse_role(rf.use, 0.0 if rf.use != 'undefined' else float(base_angle[b_idx].detach()))
+            if segs == 1:
+                centers_list.append(offsets[p] + rf_centers[p])
+                first_edges_list.append(offsets[p] + shape_edges[0])
+                last_edges_list.append(offsets[p] + shape_edges[-1])
+                angles_list.append(base_angle[b_idx])
+                phases_list.append(-(rf_phases[p] + 2 * math.pi * rf_freqs[p] * rf_centers[p]) - base_int_angle[b_idx])
+                shape_phases_list.append(-rf_phases[p])
+                roles_list.append(role)
+                shape_index_list.append(start_idx)
+                continue
+            cell_edges = offsets[p] + shape_edges
+            pulse_center = float((offsets[p] + rf_centers[p]).detach())
+            # Exactly one segment receives the pulse role, even when pulse_center sits on the last edge.
+            center_segment = min(
+                segs - 1,
+                max(0, sum(float(cell_edges[hi].detach()) <= pulse_center for _, hi in itertools.pairwise(bounds))),
+            )
+            for seg, (lo, hi) in enumerate(itertools.pairwise(bounds)):
+                total = base_rot[lo:hi].sum()
+                centers_list.append((cell_edges[lo] + cell_edges[hi]) / 2)
+                first_edges_list.append(cell_edges[lo])
+                last_edges_list.append(cell_edges[hi])
+                angles_list.append(total.abs())
+                phases_list.append(total.angle() - rf_phases[p])
+                shape_phases_list.append(-rf_phases[p])
+                roles_list.append(role if seg == center_segment else 'none')
+                shape_index_list.append(start_idx + seg)
+        center = torch.stack(centers_list)
+        first_edge = torch.stack(first_edges_list)
+        last_edge = torch.stack(last_edges_list)
+        angle = torch.stack(angles_list)
+        phase = torch.stack(phases_list)
+        shape_phase = torch.stack(shape_phases_list)
+        roles = tuple(roles_list)
+        shape_index = tuple(shape_index_list)
+
+    return _PreparedPulses(
+        center=center,
+        angle=angle,
+        phase=phase,
+        roles=roles,
+        first_edge=first_edge,
+        last_edge=last_edge,
+        shape_rotations=torch.cat(stored_rotations),
+        shape_counts=tuple(stored_counts),
+        shape_index=shape_index,
+        shape_phase=shape_phase,
+        grad_queries=grad_queries,
+        grad_query_counts=grad_query_counts,
+        shape_grad_sources=stored_grad_sources,
+    )
+
+
+def _finish_pulses(
+    prepared: _PreparedPulses,
+    edge_moments: torch.Tensor,
+    m_first: torch.Tensor,
+    m_center: torch.Tensor,
+    m_last: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, tuple[PulseRole, ...], PulseShapes]:
+    """Assemble `PulseShapes` from prepared pulse metadata and evaluated gradient moments."""
+    grad_step_moments = (
+        [m.diff(dim=0) for m in edge_moments.split([c + 1 for c in prepared.grad_query_counts])]
+        if prepared.grad_query_counts
+        else []
+    )
+    stored_steps = []
+    for gq_idx, lo, hi, dt in prepared.shape_grad_sources:
+        grad_step = dt.new_zeros((hi - lo, 3)) if gq_idx is None else grad_step_moments[gq_idx][lo:hi]
+        stored_steps.append(torch.cat((grad_step, dt[:, None]), 1))
+    steps = torch.cat(stored_steps)
+    halves = torch.stack(
+        (
+            torch.cat((m_center - m_first, (prepared.center - prepared.first_edge)[:, None]), 1),
+            torch.cat((m_last - m_center, (prepared.last_edge - prepared.center)[:, None]), 1),
+        ),
+        dim=1,
+    )
+    return (
+        prepared.center,
+        prepared.angle,
+        prepared.phase,
+        prepared.roles,
+        PulseShapes(
+            prepared.shape_rotations,
+            steps,
+            prepared.shape_counts,
+            halves,
+            prepared.shape_index,
+            prepared.shape_phase,
+        ),
+    )
 
 
 def pulses(
@@ -246,70 +587,15 @@ def pulses(
     """Get the pulse of every repetition, splitting pulses longer than ``max_segment`` into segments.
 
     Returns ``(center, angle, phase, roles, shapes)`` where ``shapes`` is a `PulseShapes` holding
-    every RF cell in repetition order. A segment is centered on its midpoint; the segment holding
+    each distinct RF shape indexed by repetition. A segment is centered on its midpoint; the segment holding
     the original pulse center keeps the pulse's role, the others get ``'none'``.
     """
-    device = timing.device
-    integral = rf_integrals(timing.rfs).to(device) if timing.rfs else torch.zeros(0, dtype=torch.complex128)
-    shapes = _rf_shapes(timing.unique_rfs, larmor, device)
-    centers, angles, phases, roles = [], [], [], []
-    rotations, edges, counts = [], [], []
-    for p, (block, rf) in enumerate(zip(timing.rf_blocks, timing.rfs, strict=True)):
-        rotation, shape_edges, center_phase = shapes[id(rf)]
-        offset = timing.start[block] + rf.delay.to(device)
-        cell_edges = offset + shape_edges
-        role = pulse_role(rf.use, float(2 * math.pi * integral[p].detach().abs()))
-        cells = len(rotation)
-        segments = (
-            1
-            if max_segment is None
-            else min(cells, max(1, math.ceil(float((shape_edges[-1] - shape_edges[0]).detach()) / max_segment - EPS)))
-        )
-        bounds = [round(i * cells / segments) for i in range(segments + 1)]
-        if segments == 1:
-            centers.append(offset + rf.center.to(device))
-            angles.append(2 * math.pi * integral[p].abs())
-            phases.append(center_phase - integral[p].angle())
-            roles.append(role)
-        pulse_center = float((offset + rf.center.to(device)).detach())
-        # Exactly one segment receives the pulse role, even when pulse_center sits on the last edge.
-        center_segment = min(
-            segments - 1,
-            max(0, sum(float(cell_edges[hi].detach()) <= pulse_center for _, hi in itertools.pairwise(bounds))),
-        )
-        for seg, (lo, hi) in enumerate(itertools.pairwise(bounds)):
-            rotations.append(rotation[lo:hi])
-            edges.append(cell_edges[lo : hi + 1])
-            counts.append(hi - lo)
-            if segments > 1:
-                total = rotation[lo:hi].sum()
-                centers.append((cell_edges[lo] + cell_edges[hi]) / 2)
-                angles.append(total.abs())
-                phases.append(total.angle())
-                roles.append(role if seg == center_segment else 'none')
-    edge, center = torch.cat(edges), torch.stack(centers)
-    query = torch.cat((edge, center))
-    moment, at_center = timing.moments(query).split((len(edge), len(center)))
-    first = torch.tensor(np.cumsum([0, *[c + 1 for c in counts[:-1]]]), device=device)
-    last = first + torch.tensor(counts, device=device)
-    # Consecutive edges bound a cell, except from the last edge of a pulse to the first of the next.
-    within = torch.ones(len(edge) - 1, dtype=torch.bool, device=device)
-    within[first[1:] - 1] = False
-    steps = torch.cat((moment.diff(dim=0), edge.diff()[:, None]), 1)[within]
-    halves = torch.stack(
-        (
-            torch.cat((at_center - moment[first], (center - edge[first])[:, None]), 1),
-            torch.cat((moment[last] - at_center, (edge[last] - center)[:, None]), 1),
-        ),
-        dim=1,
-    )
-    return (
-        center,
-        torch.stack(angles),
-        torch.stack(phases),
-        tuple(roles),
-        PulseShapes(torch.cat(rotations), steps, tuple(counts), halves),
-    )
+    prepared = _prepare_pulses(timing, larmor, max_segment)
+    n_reps = len(prepared.center)
+    edges = torch.cat(prepared.grad_queries) if prepared.grad_queries else prepared.center.new_zeros(0)
+    query = torch.cat((edges, prepared.first_edge, prepared.center, prepared.last_edge))
+    edge_moments, m_first, m_center, m_last = timing.moments(query).split((len(edges), n_reps, n_reps, n_reps))
+    return _finish_pulses(prepared, edge_moments, m_first, m_center, m_last)
 
 
 def adc_samples(timing: Timing, larmor: float | None = None) -> tuple[torch.Tensor, torch.Tensor, np.ndarray]:
@@ -365,7 +651,8 @@ def lower(seq: Sequence, max_segment: float | None = None) -> EventSequence:
         if bool((ppm.detach() != 0).any()):
             warn('ppm offsets are ignored: the sequence has no Larmor frequency')
     start = timing.start
-    center, angle, phase, roles, pulse_shapes = pulses(timing, larmor, max_segment)
+    prepared = _prepare_pulses(timing, larmor, max_segment)
+    center = prepared.center
     adc_time, adc_phase, counts = adc_samples(timing, larmor)
 
     # Acquisitions that start at or before the first pulse center are dropped.
@@ -394,7 +681,15 @@ def lower(seq: Sequence, max_segment: float | None = None) -> EventSequence:
     # Event k runs from point k to point k + 1; points of kind 1 start repetitions.
     ends_adc = kind[1:] == 0
     event_counts = tuple(int(c) for c in np.bincount(np.cumsum(kind[:-1] == 1) - 1, minlength=len(center)))
-    gradm = timing.moments(times).diff(dim=0)
+    # One `timing.moments` call evaluates both the unique pulse cell edges/halves and the event moments.
+    n_reps = len(center)
+    pulse_edges = torch.cat(prepared.grad_queries) if prepared.grad_queries else center.new_zeros(0)
+    all_moments = timing.moments(torch.cat((pulse_edges, prepared.first_edge, center, prepared.last_edge, times)))
+    edge_moments, m_first, m_center, m_last, event_moments = all_moments.split(
+        (len(pulse_edges), n_reps, n_reps, n_reps, len(times))
+    )
+    _, angle, phase, roles, pulse_shapes = _finish_pulses(prepared, edge_moments, m_first, m_center, m_last)
+    gradm = event_moments.diff(dim=0)
     ends_adc_t = torch.as_tensor(ends_adc, device=device)
     event_phase = times.new_zeros(len(kind) - 1)
     event_phase[ends_adc_t] = adc_phase[torch.as_tensor(order[1:][ends_adc], device=device)]
