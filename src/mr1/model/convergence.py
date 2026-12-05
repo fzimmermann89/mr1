@@ -26,8 +26,9 @@ from typing import Any
 import torch
 
 from mr1.model.phantom import make_voxels, maps_shape
-from mr1.model.signal_model import Maps, PDGSignalModel
+from mr1.model.signal_model import Maps, PDGSignalModel, tissues_from_voxels
 from mr1.pdg.execute import execute
+from mr1.pdg.graph import build_plan
 from mr1.pdg.lowering import EventSequence, lower
 from mr1.seq.sequence import Sequence
 
@@ -43,36 +44,43 @@ class ADCDifference:
     """`(adcs,)` ‖signal - reference‖ of each ADC, relative to ‖reference‖ of the strongest ADC of the reference."""
     phase: torch.Tensor
     """`(adcs,)` phase of the signal relative to the reference [rad], the angle of their inner product;
-    NaN for weak ADCs."""
+    NaN for weak ADCs and where the inner product is zero (no signal, or orthogonal coil signals)."""
     weak: torch.Tensor
     """`(adcs,)` ADCs whose reference is weaker than ``phase_floor`` times the strongest ADC: no phase."""
     relative_error: float
     """‖signal - reference‖ / ‖reference‖ over all ADCs."""
+    difference: torch.Tensor
+    """`(adcs,)` ‖signal - reference‖ of each ADC, in the units of the signal."""
+    weight: torch.Tensor
+    """`(adcs,)` ‖reference‖² of each ADC."""
 
     @property
     def max_error(self) -> float:
         """Largest error of an ADC, relative to the strongest ADC of the reference."""
         return float(self.error.max()) if self.error.numel() else 0.0
 
-    weight: torch.Tensor
-    """`(adcs,)` ‖reference‖² of each ADC."""
+    @property
+    def max_difference(self) -> float:
+        """Largest ‖signal - reference‖ of an ADC, in the units of the signal."""
+        return float(self.difference.max()) if self.difference.numel() else 0.0
 
     @property
     def max_phase(self) -> float:
-        """Largest absolute phase difference of the ADCs that are not weak [rad]; NaN if all are weak."""
-        phase = self.phase[~self.weak].abs()
+        """Largest absolute phase difference of the ADCs with a phase [rad]; NaN if none has one."""
+        phase = self.phase[~self.phase.isnan()].abs()
         return float(phase.max()) if phase.numel() else math.nan
 
     @property
     def rms_phase(self) -> float:
-        """Root mean square phase difference of the ADCs that are not weak, weighted by ‖reference‖² [rad].
+        """Root mean square phase difference of the ADCs with a phase, weighted by ‖reference‖² [rad].
 
-        NaN if all are weak. Unlike `max_phase`, an ADC barely above the floor counts little.
+        NaN if none has one. Unlike `max_phase`, an ADC barely above the floor counts little.
         """
-        weight = self.weight[~self.weak]
+        valid = ~self.phase.isnan()
+        weight = self.weight[valid]
         if not weight.numel():
             return math.nan
-        return float((weight * self.phase[~self.weak].square()).sum().div(weight.sum()).sqrt())
+        return float((weight * self.phase[valid].square()).sum().div(weight.sum()).sqrt())
 
 
 def compare_adcs(
@@ -86,9 +94,9 @@ def compare_adcs(
     Parameters
     ----------
     signal
-        Samples in time order, `(samples,)` or `(samples, coils)`, as returned by `mr1.pdg.execute`.
+        Samples in time order, `(samples, coils)` as returned by `mr1.pdg.execute`, or `(samples,)`.
     reference
-        The reference, same shape.
+        The reference, the same shape; `(samples,)` also for a signal of one coil.
     acquisitions
         Number of samples of each ADC, e.g. `mr1.pdg.EventSequence.acquisitions`.
     phase_floor
@@ -99,15 +107,18 @@ def compare_adcs(
     -------
         Errors and phase differences of every ADC.
     """
-    if signal.shape != reference.shape:
-        raise ValueError(f'signal {tuple(signal.shape)} and reference {tuple(reference.shape)} differ in shape')
+    signal, reference = (x[:, None] if x.ndim == 1 else x for x in (signal, reference))
+    if signal.ndim != 2 or signal.shape != reference.shape:
+        raise ValueError(
+            f'signal {tuple(signal.shape)} and reference {tuple(reference.shape)} need the same shape (samples, coils)'
+        )
     if sum(acquisitions) != signal.shape[0]:
         raise ValueError(f'{signal.shape[0]} samples, but the acquisitions add up to {sum(acquisitions)}')
-    signal = signal.detach().to(torch.complex128).reshape(signal.shape[0], -1)
-    reference = reference.detach().to(device=signal.device, dtype=torch.complex128).reshape(signal.shape)
+    signal = signal.detach().to(torch.complex128)
+    reference = reference.detach().to(device=signal.device, dtype=torch.complex128)
     adc = torch.repeat_interleave(
         torch.arange(len(acquisitions), device=signal.device),
-        torch.tensor(acquisitions, device=signal.device),
+        torch.tensor(acquisitions, device=signal.device, dtype=torch.long),
     )
 
     def per_adc(values: torch.Tensor) -> torch.Tensor:
@@ -120,11 +131,11 @@ def compare_adcs(
     # Without any reference signal, any difference is infinitely large and no difference is none.
     error = difference / scale if scale > 0 else torch.where(difference > 0, math.inf, 0.0)
     weak = norm <= phase_floor * scale
-    phase = torch.where(weak, math.nan, inner.angle())
+    phase = torch.where(weak | (inner == 0), math.nan, inner.angle())
     total = float(norm.square().sum().sqrt())
     total_difference = float(difference.square().sum().sqrt())
     relative = total_difference / total if total > 0 else (math.inf if total_difference > 0 else 0.0)
-    return ADCDifference(error.cpu(), phase.cpu(), weak.cpu(), relative, norm.square().cpu())
+    return ADCDifference(error.cpu(), phase.cpu(), weak.cpu(), relative, difference.cpu(), norm.square().cpu())
 
 
 def component_maps(maps: Maps, component: int) -> dict[str, torch.Tensor | None]:
@@ -198,10 +209,11 @@ def simulate_adcs(
     jobs = {TOTAL: dict(maps)} | {name: component_maps(maps, i) for name, i in (components or {}).items()}
     with torch.no_grad():
         for name, job in jobs.items():
-            plan = model.build_plan(**job)  # ty: ignore[invalid-argument-type]
+            # as PDGSignalModel builds its plan and simulates, without lowering the sequence again
+            voxels = make_voxels(job, model.fov, model.csm, model.voxel_shape, model.m0_threshold, model.slice_samples)
+            plan = build_plan(events, tissues_from_voxels(voxels), voxels, model.pruning, model.pulses)
             if name == TOTAL:
                 state_count = plan.state_count
-            voxels = make_voxels(job, model.fov, model.csm, model.voxel_shape, model.m0_threshold, model.slice_samples)
             signals[name] = execute(plan, events, voxels, pulses=model.pulses)
         if device.type == 'cuda':
             torch.cuda.synchronize(device)
@@ -215,8 +227,10 @@ class ConvergenceEntry:
     ladder: str
     """The setting varied, ``'tight'`` for the tightest setting and ``'loosest'`` for all settings at their first
     value."""
+    index: int
+    """Position of its value in the ladder; 0 for ``'tight'`` and ``'loosest'``."""
     label: str
-    """Its value."""
+    """Its value, for display."""
     component: str
     """The component, or `TOTAL`."""
     to_tight: ADCDifference
@@ -240,16 +254,16 @@ class ConvergenceReport:
     tolerance: float
     """Errors at or below this fraction of the strongest ADC count as converged."""
 
-    def entry(self, ladder: str, label: str, component: str = TOTAL) -> ConvergenceEntry:
-        """Get the entry of a setting and component."""
+    def entry(self, ladder: str, index: int = 0, component: str = TOTAL) -> ConvergenceEntry:
+        """Get the entry of the value at ``index`` of a ladder (``'tight'`` or ``'loosest'``: 0) and a component."""
         for entry in self.entries:
-            if (entry.ladder, entry.label, entry.component) == (ladder, label, component):
+            if (entry.ladder, entry.index, entry.component) == (ladder, index, component):
                 return entry
-        raise KeyError((ladder, label, component))
+        raise KeyError((ladder, index, component))
 
     def reference_error(self, component: str = TOTAL) -> float | None:
         """Error of the tightest setting from the reference: the disagreement no setting of the ladders reduces."""
-        difference = self.entry('tight', 'tight', component).to_reference
+        difference = self.entry('tight', 0, component).to_reference
         return None if difference is None else difference.max_error
 
     def last_step(self, ladder: str, component: str = TOTAL) -> float:
@@ -264,11 +278,13 @@ class ConvergenceReport:
         """Classify an entry.
 
         ``'converged'``: its error from the tightest setting is within `tolerance`. ``'closer to reference'``:
-        not, and its error from the reference is less than half that of the tightest setting: either the reference
+        not, and its largest difference from the reference is less than half that of the tightest setting: either the
+        reference
         makes the same approximation as this setting (e.g. one point per voxel), or the tightest setting is the
         less accurate one (not converged, or the setting is broken for this sequence).
-        ``'within reference error'``: its error from the tightest setting is smaller than the error of the tightest
-        setting from the reference, so a comparison with the reference cannot tell the two apart.
+        ``'within reference error'``: its largest difference from the tightest setting is at most the largest
+        difference of the tightest setting from the reference, so a comparison with the reference cannot tell the
+        two apart. Differences are compared in the units of the signal, not relative to different references.
         ``'not converged'``: larger than both.
         For the tightest setting: ``'tight'``, or ``'tight, unconverged'`` if a ladder's last step exceeds
         `tolerance`.
@@ -281,10 +297,12 @@ class ConvergenceReport:
         error = entry.to_tight.max_error
         if error <= self.tolerance:
             return 'converged'
-        floor = self.reference_error(entry.component)
-        if floor is not None and entry.to_reference is not None and entry.to_reference.max_error < floor / 2:
+        floor = self.entry('tight', 0, entry.component).to_reference
+        if floor is None or entry.to_reference is None:
+            return 'not converged'
+        if entry.to_reference.max_difference < floor.max_difference / 2:
             return 'closer to reference'
-        if floor is not None and error <= floor:
+        if entry.to_tight.max_difference <= floor.max_difference:
             return 'within reference error'
         return 'not converged'
 
@@ -382,17 +400,17 @@ def check_convergence(
     if unknown := set(reference) - set(names):
         raise ValueError(f'References for unknown components {sorted(unknown)}')
     tight = {name: values[-1] for name, values in ladders.items()}
-    runs: list[tuple[str, str, dict[str, Any]]] = [('tight', 'tight', tight)]
+    runs: list[tuple[str, int, str, dict[str, Any]]] = [('tight', 0, 'tight', tight)]
     for name, values in ladders.items():
-        runs += [(name, label(value), tight | {name: value}) for value in values[:-1]]
+        runs += [(name, i, label(value), tight | {name: value}) for i, value in enumerate(values[:-1])]
     if len(ladders) > 1 and any(len(values) > 1 for values in ladders.values()):
-        runs.append(('loosest', 'loosest', {name: values[0] for name, values in ladders.items()}))
+        runs.append(('loosest', 0, 'loosest', {name: values[0] for name, values in ladders.items()}))
 
     device = maps['m0'].device  # ty: ignore[missing-union-attribute]
     lowered: dict[float | None, EventSequence] = {}
     tight_simulation: Simulation | None = None
     entries = []
-    for ladder, value_label, settings in runs:
+    for ladder, index, value_label, settings in runs:
         segment = (options | settings).get('max_pulse_segment')
         if segment not in lowered:
             lowered[segment] = lower(sequence, segment).to(device)
@@ -403,13 +421,18 @@ def check_convergence(
             signal = simulation.signals[name]
             to_tight = compare_adcs(signal, tight_simulation.signals[name], acquisitions, phase_floor)
             to_reference = (
-                compare_adcs(signal, reference[name].reshape(signal.shape), acquisitions, phase_floor)
-                if name in reference
-                else None
+                compare_adcs(signal, reference[name], acquisitions, phase_floor) if name in reference else None
             )
             entries.append(
                 ConvergenceEntry(
-                    ladder, value_label, name, to_tight, to_reference, simulation.state_count, simulation.seconds
+                    ladder,
+                    index,
+                    value_label,
+                    name,
+                    to_tight,
+                    to_reference,
+                    simulation.state_count,
+                    simulation.seconds,
                 )
             )
     return ConvergenceReport(tuple(entries), next(iter(lowered.values())).acquisitions, tolerance)
