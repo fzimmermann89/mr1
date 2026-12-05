@@ -293,6 +293,8 @@ def spsp(
     dwell = _dwell(dwell, system)
     max_grad = system.max_grad if max_grad is None else max_grad
     max_slew = system.max_slew if max_slew is None else max_slew
+    if filter_type not in _TIME_ORDER:
+        raise ValueError(f"Unknown spectral filter {filter_type!r}; use 'min', 'max' or 'linear'")
     if trajectory not in ('flyback', 'echo-planar'):
         raise ValueError(f"Unknown trajectory {trajectory!r}; use 'flyback' or 'echo-planar'")
     if not bands or max(band.amplitude for band in bands) <= 0:

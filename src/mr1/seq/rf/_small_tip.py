@@ -97,7 +97,7 @@ def small_tip(
     freq_offset, phase_offset, freq_ppm, phase_ppm
         Frequency [Hz] and phase [rad] offsets of the RF event, and their parts relative to the
         Larmor frequency [ppm]: the profile at ``offset`` plus the RF frequency is the target
-        rotated by the RF phase at the center.
+        rotated by the phase offset, see `designed_rf`.
     system
         System limits; None: the defaults.
     use
@@ -126,7 +126,8 @@ def small_tip(
         raise ValueError('The regularization must not be negative')
     center = samples * dwell / 2 if center is None else center
     matrix = small_tip_matrix(offset, samples, dwell, center)
-    weight = weight.to(offset.device) / weight.sum()
+    weight = weight.to(offset.device)
+    weight = weight / weight.sum()
     weighted = matrix.conj().T * weight
     if bool(regularization > 0):  # normal equations: (Aᴴ W A + λ N I) x = Aᴴ W target
         normal = weighted @ matrix + regularization * samples * torch.eye(

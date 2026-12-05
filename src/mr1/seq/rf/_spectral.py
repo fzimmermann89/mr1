@@ -46,7 +46,7 @@ class Band:
         """Check the band."""
         if not self.low < self.high:
             raise ValueError(f'A band needs low < high, got {self.low} and {self.high}')
-        if not self.ripple > 0 or self.amplitude < 0:
+        if not (self.ripple > 0 and self.amplitude >= 0 and math.isfinite(self.ripple + self.amplitude)):
             raise ValueError('A band needs a positive ripple and a non-negative amplitude')
 
 
@@ -69,16 +69,18 @@ def alias_bands(bands: Sequence[Band], sampling_frequency: float) -> list[Band] 
         The bands in cycles per sample, sorted, or None if bands of different amplitudes overlap, or a
         band is wider than the sampling frequency.
     """
+    if not bands:
+        raise ValueError('Give at least one band')
     folded = []
     for band in bands:
         if band.high - band.low >= sampling_frequency:
             return None
         low = (band.low / sampling_frequency + 0.5) % 1 - 0.5
         high = low + (band.high - band.low) / sampling_frequency
-        if high > 0.5:
+        if high > 0.5 + 1e-12:  # not for a band that ends at 1/2 up to rounding
             folded += [replace(band, low=low, high=0.5), replace(band, low=-0.5, high=high - 1)]
         else:
-            folded.append(replace(band, low=low, high=high))
+            folded.append(replace(band, low=low, high=min(high, 0.5)))
     folded.sort(key=lambda band: band.low)
     merged: list[Band] = []
     for band in folded:
@@ -125,7 +127,11 @@ def _linear_program(cost: torch.Tensor, matrix: torch.Tensor, bound: torch.Tenso
     """Minimize ``cost @ x`` subject to ``matrix @ x <= bound`` (HiGHS), or None if infeasible."""
     from scipy.optimize import linprog  # imported here: scipy loads slowly
 
-    result = linprog(cost.numpy(), A_ub=matrix.numpy(), b_ub=bound.numpy(), bounds=(None, None), method='highs')
+    # Tight tolerances: they are absolute, and the squared magnitude of a stopband is tiny.
+    options = {'primal_feasibility_tolerance': 1e-10, 'dual_feasibility_tolerance': 1e-10}
+    result = linprog(
+        cost.numpy(), A_ub=matrix.numpy(), b_ub=bound.numpy(), bounds=(None, None), method='highs', options=options
+    )
     return torch.as_tensor(result.x, dtype=torch.float64) if result.success else None
 
 
@@ -190,10 +196,12 @@ def _minimum_phase_filter(n: int, bands: Sequence[Band]) -> torch.Tensor | None:
         (amplitude - 0.98 * ripple).clamp_min(0) ** 2,
     )  # margin for the factor
     lower = lower.clamp_min(0.02 * float((upper - lower).min()))
-    between = _between(bands, points)
-    frequency = torch.cat((frequency, between))
-    upper = torch.cat((upper, torch.full_like(between, float(upper.max()))))
-    lower = torch.cat((lower, torch.full_like(between, float(lower.min()))))
+    # Between the bands, and on the FFT grid of the factorization, within the lowest and highest limit.
+    size = max(4096, 1 << (64 * n - 1).bit_length())
+    elsewhere = torch.cat((_between(bands, points), torch.fft.fftfreq(size, dtype=torch.float64)))
+    frequency = torch.cat((frequency, elsewhere))
+    upper = torch.cat((upper, torch.full_like(elsewhere, float(upper.max()))))
+    lower = torch.cat((lower, torch.full_like(elsewhere, float(lower.min()))))
     lags = torch.arange(1, n, dtype=torch.float64)
     angle = 2 * math.pi * frequency[:, None] * lags
     basis = torch.cat((torch.ones_like(frequency)[:, None], 2 * torch.cos(angle), 2 * torch.sin(angle)), 1)
@@ -214,7 +222,6 @@ def _minimum_phase_filter(n: int, bands: Sequence[Band]) -> torch.Tensor | None:
         if not bool(violated[~active].any()):
             break
         active |= violated
-    size = max(4096, 1 << (64 * n - 1).bit_length())
     correlation = torch.zeros(size, dtype=torch.complex128)
     positive = torch.complex(x[1:n], x[n:])  # P(f) = r_0 + 2 Re Σ r_k exp(-2πi f k)
     correlation[0] = x[0]
@@ -337,7 +344,7 @@ def spectral_correction(
     bands: Sequence[Band],
     *,
     alternate: bool = False,
-    regularization: float = 0.0,
+    regularization: float = 1e-6,
 ) -> torch.Tensor:
     """Get taps for samples that play off the sub-pulse centers, with the response of `taps` in the bands.
 
@@ -357,7 +364,9 @@ def spectral_correction(
     alternate
         Offsets alternate in sign from sub-pulse to sub-pulse, as on an echo-planar gradient.
     regularization
-        Tikhonov weight added to the normal equations, as the toolbox's regularization of echo-planar pulses.
+        Tikhonov weight relative to the largest squared singular value of each fit; 0: the pseudo-inverse.
+        Narrow bands make the fit ill-conditioned, and the unregularized taps can then grow by orders of
+        magnitude; the default keeps them bounded and changes well-conditioned fits negligibly.
 
     Returns
     -------
@@ -381,7 +390,8 @@ def spectral_correction(
     reference = torch.polar(torch.ones_like(phase), phase) @ taps.to(torch.complex128)
     phase = -2 * math.pi * frequency[None, :, None] * times[:, None, :]
     actual = torch.polar(torch.ones_like(phase), phase)  # (m, frequencies, n)
-    if regularization == 0:
-        return torch.einsum('mnf,f->mn', torch.linalg.pinv(actual), reference)
-    gram = actual.mH @ actual + regularization * torch.eye(n, dtype=torch.complex128)
-    return torch.linalg.solve(gram, torch.einsum('mfn,f->mn', actual.conj(), reference))
+    left, singular, right = torch.linalg.svd(actual, full_matrices=False)
+    largest = singular[:, :1]
+    gain = singular / (singular**2 + regularization * largest**2)
+    gain = torch.where(singular > 1e-15 * largest, gain, 0)  # the cutoff of pinv
+    return torch.einsum('mkn,mk->mn', right.conj(), torch.einsum('mfk,f->mk', left.conj(), reference) * gain)

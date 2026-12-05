@@ -16,6 +16,7 @@ from mr1.seq.rf import (
     rotation_to_ab,
     slice_select,
     slr,
+    slr_filter,
     small_tip,
     small_tip_matrix,
     spectral_correction,
@@ -366,11 +367,13 @@ def test_spectral_filter_meets_asymmetric_bands(filter_type: str) -> None:
 
 
 def test_spectral_correction() -> None:
-    """Without offsets, the taps themselves; with offsets, taps with the same response in the bands."""
+    """Without offsets, the taps themselves (nearly, regularized); with offsets, the same response in the bands."""
     taps = spectral_filter([Band(-0.05, 0.05, 1.0, 0.02), Band(0.15, 0.5, 0.0, 0.01), Band(-0.5, -0.15, 0.0, 0.01)])
     bands = [Band(-0.05, 0.05, 1.0, 0.02), Band(0.15, 0.4, 0.0, 0.01), Band(-0.4, -0.15, 0.0, 0.01)]
+    exact = spectral_correction(taps, torch.tensor([0.0]), bands, regularization=0.0)
+    torch.testing.assert_close(exact[0], taps)
     corrected = spectral_correction(taps, torch.tensor([0.0, 0.2, -0.3]), bands)
-    torch.testing.assert_close(corrected[0], taps)
+    torch.testing.assert_close(corrected[0], taps, atol=1e-4, rtol=0)
     f = torch.linspace(-0.4, 0.4, 161, dtype=torch.float64)
     inside = (f.abs() <= 0.05) | (f.abs() >= 0.15)
     k = torch.arange(len(taps), dtype=torch.float64)
@@ -447,7 +450,7 @@ def test_spsp_with_given_taps_as_the_toolbox() -> None:
         system=SYSTEM_13C,
     )
     assert len(pulse.rf.signal) == 13166  # 9 lobes of 901 samples, 8 flybacks of 632, one more after averaging
-    assert float(pulse.rf.signal.abs().max()) == pytest.approx(100.352, rel=1e-5)
+    assert float(pulse.rf.signal.abs().max()) == pytest.approx(100.35, rel=1e-4)  # the regularized correction
     assert float(pulse.gradient.waveform.max()) == pytest.approx(90844.67, rel=1e-6)  # 8.4835 mT/m
     assert pulse.rewinder_area / pulse.lobe_area == pytest.approx(-0.5007, abs=2e-4)
     assert pulse.sampling_frequency == pytest.approx(652.3157, rel=1e-6)
@@ -509,3 +512,86 @@ def test_spsp_and_spectral_input_validation() -> None:
         verse(torch.ones(3), torch.ones(3))
     with pytest.raises(ValueError, match='positive'):
         verse(torch.ones(8), torch.zeros(8))
+
+
+@pytest.mark.parametrize('use', ['refocusing', 'inversion'])
+@pytest.mark.parametrize('time_bw_product', [2.0, 4.0, 12.0])
+def test_slr_center_of_minimum_and_maximum_phase_180_pulses(use: str, time_bw_product: float) -> None:
+    """180° pulses refocus at the isodelay of b², inside the pulse; maximum phase mirrors minimum phase."""
+    centers = []
+    for filter_type in ('min', 'max'):
+        rf = slr(math.pi, 2e-3, time_bw_product=time_bw_product, use=use, filter_type=filter_type, dwell=1e-5)  # type: ignore[arg-type]
+        assert 0 < float(rf.center) < 2e-3
+        centers.append(float(rf.center))
+    assert sum(centers) == pytest.approx(2e-3, abs=1e-5)
+
+
+def test_slr_edge_cases() -> None:
+    """A zero flip angle has a finite center; a positive squared magnitude factors; the windowed sinc is centered."""
+    assert math.isfinite(float(slr(0.0, 2e-3, filter_type='min', dwell=1e-5).center))
+    assert bool(torch.isfinite(slr_filter(4, 3.0, 'min', 0.01, 0.1)).all())
+    signal = slr(math.radians(30), 320e-6, filter_type='ms', dwell=1e-5).signal
+    torch.testing.assert_close(signal, signal.flip(0))
+    with pytest.raises(ValueError, match='too small'):
+        slr_filter(100, 1.5, 'ls', 0.01, 0.01)
+    with pytest.raises(ValueError, match='between 0 and 1'):
+        slr_filter(100, 4.0, 'min', 1.0, 0.01)
+
+
+def test_minimum_phase_filter_meets_the_bands_for_more_taps() -> None:
+    """Every number of taps above the fewest meets narrow bands with a small stop-band ripple."""
+    bands = [Band(-0.05, 0.05, 1.0, 0.005), Band(0.2, 0.3, 0.5, 0.005), Band(-0.4, -0.2, 0.0, 0.0014)]
+    fewest = len(spectral_filter(bands))
+    for n in range(fewest, fewest + 8):
+        assert len(spectral_filter(bands, n)) == n
+
+
+def test_spectral_correction_stays_bounded_for_narrow_bands() -> None:
+    """Narrow bands make the fit ill-conditioned; the regularized taps stay near the filter."""
+    taps = spectral_filter([Band(-0.026, 0.026, 1.0, 0.05), Band(-0.139, -0.087, 0.0, 0.017)], 15)
+    offsets = torch.linspace(-0.45, 0.45, 19, dtype=torch.float64)
+    bands = [Band(-0.026, 0.026, 1.0, 0.05), Band(-0.139, -0.087, 0.0, 0.017)]
+    for alternate in (False, True):
+        weights = spectral_correction(taps, offsets, bands, alternate=alternate)
+        assert float(weights.abs().max()) < 2 * float(taps.abs().max())
+
+
+def test_spsp_water_excitation_on_a_proton_system() -> None:
+    """A thick echo-planar water pulse at 3 T: bounded RF, the flip angle, fat untouched, refocused by the rewinder."""
+    system = Opts(max_grad=40, grad_unit='mT/m', max_slew=150, slew_unit='T/m/s', rf_dead_time=0)
+    thickness = 40e-3
+    bands = [Band(-100, 100, math.radians(30), math.radians(1.5)), Band(-540, -340, 0, math.radians(0.5))]
+    pulse = spsp(bands, thickness, trajectory='echo-planar', system=system)
+    assert float(pulse.rf.signal.abs().max()) < 1000
+    z = torch.linspace(-2 * thickness, 2 * thickness, 41, dtype=torch.float64)
+    f = torch.linspace(-540, 100, 33, dtype=torch.float64)
+    excitation = _excitation(pulse, z, f)
+    inside, outside = z.abs() <= 0.2 * thickness, z.abs() >= 0.8 * thickness
+    assert float((excitation[inside][:, f >= -100] - 30).abs().max()) < 2.5
+    assert float(excitation[inside][:, f <= -340].max()) < 0.75
+    assert float(excitation[outside].max()) < 0.5
+    seq = Sequence(
+        [Block.from_events(pulse.rf, pulse.gradient), Block(adc=make_adc(1, dwell=1e-5))]
+    )  # with the rewinder
+    z = torch.linspace(-0.25 * thickness, 0.25 * thickness, 11, dtype=torch.float64)
+    signal = bloch.simulate(
+        seq, torch.stack((z, 0 * z, 0 * z), -1), torch.full_like(z, 50.0), torch.ones_like(z), math.inf, math.inf
+    )[0]
+    assert float(torch.angle(signal / signal[len(z) // 2]).abs().max()) < 0.1
+
+
+def test_review_validation() -> None:
+    """Unknown filters, empty or invalid bands, and the RF dead time of slice selection."""
+    with pytest.raises(ValueError, match='spectral filter'):
+        spsp([Band(-20, 20, 0.3, 0.01)], 0.02, filter_type='bogus', system=SYSTEM_13C)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match='at least one band'):
+        alias_bands([], 1000.0)
+    with pytest.raises(ValueError, match='non-negative amplitude'):
+        Band(0, 1, float('nan'), 0.1)
+    (folded,) = alias_bands([Band(375.0, 450.0, 1.0, 0.01)], 900.0) or []  # ends at 1/2 up to rounding: no split
+    assert folded.high == 0.5 and folded.low == pytest.approx(375 / 900)
+    rf = slr(math.radians(30), 2e-3, system=Opts(rf_dead_time=0))
+    with pytest.warns(UserWarning, match='dead time'):
+        pulse = slice_select(rf, 10e-3, time_bw_product=4, system=Opts(rf_dead_time=100e-6))
+    assert float(pulse.rf.delay) >= 100e-6
+    assert Sequence([Block.from_events(pulse.rf, pulse.gradient)], system=Opts(rf_dead_time=100e-6)).check() == []

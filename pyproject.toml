@@ -28,7 +28,7 @@ dependencies = [
 
 [project.optional-dependencies]
 pypulseq = ["pypulseq>=1.5"]  # Sequence.from_pypulseq
-tests = ["pytest", "pytest-cov", "pre-commit", "pypulseq>=1.5", "scipy"]  # pypulseq as a reference
+tests = ["pytest", "pytest-cov", "pre-commit", "pypulseq>=1.5"]  # pypulseq as a reference
 notebooks = ["ipykernel", "matplotlib", "jupytext"]
 dev = ["mr1[tests, notebooks]", "maturin>=1.7,<2", "ruff", "ty"]
 

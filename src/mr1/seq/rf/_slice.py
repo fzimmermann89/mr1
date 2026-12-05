@@ -5,7 +5,10 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import dataclass
 
+import torch
+
 from mr1.seq.events import RF, TrapezoidGradient, as_float64
+from mr1.seq.make import raise_delay_to_dead_time
 from mr1.seq.pulses import _slice_select
 from mr1.seq.system import Opts
 
@@ -45,8 +48,9 @@ def slice_select(
     """Make the slice-select gradient of a pulse and its rephaser, as pypulseq's ``return_gz=True``.
 
     The gradient amplitude maps the pulse bandwidth onto the slice thickness; the pulse is
-    delayed onto the flat top, and the rephaser refocuses to the pulse center (`RF.center`), so
-    asymmetric pulses get their shorter or longer rephaser. The input pulse is not changed.
+    delayed onto the flat top, and at least by the RF dead time of `system`. The rephaser
+    refocuses to the pulse center (`RF.center`), so asymmetric pulses get their shorter or
+    longer rephaser. The input pulse is not changed.
 
     Parameters
     ----------
@@ -74,8 +78,11 @@ def slice_select(
         width = as_float64(bandwidth)
     else:
         raise ValueError('Give either the time-bandwidth product or the bandwidth of the pulse')
+    system = system or Opts()
     rf = rf.replace()
+    rf.dead_time = torch.maximum(rf.dead_time, torch.as_tensor(system.rf_dead_time, dtype=torch.float64))
+    raise_delay_to_dead_time(rf)
     gradient, rephaser = _slice_select(
-        rf, width, slice_thickness, duration, rf.center / duration, system or Opts(), max_grad, max_slew, channel
+        rf, width, slice_thickness, duration, rf.center / duration, system, max_grad, max_slew, channel
     )
     return SlicePulse(rf, gradient, rephaser)

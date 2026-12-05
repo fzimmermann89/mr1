@@ -103,9 +103,19 @@ def _minimum_phase(magnitude: torch.Tensor, n: int) -> torch.Tensor:
 
 def _windowed_sinc(n: int, time_bw_product: float) -> torch.Tensor:
     """Hamming-windowed sinc of `n` taps with `time_bw_product` zero crossings, passband 1 (Pauly's ``msinc``)."""
-    x = (torch.arange(n, dtype=torch.float64) - n / 2) / (n / 2)
+    x = (torch.arange(n, dtype=torch.float64) - (n - 1) / 2) / (n / 2)  # 0 at the middle of the pulse
     m = time_bw_product / 4
     return torch.sinc(2 * m * x) * (0.54 + 0.46 * torch.cos(math.pi * x)) * 4 * m / n
+
+
+def _check_edges(edges: tuple[float, float], d1: float, d2: float) -> None:
+    """Check the band edges [cycles per sample] of an SLR filter, with the ripples `d1` and `d2` they come from."""
+    if not (0 < d1 < 1 and 0 < d2 < 1):
+        raise ValueError('The ripples must be between 0 and 1')
+    if edges[0] <= 0:
+        raise ValueError('The time-bandwidth product is too small for the ripples')
+    if edges[1] >= 0.5:
+        raise ValueError('The time-bandwidth product is too large for the number of samples')
 
 
 def slr_filter(
@@ -134,21 +144,21 @@ def slr_filter(
         Filter taps `(n,)`, complex128.
     """
     d1, d2 = passband_ripple, stopband_ripple
+    if n < 1 or not time_bw_product > 0:
+        raise ValueError('The number of taps and the time-bandwidth product must be positive')
     if filter_type == 'ms':
         return _windowed_sinc(n, time_bw_product).to(torch.complex128)
     if filter_type == 'ls':
         width = _dinf(d1, d2) / time_bw_product
         edges = ((1 - width) * time_bw_product / (2 * n), (1 + width) * time_bw_product / (2 * n))
-        if not 0 < edges[0] < edges[1] < 0.5:
-            raise ValueError('The time-bandwidth product is too large for the number of samples')
+        _check_edges(edges, d1, d2)
         return firls(n, [(0.0, edges[0]), (edges[1], 0.5)], [1.0, 0.0], [1.0, d1 / d2]).to(torch.complex128)
     if filter_type in ('min', 'max'):
         # Design the squared magnitude, linear phase with 2n - 1 taps, then take its minimum-phase root.
         squared_d1, squared_d2 = 2 * d1, d2 * d2 / 2
         width = _dinf(squared_d1, squared_d2) / 2 / time_bw_product
         edges = ((1 - width) * time_bw_product / (2 * n), (1 + width) * time_bw_product / (2 * n))
-        if not 0 < edges[0] < edges[1] < 0.5:
-            raise ValueError('The time-bandwidth product is too large for the number of samples')
+        _check_edges(edges, d1, d2)
         taps = 2 * n - 1
         squared = firls(taps, [(0.0, edges[0]), (edges[1], 0.5)], [1.0, 0.0], [1.0, squared_d1 / squared_d2])
         size = _fft_size(taps)
@@ -156,7 +166,7 @@ def slr_filter(
         response = (
             torch.fft.fft(squared, size) * torch.polar(torch.ones_like(frequency), 2 * math.pi * frequency * (n - 1))
         ).real
-        response = response - response.min() * 1.000001  # non-negative, as sigpy's fmp
+        response = response - response.min().clamp_max(0) * 1.000001  # non-negative, as sigpy's fmp
         taps_min = _minimum_phase(response.sqrt(), n)
         return taps_min.flip(0) if filter_type == 'max' else taps_min
     raise ValueError(f"Unknown SLR filter {filter_type!r}; use 'ls', 'ms', 'min' or 'max'")
@@ -234,6 +244,9 @@ def rotation_to_ab(rotation: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 def isodelay(rf: RF, bandwidth: float, frequency: float = 0.0) -> torch.Tensor:
     """Get the time [s] after the pulse start that its passband refocuses to: the best linear fit of the phase.
 
+    The fit is to the phase of Mxy, weighted by its magnitude; for refocusing and inversion pulses
+    (by `RF.use`), to the phase of the spin-echo coefficient ``b²``, which gains twice the phase.
+
     Parameters
     ----------
     rf
@@ -245,22 +258,25 @@ def isodelay(rf: RF, bandwidth: float, frequency: float = 0.0) -> torch.Tensor:
 
     Returns
     -------
-        The isodelay, 0-d float64.
+        The isodelay, 0-d float64. The end of the pulse if it has no passband response.
     """
     duration = rf.duration
     offset = frequency + torch.linspace(-0.4 * bandwidth, 0.4 * bandwidth, 81, dtype=torch.float64)
     zero = torch.zeros((), dtype=torch.float64)
     at_end = rf.replace(center=duration, delay=zero, freq_offset=zero, phase_offset=zero, freq_ppm=zero, phase_ppm=zero)
-    phase = profile(at_end, offset=offset)
-    step = phase.phase.diff()
+    result = profile(at_end, offset=offset)
+    echo = rf.use in ('refocusing', 'inversion')
+    response = (result.refocusing if echo else -1j * result.mxy).detach()
+    phase = torch.angle(response)
+    step = phase.diff()
     unwrapped = torch.cat(
-        (phase.phase[:1], phase.phase[0] + torch.cumsum(step - 2 * math.pi * torch.round(step / (2 * math.pi)), 0))
+        (phase[:1], phase[0] + torch.cumsum(step - 2 * math.pi * torch.round(step / (2 * math.pi)), 0))
     )
-    weight = phase.flip_angle.detach()
+    weight = response.abs().clamp_min(1e-12)  # uniform without a response, as the phase is then 0
     centered = offset - (weight * offset).sum() / weight.sum()
     slope = (weight * centered * unwrapped).sum() / (weight * centered**2).sum()  # [rad/Hz]
-    # Referenced to t instead of the end, the phase gains 2π f (t - end): flat for t = end - slope / 2π.
-    return (duration - slope / (2 * math.pi)).detach()
+    # Referenced to t instead of the end, the phase gains 2π f (t - end), twice that for b²: flat for this t.
+    return duration - slope / (2 * math.pi * (2 if echo else 1))
 
 
 def slr(
