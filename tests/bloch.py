@@ -3,8 +3,8 @@
 Steps point isochromats through the block sequence on a fine time grid, in time
 order: relaxation for half a step, the exact rotation about the effective field
 of RF, gradient and off-resonance, relaxation for the other half. No phase
-graph, no events, no pulse centers. Only the waveform evaluation (RF samples,
-gradient moments, ADC times) comes from `mr1.pdg.lowering`.
+graph, no events, no pulse centers. Isochromats may move with a constant velocity.
+Only the waveform evaluation (RF samples, gradient moments, ADC times) comes from `mr1.pdg.lowering`.
 
 Several pools per isochromat follow the Bloch-McConnell equations: each pool has
 its chemical shift and relaxation times, and all components of the magnetization
@@ -44,6 +44,7 @@ def simulate(
     t1: float,
     t2: float,
     step: float = 1e-6,
+    velocity: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Get the transverse magnetization ``Mx + i My`` of each isochromat at every ADC sample, `(samples, voxels)`.
 
@@ -61,8 +62,10 @@ def simulate(
         Relaxation times [s].
     step
         Time step [s].
+    velocity
+        Velocity [m/s] `(voxels, 3)`; ``pos`` is then the position at the center of the first pulse.
     """
-    return simulate_pools(seq, pos, b0, b1, [0.0], [t1], [t2], step=step)[:, 0]
+    return simulate_pools(seq, pos, b0, b1, [0.0], [t1], [t2], step=step, velocity=velocity)[:, 0]
 
 
 def simulate_pools(
@@ -78,6 +81,7 @@ def simulate_pools(
     equilibrium: list[float] | None = None,
     transverse_exchange: bool = True,
     step: float = 1e-6,
+    velocity: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Get ``Mx + i My`` of each pool of each isochromat at every ADC sample, `(samples, pools, voxels)`.
 
@@ -104,6 +108,8 @@ def simulate_pools(
         pool it leaves, the slow-exchange limit.
     step
         Time step [s].
+    velocity
+        Velocity [m/s] `(voxels, 3)`; ``pos`` is then the position at the center of the first pulse.
     """
     timing = lowering.Timing(seq)
     start = timing.start
@@ -113,7 +119,7 @@ def simulate_pools(
     moment = timing.moments(edges).diff(dim=0)
 
     rf = torch.zeros(steps, dtype=torch.complex128)
-    *_, pulse_shapes = lowering.pulses(timing, seq.larmor_frequency, None)
+    centers, *_, pulse_shapes = lowering.pulses(timing, seq.larmor_frequency, None)
     rotation, counts = pulse_shapes.rotation, pulse_shapes.counts
     cell = 0
     for block, pulse, count in zip(timing.rf_blocks, timing.rfs, counts, strict=True):
@@ -147,6 +153,8 @@ def simulate_pools(
     m[..., 2] = ones if initial is None else torch.tensor(initial, dtype=torch.float64)
     out = torch.zeros(len(adc_time), pools, len(pos), dtype=torch.complex128)
     pos, b1 = pos.double(), b1.to(torch.complex128)
+    velocity = torch.zeros_like(pos) if velocity is None else velocity.double()
+    first_center = float(centers[0])
     off_resonance = b0.double()[:, None] + torch.tensor(shift, dtype=torch.float64)
     for i in range(steps + 1):
         if i in sample_at:
@@ -156,7 +164,8 @@ def simulate_pools(
             break
         field = (rf[i] * b1)[:, None].expand(-1, pools)
         # Precession exp(-2πi f t) of Mx + i My is a right-handed rotation by -2π f t about z.
-        z = -2 * math.pi * ((moment[i] @ pos.T)[:, None] + off_resonance * step)
+        here = pos + velocity * (float(edges[i]) + step / 2 - first_center)  # at the middle of the step
+        z = -2 * math.pi * ((moment[i] @ here.T)[:, None] + off_resonance * step)
         m = relax(m)
         m = _rotate(m, torch.stack((field.real, field.imag, z), -1))
         m = relax(m)

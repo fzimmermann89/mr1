@@ -18,7 +18,7 @@ import numpy as np
 import torch
 
 from mr1.pdg._core import build_graph
-from mr1.pdg.data import Voxels
+from mr1.pdg.data import VoxelMotion, Voxels
 from mr1.pdg.lowering import EventSequence
 from mr1.pdg.pulses import PulseModel, pool_pulses
 
@@ -259,6 +259,7 @@ def build_plan(
     voxels: Voxels | None = None,
     pruning: Pruning = Pruning(),
     pulses: PulseModel = 'shaped',
+    voxel_motion: VoxelMotion | None = None,
 ) -> ExecutionPlan:
     """Choose the states to simulate with a prepass on representative tissues.
 
@@ -277,6 +278,9 @@ def build_plan(
         Which states to keep.
     pulses
         The pulse model of the simulation: with ``'instantaneous'``, every pool sees the nominal flip angles.
+    voxel_motion
+        Positions of moving voxels over time, as for `mr1.pdg.execute`: the flip angles each pool sees are those
+        where its voxels are during the pulses.
 
     Returns
     -------
@@ -290,7 +294,7 @@ def build_plan(
     phase = seq.phase.detach().double()[None]
     if voxels is not None and pulses == 'shaped':
         with torch.no_grad():
-            pools = pool_pulses(seq, voxels)
+            pools = pool_pulses(seq, voxels, voxel_motion)
         if pools is not None:
             angle, phase = (x.double().to(angle.device) for x in pools)
     phase = phase + math.pi * (angle < 0)

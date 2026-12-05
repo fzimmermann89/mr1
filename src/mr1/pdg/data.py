@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
@@ -14,6 +15,14 @@ SINC_EDGE_STEEPNESS = 100.0
 
 
 VoxelShape = Literal['sinc', 'box', 'point']
+
+VoxelMotion = Callable[[torch.Tensor], torch.Tensor]
+"""Positions [m] `(times, voxels, 3)` of the voxels at times [s] `(times,)` from the center of the first pulse.
+
+Shaped pulses also ask for the start of the first pulse: a negative time."""
+
+ReceiveField = Callable[[torch.Tensor], torch.Tensor]
+"""Receive sensitivity of every coil at positions [m] `(..., 3)`, complex `(coils, ...)`."""
 
 
 @dataclass(frozen=True, eq=False)

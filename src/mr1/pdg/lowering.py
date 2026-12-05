@@ -52,6 +52,10 @@ class PulseShapes:
     halves: torch.Tensor
     """Gradient moment and duration from pulse start to center and center to end, `(repetitions, 2, 4)`.
     The events already contain them, so the pulse rotation is taken relative to them."""
+    first_halves: torch.Tensor | None = None
+    """First moment of the gradient of each half about its middle, ``∫ (t - middle) G(t) dt`` [cycles s/m],
+    `(repetitions, 2, 3)`: what spins moving with constant velocity pick up besides the moment at the middle.
+    None: zero."""
 
     def __post_init__(self) -> None:
         """Check shapes."""
@@ -64,6 +68,8 @@ class PulseShapes:
             raise ValueError('steps needs shape (cells, 4)')
         if self.halves.shape != (reps, 2, 4):
             raise ValueError('halves needs shape (repetitions, 2, 4)')
+        if self.first_halves is not None and self.first_halves.shape != (reps, 2, 3):
+            raise ValueError('first_halves needs shape (repetitions, 2, 3)')
 
     def to(self, device: torch.device | str | None = None) -> Self:
         """Move all tensors to ``device``."""
@@ -72,6 +78,7 @@ class PulseShapes:
             rotation=self.rotation.to(device),
             steps=self.steps.to(device),
             halves=self.halves.to(device),
+            first_halves=None if self.first_halves is None else self.first_halves.to(device),
         )
 
 
@@ -114,6 +121,13 @@ class EventSequence:
     the dwell time [µs]. Sample ``n`` of an acquisition is taken ``(n + 0.5)`` dwell times after its start."""
     pulses: PulseShapes | None = None
     """Finite-duration RF pulse shapes for ``pulses='shaped'``. None: instantaneous only."""
+    first_moment: torch.Tensor | None = None
+    """First moment of the gradient of each event about its middle, ``∫ (t - middle) G(t) dt`` [cycles s/m],
+    `(events, 3)`: the phase of spins moving with constant velocity through the event. None: zero, the gradient of
+    every event is symmetric about its middle."""
+    time_zero: torch.Tensor | None = None
+    """Time of the center of the first pulse after the start of the first event [s], a scalar; not zero when
+    ``max_segment`` splits the first pulse. The times of moving voxels count from it. None: zero."""
 
     def __post_init__(self) -> None:
         """Check shapes."""
@@ -126,6 +140,10 @@ class EventSequence:
             raise ValueError('event_time, adc and adc_phase need shape (events,)')
         if self.gradm.shape != (events, 3):
             raise ValueError('gradm needs shape (events, 3)')
+        if self.first_moment is not None and self.first_moment.shape != (events, 3):
+            raise ValueError('first_moment needs shape (events, 3)')
+        if self.time_zero is not None and self.time_zero.shape != ():
+            raise ValueError('time_zero needs to be a scalar')
         if self.roles and len(self.roles) != reps:
             raise ValueError('roles needs one entry per repetition')
         if self.acquisitions and self.adc.device.type == 'cpu' and sum(self.acquisitions) != int(self.adc.sum()):
@@ -289,6 +307,7 @@ def pulses(
     edge, center = torch.cat(edges), torch.stack(centers)
     query = torch.cat((edge, center))
     moment, at_center = timing.moments(query).split((len(edge), len(center)))
+    first_moment, first_at_center = timing.moments(query, first=True).split((len(edge), len(center)))
     first = torch.tensor(np.cumsum([0, *[c + 1 for c in counts[:-1]]]), device=device)
     last = first + torch.tensor(counts, device=device)
     # Consecutive edges bound a cell, except from the last edge of a pulse to the first of the next.
@@ -302,12 +321,20 @@ def pulses(
         ),
         dim=1,
     )
+    # First moments of the halves about their middles.
+    first_halves = torch.stack(
+        (
+            first_at_center - first_moment[first] - ((edge[first] + center) / 2)[:, None] * halves[:, 0, :3],
+            first_moment[last] - first_at_center - ((center + edge[last]) / 2)[:, None] * halves[:, 1, :3],
+        ),
+        dim=1,
+    )
     return (
         center,
         torch.stack(angles),
         torch.stack(phases),
         tuple(roles),
-        PulseShapes(torch.cat(rotations), steps, tuple(counts), halves),
+        PulseShapes(torch.cat(rotations), steps, tuple(counts), halves, first_halves),
     )
 
 
@@ -334,6 +361,29 @@ def adc_samples(timing: Timing, larmor: float | None = None) -> tuple[torch.Tens
     time = timing.start[timing.adc_index[which]] + delay + since_start
     # Conjugate of Pulseq's demodulation; with π/2, a pulse about x gives a real, positive signal.
     return time, math.pi / 2 + phase_offset + 2 * math.pi * frequency * since_start, counts
+
+
+def event_boundaries(seq: EventSequence) -> torch.Tensor:
+    """Get the start of every event and the end of the last [s] from the center of the first pulse, `(events + 1,)`.
+
+    Before the first pulse center, at the start of a shaped first pulse, times are negative.
+    """
+    duration = seq.event_time.double()
+    boundaries = torch.cat((duration.new_zeros(1), duration.cumsum(0)))
+    return boundaries if seq.time_zero is None else boundaries - seq.time_zero.double()
+
+
+def pulse_times(seq: EventSequence) -> torch.Tensor:
+    """Get the start, center and end of every pulse [s] from the center of the first pulse, `(repetitions, 3)`.
+
+    Without pulse shapes, the pulses are instantaneous: all three are the center.
+    """
+    counts = torch.tensor(seq.event_counts, device=seq.device)
+    center = event_boundaries(seq)[counts.cumsum(0) - counts]
+    if seq.pulses is None:
+        return center[:, None].expand(-1, 3)
+    halves = seq.pulses.halves[:, :, 3].double()
+    return torch.stack((center - halves[:, 0], center, center + halves[:, 1]), dim=1)
 
 
 def lower(seq: Sequence, max_segment: float | None = None) -> EventSequence:
@@ -393,7 +443,11 @@ def lower(seq: Sequence, max_segment: float | None = None) -> EventSequence:
     ends_adc = kind[1:] == 0
     event_counts = tuple(int(c) for c in np.bincount(np.cumsum(kind[:-1] == 1) - 1, minlength=len(center)))
     gradm = timing.moments(times).diff(dim=0)
+    middle = (times[1:] + times[:-1]) / 2
+    first_moment = timing.moments(times, first=True).diff(dim=0) - middle[:, None] * gradm
     ends_adc_t = torch.as_tensor(ends_adc, device=device)
+    first_rf = timing.rfs[0]
+    time_zero = timing.start[timing.rf_blocks[0]] + first_rf.delay.to(device) + first_rf.center.to(device) - times[0]
     event_phase = times.new_zeros(len(kind) - 1)
     event_phase[ends_adc_t] = adc_phase[torch.as_tensor(order[1:][ends_adc], device=device)]
 
@@ -420,4 +474,6 @@ def lower(seq: Sequence, max_segment: float | None = None) -> EventSequence:
         labels=labels,
         acq_info=acq_info,
         pulses=pulse_shapes,
+        first_moment=first_moment,
+        time_zero=time_zero,
     )

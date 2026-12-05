@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import math
 from collections.abc import Callable, Mapping
 from collections.abc import Sequence as SequenceType
@@ -14,11 +15,12 @@ from mr2.data.acq_filters import is_image_acquisition
 from mr2.operators.SignalModel import SignalModel
 from typing_extensions import Self
 
+from mr1.model.flow import ThroughPlaneFlow, flow_voxels
 from mr1.model.phantom import MAP_NAMES, SimPhantom, make_voxels, maps_shape
 from mr1.pdg.data import Voxels, VoxelShape
-from mr1.pdg.execute import PulseModel, execute
+from mr1.pdg.execute import PulseModel, ReceiveField, VoxelMotion, execute
 from mr1.pdg.graph import ExecutionPlan, Pruning, Tissue, build_plan
-from mr1.pdg.lowering import EventSequence, lower
+from mr1.pdg.lowering import EventSequence, event_boundaries, lower
 from mr1.seq.layout import AcquisitionFilter, ReadoutLayout, encoding_matrix
 from mr1.seq.sequence import Sequence
 
@@ -142,6 +144,7 @@ class PDGSignalModel(
         rebuild: Rebuild = 'layout',
         m0_threshold: float | None = 1e-6,
         slice_samples: int = 1,
+        flow: ThroughPlaneFlow | None = None,
     ) -> None:
         """Initialize the model.
 
@@ -178,6 +181,10 @@ class PDGSignalModel(
             Several resolve the profile of slice-selective pulses within a thick voxel: a 2D map is then a
             slab of thickness ``fov.z``, which should extend beyond the slice (two to three slice
             thicknesses) with about 10 positions per slice thickness.
+        flow
+            Spins that flow along z through the slices, see `mr1.model.flow`: every voxel is then ``slice_samples``
+            spin packets that move with the flow, carry the history of the pulses they pass through and are
+            received where they are. Fresh spins flow in from beyond the field of view.
         """
         super().__init__()
         if rebuild not in ('layout', 'always', 'never'):
@@ -195,6 +202,7 @@ class PDGSignalModel(
         self.rebuild: Rebuild = rebuild
         self.m0_threshold = m0_threshold
         self.slice_samples = slice_samples
+        self.flow = flow
         self.plan: ExecutionPlan | None = None
         """The execution plan, or None before the first call."""
         self._plan_key: tuple[Any, ...] | None = None
@@ -203,6 +211,8 @@ class PDGSignalModel(
         super()._apply(fn, recurse=recurse)
         if isinstance(self.csm, torch.Tensor) and 'csm' not in self._buffers and 'csm' not in self._parameters:
             self.csm = fn(self.csm)
+        if self.flow is not None and isinstance(self.flow.velocity, torch.Tensor):
+            self.flow = dataclasses.replace(self.flow, velocity=fn(self.flow.velocity))
         if self.plan is not None:
             device = fn(torch.empty(0, device=self.plan.device)).device
             self.plan = self.plan.to(device)
@@ -246,7 +256,15 @@ class PDGSignalModel(
         """Get what the plan depends on besides the parameters: the event layout, the voxel grid and the settings."""
         adc = events.adc.cpu().numpy().tobytes()
         grid = tuple(maps_shape(maps)[-3:])
-        settings = (self.pruning, self.pulses, self.voxel_shape, self.fov.zyx, self.slice_samples)
+        # The packets of a flow depend on the velocity, but a new velocity (e.g. in an optimization) keeps the plan.
+        settings = (
+            self.pruning,
+            self.pulses,
+            self.voxel_shape,
+            self.fov.zyx,
+            self.slice_samples,
+            self.flow is not None,
+        )
         return (events.event_counts, device, adc, grid, *settings)
 
     def _build_plan(
@@ -255,9 +273,9 @@ class PDGSignalModel(
         if not events.acquisitions:
             raise ValueError('The sequence has no ADC samples after its first RF pulse')
         with torch.no_grad():
-            voxels = make_voxels(maps, self.fov, None, self.voxel_shape, self.m0_threshold, self.slice_samples)
+            voxels, motion, _ = self._voxels(maps, events, None)
         tissues = tissues_from_voxels(voxels) if tissues is None else tissues
-        self.plan = build_plan(events, tissues, voxels, self.pruning, self.pulses)
+        self.plan = build_plan(events, tissues, voxels, self.pruning, self.pulses, motion)
         self._plan_key = self._plan_rebuild_key(events, maps, self.plan.device)
         return self.plan
 
@@ -405,8 +423,22 @@ class PDGSignalModel(
         layout = ReadoutLayout(
             events.acquisitions, events.labels, encoding_fov, acquisition_filter_criterion, events.acq_info
         )
-        voxels = make_voxels(maps, self.fov, self.csm, self.voxel_shape, self.m0_threshold, self.slice_samples)
-        return layout.reshape(execute(plan, events, voxels, pulses=self.pulses)), events, layout
+        voxels, motion, receive = self._voxels(maps, events, self.csm)
+        signal = execute(plan, events, voxels, voxel_motion=motion, pulses=self.pulses, receive=receive)
+        return layout.reshape(signal), events, layout
+
+    def _voxels(
+        self, maps: Maps, events: EventSequence, csm: torch.Tensor | None
+    ) -> tuple[Voxels, VoxelMotion | None, ReceiveField | None]:
+        """Get the voxels to simulate, and with flow, their motion and receive field."""
+        if self.flow is None:
+            voxels = make_voxels(maps, self.fov, csm, self.voxel_shape, self.m0_threshold, self.slice_samples)
+            return voxels, None, None
+        duration = float(event_boundaries(events)[-1].detach())  # from the center of the first pulse
+        packets = flow_voxels(
+            maps, self.fov, self.flow, duration, csm, self.voxel_shape, self.m0_threshold, self.slice_samples
+        )
+        return packets.voxels, packets.motion, packets.receive
 
 
 def simulate(
