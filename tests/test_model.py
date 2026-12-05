@@ -184,15 +184,23 @@ def reference_readout(
     if motion is not None:
         cycles = cycles + motion[plan.pair_sample]
     weight = scale[:, None] * torch.polar(torch.exp(-(decay @ voxel_decay)), -2 * torch.pi * cycles)
-    rows = (measured[plan.pair_row] * weight) @ coil
-    return rows.new_zeros((len(plan.adc_event), coil.shape[1])).index_add(0, plan.pair_sample, rows)
+    if coil.ndim == 3:  # at every ADC sample
+        rows = torch.einsum('pv,pvc->pc', measured[plan.pair_row] * weight, coil[plan.pair_sample])
+    else:
+        rows = (measured[plan.pair_row] * weight) @ coil
+    return rows.new_zeros((len(plan.adc_event), coil.shape[-1])).index_add(0, plan.pair_sample, rows)
 
 
 @pytest.mark.parametrize('device', DEVICES)
 @pytest.mark.parametrize('coils', [1, 12])
-@pytest.mark.parametrize('moving', [False, True])
-def test_readout_matches_reference(device: str, coils: int, moving: bool, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Signal and all gradients of the tiled readout against plain complex autograd."""
+@pytest.mark.parametrize(('moving', 'receive'), [(False, False), (True, False), (True, True)])
+def test_readout_matches_reference(
+    device: str, coils: int, moving: bool, receive: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Signal and all gradients of the tiled readout against plain complex autograd.
+
+    With ``receive``, the receive sensitivity of moving voxels at every ADC sample.
+    """
     monkeypatch.setattr(readout, 'BLOCK_ELEMENTS', 5000)  # several blocks
     voxel_count = 23
     events = lower(bssfp(N)).to(device)
@@ -206,7 +214,7 @@ def test_readout_matches_reference(device: str, coils: int, moving: bool, monkey
         rng.float32_tensor((pairs,)),
         rng.float32_tensor((5, voxel_count)),
         rng.float32_tensor((3, voxel_count)),
-        rng.complex64_tensor((voxel_count, coils)),
+        rng.complex64_tensor((samples, voxel_count, coils) if receive else (voxel_count, coils)),
         *([rng.float32_tensor((samples, voxel_count))] if moving else []),
     ]
     measured, phase, decay, scale, voxel_phase, voxel_decay, coil, *rest = (

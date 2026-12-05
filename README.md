@@ -123,6 +123,28 @@ model = mr1.PDGSignalModel(seq, fov=SpatialDimension(3 * thickness, fov, fov), s
 (`header.acq_info.acquisition_time_stamp`, from the start of the sequence [s]) and its dwell time
 (`header.acq_info.sample_time_us`).
 
+## Through-plane flow
+
+With `flow`, the spins of every voxel move along z: each voxel becomes `slice_samples` spin packets that are rotated
+by every pulse where they are when it plays, pick up the phase of the gradients along their path, and are received
+with the coil sensitivity where they are at every ADC sample. Spins flowing into the slice bring their relaxed
+magnetization, spins that leave it carry their saturation downstream:
+
+```python
+model = mr1.PDGSignalModel(
+    seq,
+    fov=SpatialDimension(3 * thickness, fov, fov),  # the slab the maps cover, beyond the slice
+    slice_samples=24,  # spin packets per voxel, thinner than the slice and than the distance they flow in a TR
+    flow=mr1.ThroughPlaneFlow(velocity),  # [m/s] along z, a scalar or a map (y, x)
+)
+```
+
+The spins of the maps and those that flow into them during the sequence are simulated from its start (with the
+properties of the voxels at the upstream edge); none are reset or recycled. See `mr1.model.flow` for the conventions
+and [examples/through_plane_flow.py](examples/through_plane_flow.py) for a saturated band that flows downstream and
+for inflow enhancement. At the level of `mr1.pdg.execute`, `voxel_motion` gives any motion and `receive` a receive
+field of the positions.
+
 ## Pools: chemical shift, exchange and hyperpolarization
 
 The tissue components of a voxel can be pools, e.g. the metabolites of a hyperpolarized 13C experiment. Each pool

@@ -6,7 +6,7 @@ into the event sequence the engine simulates.
 """
 
 from mr1.pdg.data import Voxels
-from mr1.pdg.execute import VoxelMotion, execute
+from mr1.pdg.execute import ReceiveField, VoxelMotion, execute
 from mr1.pdg.graph import ExecutionPlan, Pruning, Tissue, build_plan
 from mr1.pdg.lowering import EventSequence, PulseShapes, lower
 from mr1.pdg.pulses import PulseModel
@@ -17,6 +17,7 @@ __all__ = [
     'Pruning',
     'PulseModel',
     'PulseShapes',
+    'ReceiveField',
     'Tissue',
     'VoxelMotion',
     'Voxels',
