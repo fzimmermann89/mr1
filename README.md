@@ -156,6 +156,33 @@ spectrally selective pulses act as they are played. Transverse magnetization doe
 pool loses it at the rate to pools of another chemical shift (slow exchange). Relaxation and exchange during the
 pulses are neglected unless the pulses are split (`max_pulse_segment`).
 
+## Convergence
+
+Pruning, `slice_samples` and `max_pulse_segment` trade accuracy for speed, and how much depends on the sequence.
+`mr1.model.check_convergence` simulates ladders of these settings, from loose to tight, and compares the complex signal of
+every ADC with the tightest setting and, if given, with an independent reference (e.g. another simulator), for all
+components together and for each one (e.g. each metabolite):
+
+```python
+report = mr1.model.check_convergence(
+    seq,
+    maps,  # the arguments of PDGSignalModel by name, e.g. m0, t1, t2, initial, chemical_shift
+    ladders={'pruning': [Pruning(), Pruning(1e-3, 1e-3, 300, 1e-5), Pruning(1e-4, 1e-4, 600, 1e-7)],
+             'slice_samples': [1, 3]},
+    components={'pyruvate': 0, 'lactate': 1},
+    reference=other_simulator_signal,  # ADC samples in time order, or a dict by component
+    voxel_shape='point',
+)
+print(report)
+```
+
+Errors are relative to the strongest ADC of each component, so a suppressed metabolite or a nulled echo neither
+inflates nor hides them, and the phase of ADCs below `phase_floor` of the strongest is not reported. The error of
+the tightest setting from the reference is what no setting of the ladders reduces: a looser setting whose
+difference from the tightest is below it is `'within reference error'`; one whose difference from the reference is
+less than half that of the tightest setting is `'closer to reference'` (the reference makes the same approximation,
+or the tightest setting is wrong); a ladder whose last step exceeds `tolerance` marks the tightest setting as unconverged.
+
 ## Conventions
 
 RF and ADC events mean what Pulseq defines: a pulse is `signal · exp(i (phase offset + 2π f t))` with `t` from the
