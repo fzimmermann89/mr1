@@ -40,6 +40,11 @@ def unwrapped(x: torch.Tensor) -> torch.Tensor:
     return x
 
 
+def is_wrapped(tensor: torch.Tensor) -> bool:
+    """Check whether ``tensor`` is wrapped by a `torch.func` transform (e.g. ``vmap``, ``jvp``, ``grad``)."""
+    return bool(functorch.is_functorch_wrapped_tensor(tensor))
+
+
 def jvp(
     function: Callable[..., tuple[torch.Tensor, ...]], primals: Sequence[torch.Tensor | None]
 ) -> tuple[torch.Tensor, ...]:
