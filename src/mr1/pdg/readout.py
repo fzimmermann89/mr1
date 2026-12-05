@@ -288,7 +288,7 @@ def signal(
     motion
         Phase of moving voxels at every ADC sample [cycles], `(samples, voxels)`, or None.
     """
-    chunks = []
+    chunks = [coil_re.new_zeros((2, len(plan.adc_event), 0))]
     for coils in range(0, coil_re.shape[1], COIL_CHUNK):
         chunk = slice(coils, coils + COIL_CHUNK)
         # Summed without writing in place, for forward-mode autograd and `torch.vmap`.

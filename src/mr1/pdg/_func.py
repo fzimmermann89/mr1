@@ -6,16 +6,38 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
+from torch._C import _functorch as functorch  # there is no public way to look at the wrappers
 from torch.autograd import forward_ad
 
 
 def differentiated(*tensors: torch.Tensor) -> bool:
-    """Check whether autograd differentiates with respect to any of the tensors.
+    """Check whether autograd may differentiate with respect to any of the tensors.
 
     In reverse mode they require gradients; in forward mode (`torch.func.jvp`,
-    `torch.autograd.forward_ad`) they carry a tangent instead.
+    `torch.autograd.forward_ad`) they carry a tangent instead. Nested `torch.func` transforms wrap a
+    tensor once per transform, and each wrapper shows only what its own transform differentiates.
+    The tangent of an outer forward-mode transform shows on no wrapper: inside nested forward mode,
+    every wrapped tensor counts. Tensors batched by `torch.vmap` count as well.
     """
-    return any(x.requires_grad or forward_ad.unpack_dual(x).tangent is not None for x in tensors)
+    stack = functorch.get_interpreter_stack() or ()
+    nested_forward = any(transform.key() == functorch.TransformType.Jvp for transform in stack[:-1])
+    for x in tensors:
+        while True:
+            if x.requires_grad or forward_ad.unpack_dual(x).tangent is not None or functorch.is_batchedtensor(x):
+                return True
+            if not functorch.is_functorch_wrapped_tensor(x):
+                break
+            if nested_forward:
+                return True
+            x = functorch.get_unwrapped(x)
+    return False
+
+
+def unwrapped(x: torch.Tensor) -> torch.Tensor:
+    """Get a constant created inside `torch.func` transforms without their wrappers, to use it in any transform."""
+    while functorch.is_functorch_wrapped_tensor(x):
+        x = functorch.get_unwrapped(x)
+    return x
 
 
 def jvp(

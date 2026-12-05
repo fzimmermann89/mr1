@@ -113,8 +113,7 @@ Besides `backward`, the simulation works with `torch.func` and forward-mode auto
 adjoint once per output; `jvp` and `jacfwd` differentiate the forward pass itself, the better choice for many
 samples and few parameters, e.g. for a Cramér-Rao bound. Forward mode nests and can be differentiated in
 reverse (`grad` of `jacfwd`, a Hessian as `jacrev(jacfwd(f))`). The adjoint cannot be differentiated again:
-`torch.func.hessian` and a double `backward` raise. Build the plan before applying a transform
-(`model.build_plan(...)` or a first call): a plan built inside one transform cannot be used by another.
+`torch.func.hessian` and a double `backward` raise.
 The trajectory of `model.kdata(...)` stays attached to the sequence; mr2 does not yet differentiate with
 respect to it, so pass `DirectReconstruction` a density compensation of the detached trajectory,
 `DcfData.from_traj_voronoi(kdata.traj.detach())`.

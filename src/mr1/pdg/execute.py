@@ -221,7 +221,7 @@ def execute(
 ) -> torch.Tensor:
     """Simulate a sequence on voxels with the states of an execution plan.
 
-    Differentiable (first order) with respect to all floating-point tensors of the sequence and the
+    Differentiable with respect to all floating-point tensors of the sequence and the
     voxels, ``initial_mag`` and the positions returned by ``voxel_motion``.
 
     Parameters

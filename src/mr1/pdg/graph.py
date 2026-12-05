@@ -18,6 +18,7 @@ import numpy as np
 import torch
 
 from mr1.pdg._core import build_graph
+from mr1.pdg._func import unwrapped
 from mr1.pdg.data import Voxels
 from mr1.pdg.lowering import EventSequence
 from mr1.pdg.pulses import PulseModel, pool_pulses
@@ -180,8 +181,9 @@ class ExecutionPlan:
         """CUDA graphs of the loop for the number of voxels of the last execution, see `mr1.pdg.loop.CudaLoop`."""
 
         def tensor(values: np.ndarray, dtype: torch.dtype = torch.int64) -> torch.Tensor:
-            with torch.inference_mode(False):  # a plan built in inference mode must work with autograd later
-                return torch.as_tensor(values).to(device=device, dtype=dtype)
+            # A plan built in inference mode or inside a `torch.func` transform must work anywhere later.
+            with torch.inference_mode(False):
+                return unwrapped(torch.as_tensor(values).to(device=device, dtype=dtype))
 
         # States: layer r + 1 holds the states after pulse r.
         repetitions = len(event_counts)

@@ -16,31 +16,35 @@ from tests.sequences import flash
 PARAMETERS = ['t1', 't2', 'rf_shape', 'rf_phase', 'gradient', 'delay']
 
 
-def signal_loss(parameter: str) -> Callable[[torch.Tensor], torch.Tensor]:
-    """Get a real loss of the complex signal of a FLASH sequence as a function of a step of ``parameter``."""
+def signal_loss(*parameters: str) -> Callable[..., torch.Tensor]:
+    """Get a real loss of the complex signal of a FLASH sequence as a function of a step of each of ``parameters``.
+
+    The pulses have the same shape, but ``'rf_shape'`` and ``'rf_phase'`` change only the first.
+    """
     seq = flash(4)
     model = PDGSignalModel(seq, voxel_shape='point', pruning=Pruning.none(), rebuild='never')
     rf = seq[0].rf
     waveform, phase = rf.signal, rf.phase_offset
     amplitude, delay = seq[2].gx.amplitude, seq[2].adc.delay
 
-    def loss(step: torch.Tensor) -> torch.Tensor:
-        if parameter == 'rf_shape':
-            rf.signal = waveform * (1 + step * torch.linspace(0.2, 1, rf.signal.numel()))
-        elif parameter == 'rf_phase':
-            rf.phase_offset = phase + step
-        elif parameter == 'gradient':
-            seq[2].gx.amplitude = amplitude * (1 + step)
-        elif parameter == 'delay':
-            seq[2].adc.delay = delay + 1e-5 * step
+    def loss(*steps: torch.Tensor) -> torch.Tensor:
+        step = dict(zip(parameters, steps, strict=True))
+        if 'rf_shape' in step:
+            rf.signal = waveform * (1 + step['rf_shape'] * torch.linspace(0.2, 1, rf.signal.numel()))
+        if 'rf_phase' in step:
+            rf.phase_offset = phase + step['rf_phase']
+        if 'gradient' in step:
+            seq[2].gx.amplitude = amplitude * (1 + step['gradient'])
+        if 'delay' in step:
+            seq[2].adc.delay = delay + 1e-5 * step['delay']
         m0 = torch.zeros(1, 4, 4)
         m0[0, 1, 3], m0[0, 3, 0] = 1, 0.3
-        t2 = 0.04 * (1 + step) if parameter == 't2' else torch.tensor(0.04)
-        t1 = 0.1 * (1 + step) if parameter == 't1' else torch.tensor(0.8)
+        t2 = 0.04 * (1 + step['t2']) if 't2' in step else torch.tensor(0.04)
+        t1 = 0.1 * (1 + step['t1']) if 't1' in step else torch.tensor(0.8)
         signal = model(m0, t1, t2, b0=torch.tensor(37.0))[0].flatten()
         return (signal.real * torch.linspace(-1, 1, len(signal)) + 0.4 * signal.imag).sum()
 
-    loss(torch.tensor(0.0))  # builds the plan outside of any transform
+    loss(*(torch.tensor(0.0) for _ in parameters))  # all steps use the plan of the unchanged sequence
     return loss
 
 
@@ -91,6 +95,26 @@ def test_complex_signal_second_derivative(parameter: str, derivative: Callable) 
     torch.testing.assert_close(derivative(loss, zero), difference, atol=2e-5, rtol=0.01, check_dtype=False)
 
 
+MIXED_DERIVATIVES: dict[str, Callable[[Callable[..., torch.Tensor], torch.Tensor, torch.Tensor], torch.Tensor]] = {
+    'reverse over forward': lambda loss, a, b: torch.func.grad(lambda a: torch.func.jacfwd(lambda b: loss(a, b))(b))(a),
+    'forward over forward': lambda loss, a, b: torch.func.jacfwd(lambda a: torch.func.jacfwd(lambda b: loss(a, b))(b))(
+        a
+    ),
+}
+
+
+@pytest.mark.parametrize('derivative', MIXED_DERIVATIVES.values(), ids=MIXED_DERIVATIVES.keys())
+@pytest.mark.parametrize('outer', ['rf_shape', 'rf_phase', 'gradient', 'delay'])
+def test_complex_signal_mixed_derivative(outer: str, derivative: Callable) -> None:
+    """The outer transform differentiates the sequence, the inner one a relaxation time."""
+    loss = signal_loss(outer, 't2')
+    h = torch.tensor(0.0005 if outer == 'gradient' else 0.01, dtype=torch.float64)
+    zero = torch.tensor(0.0, dtype=torch.float64)
+    inner = lambda a: torch.func.jacfwd(lambda b: loss(a, b))(zero)
+    difference = (inner(h) - inner(-h)) / (2 * h)
+    torch.testing.assert_close(derivative(loss, zero, zero), difference, atol=2e-5, rtol=0.01, check_dtype=False)
+
+
 @pytest.mark.parametrize(
     'derivative',
     [
@@ -127,7 +151,12 @@ def test_jacobians_of_the_signal_agree(device: str) -> None:
         torch.testing.assert_close(other / scale, reverse / scale, rtol=0, atol=1e-3)
 
 
-def test_plan_built_inside_a_transform_is_reused_outside() -> None:
+@pytest.mark.parametrize(
+    'transform',
+    [torch.func.grad, torch.func.jacfwd, lambda signal: torch.func.jacfwd(torch.func.jacfwd(signal))],
+    ids=['grad', 'jacfwd', 'jacfwd of jacfwd'],
+)
+def test_plan_built_inside_a_transform_is_reused_outside(transform: Callable) -> None:
     model = PDGSignalModel(flash(4))
     m0 = disk(4)
 
@@ -135,9 +164,9 @@ def test_plan_built_inside_a_transform_is_reused_outside() -> None:
         return model(m0, torch.tensor(0.8), t2)[0].abs().sum()
 
     t2 = torch.tensor(0.08)
-    derivative = torch.func.grad(signal)(t2)
+    transform(signal)(t2)
     plan = model.plan
-    torch.testing.assert_close(backward(signal, t2), derivative)
+    torch.testing.assert_close(backward(signal, t2), torch.func.jacfwd(signal)(t2), rtol=1e-4, atol=0)
     assert model.plan is plan
 
 
