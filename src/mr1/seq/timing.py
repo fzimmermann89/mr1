@@ -98,19 +98,15 @@ class _Waveforms:
     def moment(self, start: torch.Tensor, query: torch.Tensor, weight: torch.Tensor | None = None) -> torch.Tensor:
         """Get the gradient moment accumulated up to ``query`` times; ``weight`` scales the gradients of each block.
 
-        ``weight`` has shape ``(blocks,)`` or ``(blocks, channels)``; the returned tensor has shape
-        ``(queries,)`` or ``(queries, channels)``. Gradients cannot overlap: each block has one per axis,
-        and events end within their block.
+        ``weight`` has shape ``(blocks, channels)``; the returned tensor has shape ``(queries,)`` or
+        ``(queries, channels)``. Gradients cannot overlap: each block has one per axis, and events end within
+        their block.
         """
-        channels = () if weight is None or weight.ndim == 1 else (weight.shape[1],)
+        channels = () if weight is None else (weight.shape[1],)
         if not self.groups:
             return query.new_zeros((*query.shape, *channels))
         if weight is None:
             absolute = [(start[index, None] + times, values) for index, times, values in self.groups]
-        elif weight.ndim == 1:
-            absolute = [
-                (start[index, None] + times, values * weight[index, None]) for index, times, values in self.groups
-            ]
         else:
             absolute = [
                 (start[index, None] + times, values[..., None] * weight[index, None, :])

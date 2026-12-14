@@ -20,7 +20,7 @@ import torch
 from mr2.data import Rotation
 from typing_extensions import Self
 
-from mr1._func import differentiated, is_wrapped
+from mr1._func import differentiated
 
 Scalar = float | torch.Tensor
 """A number or a 0-d tensor."""
@@ -154,7 +154,7 @@ class Event:
         """
         new = copy.copy(self)
         for name, tensor in self.tensors():
-            if not (differentiated(tensor) or is_wrapped(tensor)):
+            if not differentiated(tensor):
                 object.__setattr__(new, name, tensor.clone())
         return new
 
@@ -707,14 +707,11 @@ def rf_integrals(rfs: list[RF]) -> torch.Tensor:
     -------
         Integrals [rad / 2π], `(len(rfs),)`.
     """
-    index: dict[tuple[int, int | None, int | None], int] = {}
+    index: dict[int, int] = {}
     distinct: list[RF] = []
-    keys = []
     for rf in rfs:
-        key = (id(rf.signal), id(rf.time) if rf.explicit else None, None if rf.explicit else id(rf.dwell))
-        keys.append(key)
-        if key not in index:
-            index[key] = len(distinct)
+        if id(rf) not in index:
+            index[id(rf)] = len(distinct)
             distinct.append(rf)
     device = distinct[0].signal.device
     lengths = [len(rf.signal) for rf in distinct]
@@ -729,4 +726,4 @@ def rf_integrals(rfs: list[RF]) -> torch.Tensor:
     explicit = torch.tensor([rf.explicit for rf in distinct], device=device)[segment]
     weights = torch.where(explicit, trapezoid, dwell)
     integrals = signal.new_zeros(len(distinct)).index_add(0, segment, signal * weights)
-    return integrals[torch.tensor([index[key] for key in keys], device=device)]
+    return integrals[torch.tensor([index[id(rf)] for rf in rfs], device=device)]

@@ -10,7 +10,6 @@ import dataclasses
 import math
 from typing import Any, Literal
 
-import numpy as np
 import torch
 
 from mr1._func import Checkpoint
@@ -90,15 +89,14 @@ def pulse_rotations(
     if shapes is None:
         raise ValueError("The sequence has no pulse shapes: use pulses='instantaneous'")
     rotation, steps = shapes.rotation, shapes.steps
-    starts = np.concatenate(([0], np.cumsum(shapes.counts)))
     chunk = max(1, CHUNK_ELEMENTS // max(shapes.counts))
     recompute = torch.is_grad_enabled() and any(
         x.requires_grad for x in (rotation, steps, voxels.b1, voxels.pos, off_resonance)
     )
     a_shapes, b_shapes = [], []
-    for s in range(len(shapes.counts)):
-        cell_rotation = rotation[starts[s] : starts[s + 1]].to(complex_dtype)
-        cell_steps = steps[starts[s] : starts[s + 1]].to(dtype)
+    for cell_rotation, cell_steps in zip(rotation.split(shapes.counts), steps.split(shapes.counts), strict=True):
+        cell_rotation = cell_rotation.to(complex_dtype)
+        cell_steps = cell_steps.to(dtype)
         parts = []
         for lo in range(0, len(voxels), chunk):
             inputs = (cell_rotation, cell_steps, *(x[lo : lo + chunk] for x in (voxels.b1, voxels.pos, off_resonance)))

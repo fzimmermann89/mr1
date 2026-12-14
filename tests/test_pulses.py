@@ -380,6 +380,37 @@ def test_shared_trainable_rf_via_add_block_composes_once_and_matches_fd(monkeypa
         ) / (2 * eps)
     torch.testing.assert_close(grad, fd, rtol=1e-5, atol=1e-7)
 
+    # Deduplication also holds under torch.func.jvp, forward_ad, and nested grad(grad(...));
+    # nested jvp(grad(...)) stays exact (differentiated() is conservative on wrapped clones under outer JVP).
+    shapes_seen: list[int] = []
+
+    def scalar_loss(s: torch.Tensor) -> torch.Tensor:
+        val, count = build_and_run(s)
+        shapes_seen.append(count)
+        return val
+
+    one = torch.tensor(1.0, dtype=torch.float64)
+    calls = 0
+    shapes_seen.clear()
+    _, jvp_grad = torch.func.jvp(scalar_loss, (one,), (one,))
+    assert shapes_seen == [1] and calls == 1
+    torch.testing.assert_close(jvp_grad, fd, rtol=1e-5, atol=1e-7)
+
+    calls = 0
+    shapes_seen.clear()
+    with torch.autograd.forward_ad.dual_level():
+        dual = torch.autograd.forward_ad.make_dual(one, one)
+        fwd_out = scalar_loss(dual)
+        fwd_grad = torch.autograd.forward_ad.unpack_dual(fwd_out).tangent
+    assert shapes_seen == [1] and calls == 1 and fwd_grad is not None
+    torch.testing.assert_close(fwd_grad, fd, rtol=1e-5, atol=1e-7)
+
+    shapes_seen.clear()
+    d2_rev = torch.func.grad(torch.func.grad(scalar_loss))(one)
+    assert shapes_seen == [1]
+    _, d2_fwd_rev = torch.func.jvp(torch.func.grad(scalar_loss), (one,), (one,))
+    torch.testing.assert_close(d2_fwd_rev, d2_rev, rtol=1e-5, atol=1e-7)
+
 
 def test_equal_primals_with_different_jvp_tangents_stay_distinct() -> None:
     """Under forward mode (`jvp`), equal primals with distinct tangents are never merged."""

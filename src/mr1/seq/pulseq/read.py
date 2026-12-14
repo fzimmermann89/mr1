@@ -464,6 +464,19 @@ class _Reader:
         return quaternion_to_rotation(torch.tensor([w, x, y, z], dtype=torch.float64))
 
 
+def _resolve_arbitrary_endpoints(grad: ArbitraryGradient, previous_last: float) -> ArbitraryGradient:
+    """Fill in Pulseq 1.4 `first` and `last` of an arbitrary gradient."""
+    if grad.time is not None:
+        first, last = grad.waveform[0], grad.waveform[-1]
+    else:
+        first = as_float64(previous_last)
+        if len(grad.waveform) < 2:
+            last = grad.waveform[-1]
+        else:  # extrapolated, as pypulseq; MATLAB's alternating recurrence amplifies rounding errors
+            last = (3 * grad.waveform[-1] - grad.waveform[-2]) / 2
+    return dataclasses.replace(grad, first=first, last=last)
+
+
 def _first_and_last(blocks: list[dict[str, Any]], durations: list[float]) -> None:
     """Fill in `first` and `last` of 1.4 arbitrary gradients: walk the blocks per axis, as MATLAB and pypulseq.
 
@@ -483,15 +496,7 @@ def _first_and_last(blocks: list[dict[str, Any]], durations: list[float]) -> Non
             if math.isnan(float(grad.first)):  # a copy: blocks share the gradient of an ID, but not its `first`
                 key = (id(grad), None if grad.time is not None else previous_last)
                 if key not in resolved:
-                    if grad.time is not None:
-                        first, last = grad.waveform[0], grad.waveform[-1]
-                    else:
-                        first = as_float64(previous_last)
-                        if len(grad.waveform) < 2:
-                            last = grad.waveform[-1]
-                        else:  # extrapolated, as pypulseq; MATLAB's alternating recurrence amplifies rounding errors
-                            last = (3 * grad.waveform[-1] - grad.waveform[-2]) / 2
-                    resolved[key] = dataclasses.replace(grad, first=first, last=last)
+                    resolved[key] = _resolve_arbitrary_endpoints(grad, previous_last)
                 grad = block[axis] = resolved[key]
             previous_last = float(grad.last)
             if float(grad.end) + 1e-9 < duration:

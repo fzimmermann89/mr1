@@ -327,3 +327,83 @@ num_samples 2
     text_repeated = text.replace('3 2 0 0 0 2 0 0', '3 2 0 0 0 0 0 0')
     seq_rep = parse(text_repeated)
     assert seq_rep[0].gz is seq_rep[3].gz and seq_rep[0].gz is not seq_rep[1].gz
+
+
+def test_trainable_rf_delay_at_block_boundary_keeps_neighbor_gradient_derivative() -> None:
+    """A trainable RF delay ending on a fixed block boundary keeps the right-sided derivative of the next gradient."""
+    from mr1.seq.timing import Timing
+
+    delay = torch.tensor(0.0, dtype=torch.float64, requires_grad=True)
+    rf = RF(
+        signal=torch.ones(2, dtype=torch.complex128) * 100.0,
+        center=1e-4,
+        dwell=1e-4,
+        delay=delay,
+        use='excitation',
+    )
+    gx = TrapezoidGradient(amplitude=5000.0, rise_time=0.0, flat_time=2e-4, fall_time=0.0, channel='x')
+    seq = Sequence([Block(rf=rf, min_duration=2e-4), Block(gx=gx)])
+    events = lower(seq)
+    assert events.pulses is not None
+    (grad_lowered,) = torch.autograd.grad(events.pulses.steps[:, 2].sum(), delay)
+    timing = Timing(seq)
+    edges = timing.start[0] + delay + torch.arange(3, dtype=torch.float64) * 1e-4
+    (grad_direct,) = torch.autograd.grad(timing.moments(edges).diff(dim=0)[:, 2].sum(), delay)
+    torch.testing.assert_close(grad_lowered, grad_direct)
+    torch.testing.assert_close(grad_lowered, torch.tensor(5000.0, dtype=torch.float64))
+
+
+def test_improper_rotation_stays_distinct_from_proper_rotation() -> None:
+    """Opposite proper/improper rotations produce distinct shapes, while equivalent ±q rotations share one."""
+    from mr2.data import Rotation
+
+    rf = pulse(0.2, 2e-4, use='excitation')
+    gz = TrapezoidGradient(amplitude=1e4, rise_time=1e-5, flat_time=2e-4, fall_time=1e-5, channel='z')
+    eye = Rotation.from_matrix(torch.eye(3, dtype=torch.float64))
+    neg_eye = Rotation.from_matrix(-torch.eye(3, dtype=torch.float64))
+    q_pos = Rotation.from_quat(torch.tensor([0.0, 0.0, 0.0, 1.0], dtype=torch.float64))
+    q_neg = Rotation.from_quat(torch.tensor([0.0, 0.0, 0.0, -1.0], dtype=torch.float64))
+
+    events = lower(Sequence([Block(rf=rf, gz=gz, rotation=eye), Block(rf=rf, gz=gz, rotation=neg_eye)]))
+    assert events.pulses is not None and len(events.pulses.counts) == 2
+    c0 = events.pulses.counts[0]
+    torch.testing.assert_close(events.pulses.steps[:c0, :3], -events.pulses.steps[c0:, :3])
+
+    same = lower(Sequence([Block(rf=rf, gz=gz, rotation=q_pos), Block(rf=rf, gz=gz, rotation=q_neg)]))
+    assert same.pulses is not None and len(same.pulses.counts) == 1
+
+
+def test_explicit_rf_repeated_sample_time_keeps_integral_derivative() -> None:
+    """Zero-width explicit RF intervals keep their timing derivative in the instantaneous flip angle."""
+    t_mid = torch.tensor(1e-3, dtype=torch.float64, requires_grad=True)
+    time = torch.stack(
+        [
+            torch.tensor(0.0, dtype=torch.float64),
+            t_mid,
+            torch.tensor(1e-3, dtype=torch.float64),
+            torch.tensor(2e-3, dtype=torch.float64),
+        ]
+    )
+    signal = torch.tensor([100.0, 300.0, 500.0, 200.0], dtype=torch.complex128)
+    rf = RF(signal=signal, center=1e-3, time=time, dwell=5e-4, use='excitation')
+    events = lower(Sequence([Block(rf=rf)]))
+    (grad_lowered,) = torch.autograd.grad(events.angle[0], t_mid)
+    (grad_flip,) = torch.autograd.grad(rf.flip_angle, t_mid)
+    torch.testing.assert_close(grad_lowered, grad_flip)
+
+
+def test_mixed_split_and_unsplit_pulses_preserve_roles_and_phases() -> None:
+    """Sequences mixing unsplit and split pulses keep exact roles (including last-edge tie) and phases."""
+    short = pulse(0.2, 2e-4, use='excitation').replace(phase_offset=0.4)
+    long = pulse(0.5, 8e-4, use='refocusing').replace(center=8e-4, phase_offset=-0.7)
+    gz = TrapezoidGradient(amplitude=5e3, rise_time=0.0, flat_time=8e-4, fall_time=0.0, channel='z')
+    events = lower(Sequence([Block(rf=short), Block(rf=long, gz=gz)]), max_segment=4e-4)
+    assert events.pulses is not None
+    assert len(events) == 3  # 1 unsplit + 2 split segments
+    assert events.roles == ('excitation', 'none', 'refocusing')
+    single_short = lower(Sequence([Block(rf=short)]), max_segment=4e-4)
+    single_long = lower(Sequence([Block(rf=long, gz=gz)]), max_segment=4e-4)
+    torch.testing.assert_close(events.angle[:1], single_short.angle)
+    torch.testing.assert_close(events.phase[:1], single_short.phase)
+    torch.testing.assert_close(events.angle[1:], single_long.angle)
+    torch.testing.assert_close(events.phase[1:], single_long.phase)
