@@ -550,7 +550,7 @@ def _prepare_pulses(timing: Timing, larmor: float | None, max_segment: float | N
         shape_phase=shape_phase,
         grad_queries=grad_queries,
         grad_query_counts=grad_query_counts,
-        source=tuple(p for p,b in enumerate(rf_base) for _ in range(base_segments[b])),
+        source=tuple(p for p, b in enumerate(rf_base) for _ in range(base_segments[b])),
         shape_grad_sources=stored_grad_sources,
     )
 
@@ -635,7 +635,9 @@ def rf_shims(shims: list[RFShim | None], device: torch.device) -> tuple[torch.Te
         else:
             weights = shim.weights
             if id(weights) not in by_object:
-                by_object[id(weights)] = id(weights) if differentiated(weights) or is_wrapped(weights) else tuple(weights.detach().tolist())
+                by_object[id(weights)] = (
+                    id(weights) if differentiated(weights) or is_wrapped(weights) else tuple(weights.detach().tolist())
+                )
             key = by_object[id(weights)]
         if key not in rows:
             position[key] = len(rows)

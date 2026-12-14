@@ -144,7 +144,6 @@ class PDGSignalModel(
         slice_samples: int = 1,
         exchange_rate: torch.Tensor | float | None = None,
         diffusion_tensor: torch.Tensor | None = None,
-
         transmit: torch.Tensor | None = None,
     ) -> None:
         """Initialize the model.
