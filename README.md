@@ -166,8 +166,10 @@ components together and for each one (e.g. each metabolite):
 report = mr1.model.check_convergence(
     seq,
     maps,  # the arguments of PDGSignalModel by name, e.g. m0, t1, t2, initial, chemical_shift
-    ladders={'pruning': [Pruning(), Pruning(1e-3, 1e-3, 300, 1e-5), Pruning(1e-4, 1e-4, 600, 1e-7)],
-             'slice_samples': [1, 3]},
+    ladders={
+        'pruning': [Pruning(), Pruning(1e-3, 1e-3, 300, 1e-5), Pruning(1e-4, 1e-4, 600, 1e-7)],
+        'slice_samples': [1, 3],
+    },
     components={'pyruvate': 0, 'lactate': 1},
     reference=other_simulator_signal,  # ADC samples in time order, or a dict by component
     voxel_shape='point',
