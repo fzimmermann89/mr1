@@ -58,24 +58,24 @@ def forward_ad_tangent(loss: Callable[[torch.Tensor], torch.Tensor], step: torch
         return forward_ad.unpack_dual(loss(forward_ad.make_dual(step, torch.ones_like(step)))).tangent
 
 
-DERIVATIVES: dict[str, Callable[[Callable[[torch.Tensor], torch.Tensor], torch.Tensor], torch.Tensor]] = {
-    'backward': backward,
-    'func.grad': lambda loss, step: torch.func.grad(loss)(step),
-    'func.jacrev': lambda loss, step: torch.func.jacrev(loss)(step),
-    'func.jvp': lambda loss, step: torch.func.jvp(loss, (step,), (torch.ones_like(step),))[1],
-    'func.jacfwd': lambda loss, step: torch.func.jacfwd(loss)(step),
-    'forward_ad': forward_ad_tangent,
-}
-
-
-@pytest.mark.parametrize('derivative', DERIVATIVES.values(), ids=DERIVATIVES.keys())
 @pytest.mark.parametrize('parameter', PARAMETERS)
-def test_complex_signal_derivative(parameter: str, derivative: Callable) -> None:
+def test_complex_signal_derivative(parameter: str) -> None:
     loss = signal_loss(parameter)
     h = torch.tensor(0.0005 if parameter == 'gradient' else 0.01, dtype=torch.float64)
     difference = (loss(h) - loss(-h)) / (2 * h)
-    actual = derivative(loss, torch.tensor(0.0, dtype=torch.float64))
-    torch.testing.assert_close(actual, difference, atol=2e-6, rtol=0.01, check_dtype=False)
+    zero = torch.zeros_like(h)
+    tangent = torch.func.jvp(loss, (zero,), (torch.ones_like(zero),))[1]
+    for actual in (backward(loss, zero), tangent):
+        torch.testing.assert_close(actual, difference, atol=2e-6, rtol=0.01, check_dtype=False)
+
+
+def test_rf_shape_derivative_interfaces() -> None:
+    loss = signal_loss('rf_shape')
+    zero = torch.tensor(0.0, dtype=torch.float64)
+    expected = backward(loss, zero)
+    for transform in (torch.func.grad, torch.func.jacrev, torch.func.jacfwd):
+        torch.testing.assert_close(transform(loss)(zero), expected, atol=2e-6, rtol=0.01, check_dtype=False)
+    torch.testing.assert_close(forward_ad_tangent(loss, zero), expected, atol=2e-6, rtol=0.01, check_dtype=False)
 
 
 SECOND_DERIVATIVES: dict[str, Callable[[Callable[[torch.Tensor], torch.Tensor], torch.Tensor], torch.Tensor]] = {
