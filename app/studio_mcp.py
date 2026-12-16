@@ -2,7 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["mcp>=1.12,<2"]
 # ///
-"""Run with uv run app/studio_mcp.py. Uses the local authenticated studio over HTTP."""
+"""Run with uv run app/studio_mcp.py. Uses the configured studio."""
 
 import base64
 import json

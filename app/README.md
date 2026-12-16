@@ -25,7 +25,17 @@ The sign-in page exchanges HTTP Basic credentials for an eight-hour session. The
 
 ![Studio sign-in page](screenshots/login.png)
 
-**Only run trusted projects.** Scripts and imported modules have your account's filesystem, environment and network access. The temporary working directory isolates successive runs but provides no sandbox. The server binds to loopback for one local user. Do not expose it on a network.
+**Only run trusted projects.** Scripts and imported modules have your account's filesystem, environment and network access. The temporary working directory isolates successive runs but provides no sandbox. The server defaults to loopback.
+
+### Network access
+
+On a trusted private network, use the server’s DNS name or IPv4 address and a matching certificate trusted by clients.
+
+```sh
+python app/server.py --host studio.example --port 8443 --cert fullchain.pem --key privkey.pem
+```
+
+Open `https://studio.example:8443` or set `MR1_STUDIO_URL` to that URL for Python and MCP. Use the generated password or a random one of at least 16 characters. Keep the port off the public internet.
 
 ## Edit a sequence
 

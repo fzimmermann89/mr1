@@ -47,6 +47,10 @@ class SessionsTest(unittest.TestCase):
         self.assertFalse(self.sessions.read(second))
         self.assertTrue(self.sessions.read(other))
 
+    def test_tls_cookie(self) -> None:
+        """Only send network sessions over HTTPS."""
+        self.assertIn('; Secure', Sessions('password', 8443, secure=True).update('', login=True))
+
     def test_expiry(self) -> None:
         """The server also enforces expiration if the browser replays the cookie."""
         with patch('auth.monotonic', return_value=0):
@@ -57,7 +61,7 @@ class SessionsTest(unittest.TestCase):
     def test_routes(self) -> None:
         """Exercise actual HTTP routing without opening a listening socket."""
 
-        def request(route: str, headers: str = '') -> bytes:
+        def request(route: str, headers: str = '', origin: str = 'http://localhost:8000') -> bytes:
             stream = Mock()
             method = (
                 'POST'
@@ -65,7 +69,7 @@ class SessionsTest(unittest.TestCase):
                 else 'GET'
             )
             raw = (
-                f'{method} {route} HTTP/1.1\r\nHost: localhost:8000\r\nOrigin: http://localhost:8000\r\n'
+                f'{method} {route} HTTP/1.1\r\nHost: localhost:8000\r\nOrigin: {origin}\r\n'
                 f'Content-Type: application/json\r\n{headers}\r\n'
             )
             stream.makefile.return_value = io.BytesIO(raw.encode())
@@ -73,7 +77,7 @@ class SessionsTest(unittest.TestCase):
                 patch.object(server, 'sessions', self.sessions, create=True),
                 patch.object(server.Handler, 'log_message'),
             ):
-                server.Handler(stream, ('127.0.0.1', 12345), Mock(server_port=8000))
+                server.Handler(stream, ('127.0.0.1', 12345), Mock(origins={'localhost:8000': 'http://localhost:8000'}))
             return b''.join(call.args[0] for call in stream.sendall.call_args_list)
 
         self.assertNotIn(server.TOKEN.encode(), request('/'))
@@ -92,6 +96,7 @@ class SessionsTest(unittest.TestCase):
             self.assertTrue(request(route).startswith(b'HTTP/1.0 401'), route)
         basic = f'Authorization: {self.auth}\r\n'
         self.assertTrue(request('/session', basic).startswith(b'HTTP/1.0 401'))
+        self.assertIn(b'403 Forbidden', request('/login', basic, 'https://other.example'))
         response = request('/login', basic)
         self.assertIn(server.TOKEN.encode(), response)
         cookie = response.split(b'Set-Cookie: ')[1].split(b';')[0].decode()

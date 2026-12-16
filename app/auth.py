@@ -13,7 +13,8 @@ LIFETIME = 8 * 60 * 60
 class Sessions:
     """One local account with separate, revocable browser sessions."""
 
-    def __init__(self, password: str, port: int) -> None:
+    def __init__(self, password: str, port: int, *, secure: bool = False) -> None:
+        self.secure = secure
         self.credentials = base64.b64encode(f'mr1:{password}'.encode())
         self.cookie = f'mr1_session_{port}'
         self.active: dict[str, float] = {}
@@ -57,4 +58,5 @@ class Sessions:
             if login:
                 key = secrets.token_urlsafe(32)
                 self.active[key] = now + LIFETIME
-        return f'{self.cookie}={key}; Path=/; HttpOnly; SameSite=Strict; Max-Age={LIFETIME if login else 0}'
+        cookie = f'{self.cookie}={key}; Path=/; HttpOnly; SameSite=Strict; Max-Age={LIFETIME if login else 0}'
+        return cookie + '; Secure' if self.secure else cookie

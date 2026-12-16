@@ -1,4 +1,4 @@
-"""Local, single-user Pulseq workbench. Trusted scripts run with your full permissions."""
+"""Single-user Pulseq workbench. Trusted scripts run with your full permissions."""
 
 import argparse
 import contextlib
@@ -6,6 +6,7 @@ import json
 import os
 import secrets
 import signal
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -78,7 +79,7 @@ def run(request: dict, cancel: Event | None = None) -> dict:
         return {**json.loads(output.read_text()), 'log': log}
 
 
-def process(path: str, request: dict, host: str) -> dict:
+def process(path: str, request: dict, origin: str) -> dict:
     """Share authentication, job limits and cancellation across UI and API requests."""
     if not isinstance(request, dict):
         raise ValueError('Expected a JSON object.')
@@ -86,7 +87,7 @@ def process(path: str, request: dict, host: str) -> dict:
         return language(request)
     if path == '/api/drafts':
         key = drafts.create(request)
-        return {'draft': key, 'url': f'http://{host}/#draft={key}', 'expires_in': drafts.LIFETIME}
+        return {'draft': key, 'url': f'{origin}/#draft={key}', 'expires_in': drafts.LIFETIME}
     if path == '/api/read':
         return drafts.read(request['draft'])
     job = request.get('job') or secrets.token_urlsafe(16)
@@ -123,9 +124,11 @@ def process(path: str, request: dict, host: str) -> dict:
 class Handler(BaseHTTPRequestHandler):
     """Serve only built assets and accept same-origin JSON from the local UI."""
 
-    def valid_host(self) -> bool:
-        """Reject unexpected Host headers, including DNS rebinding attempts."""
-        return self.headers.get('Host') in {f'{host}:{self.server.server_port}' for host in ('127.0.0.1', 'localhost')}
+    timeout = 30
+
+    def origin(self) -> str | None:
+        """Only accept the configured host, without trusting forwarding headers."""
+        return self.server.origins.get(self.headers.get('Host', '').lower())
 
     def respond(self, body: bytes, mime: str, status: int = 200, cookie: str = '') -> None:
         """Prevent embedding, cross-site reads and stale code."""
@@ -153,7 +156,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         """Serve the editor and its bundled starter files."""
-        if not self.valid_host():
+        if not self.origin():
             self.send_error(403)
             return
         if self.path == '/geist-latin-wght-normal.woff2':
@@ -186,11 +189,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         """Require a browser Origin and a non-simple request. Never enable CORS."""
-        if (
-            not self.valid_host()
-            or self.headers.get('Origin') != f'http://{self.headers["Host"]}'
-            or self.headers.get('Content-Type') != 'application/json'
-        ):
+        origin = self.origin()
+        if not origin or self.headers.get('Origin') != origin or self.headers.get('Content-Type') != 'application/json':
             self.send_error(403)
             return
         if self.path == '/login':
@@ -225,7 +225,7 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < length <= LIMIT:
                 raise ValueError('Request must fit in 32 MiB.')
             request = json.loads(self.rfile.read(length))
-            result = process(self.path, request, self.headers['Host'])
+            result = process(self.path, request, origin)
         except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as exc:
             self.respond(json.dumps({'error': str(exc)}).encode(), 'application/json', HTTPStatus.BAD_REQUEST)
             return
@@ -235,14 +235,35 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', type=int, default=8000)
+    parser.add_argument('--host', default='127.0.0.1', help='Local interface IP or DNS name')
+    parser.add_argument('--cert', help='TLS certificate chain in PEM format')
+    parser.add_argument('--key', help='TLS private key in PEM format')
+    args = parser.parse_args()
+    host = args.host.lower()
+    local = host in ('127.0.0.1', 'localhost')
+    if not host or host == '0.0.0.0':
+        parser.error('Choose the specific IP or DNS name used by clients.')
+    if bool(args.cert) != bool(args.key) or (not local and not args.cert):
+        parser.error('Network access requires --cert and --key.')
     if not (ROOT / 'dist/app.js').exists():
         parser.error('Build the UI with npm ci && npm run build in app/ first.')
-    server = ThreadingHTTPServer(('127.0.0.1', parser.parse_args().port), Handler)
     password = os.environ.pop('MR1_STUDIO_PASSWORD', '')
     if not password:
         password = secrets.token_urlsafe(18)
         sys.stderr.write(f'Password: {password}\n')
-    sessions = Sessions(password, server.server_port)
+    if not local and len(password) < 16:
+        parser.error('For network access use a random password of at least 16 characters or leave it unset.')
+    server = ThreadingHTTPServer((host, args.port), Handler)
+    if args.cert:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(args.cert, args.key)
+        server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+    scheme = 'https' if args.cert else 'http'
+    port = server.server_port
+    suffix = '' if port == (443 if args.cert else 80) else f':{port}'
+    names = ('127.0.0.1', 'localhost') if local else (host,)
+    server.origins = {name + suffix: f'{scheme}://{name}{suffix}' for name in names}
+    sessions = Sessions(password, port, secure=bool(args.cert))
     del password
-    sys.stderr.write(f'Open http://127.0.0.1:{server.server_port}/ • Username: mr1 • Only run trusted Python files.\n')
+    sys.stderr.write(f'Open {scheme}://{host}{suffix}/ • Username: mr1 • Only run trusted Python files.\n')
     server.serve_forever()

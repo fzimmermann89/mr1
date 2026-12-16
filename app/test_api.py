@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import drafts
 from server import JOBS, process
+from studio import Studio
 
 
 class DraftTest(unittest.TestCase):
@@ -20,14 +21,22 @@ class DraftTest(unittest.TestCase):
     def test_snapshot(self) -> None:
         """No Python runs until an explicit inspection."""
         with patch('server.run') as worker:
-            link = process('/api/drafts', self.project, 'localhost:8000')
-            self.assertTrue(link['url'].endswith('#draft=' + link['draft']))
+            link = process('/api/drafts', self.project, 'https://studio.example:8443')
+            self.assertEqual(link['url'], 'https://studio.example:8443/#draft=' + link['draft'])
             self.assertEqual(process('/api/read', link, ''), self.project)
             worker.assert_not_called()
             process('/api/inspect', link, '')
             self.assertEqual(worker.call_args.args[0], self.project)
         with patch('drafts.monotonic', return_value=float('inf')), self.assertRaisesRegex(ValueError, 'expired'):
             drafts.read(link['draft'])
+
+    def test_remote(self) -> None:
+        """Both clients use the configured origin and reject plaintext remote logins."""
+        with patch.dict('os.environ', MR1_STUDIO_URL='https://studio.example:8443/'):
+            self.assertEqual(Studio('test').headers['Origin'], 'https://studio.example:8443')
+            self.assertEqual(Studio('test', port=8080).headers['Origin'], 'http://127.0.0.1:8080')
+        with self.assertRaisesRegex(ValueError, 'HTTPS'):
+            Studio('test', url='http://studio.example:8000')
 
     def test_invalid(self) -> None:
         """Invalid filenames cannot become editor tabs."""
