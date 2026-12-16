@@ -15,6 +15,7 @@ from pathlib import Path
 from threading import Event, Lock
 from time import monotonic
 
+import drafts
 from auth import Sessions
 from catalog import examples
 from language import language
@@ -28,10 +29,9 @@ LOCK = Lock()
 
 def run(request: dict, cancel: Event | None = None) -> dict:
     """Stage flat files, run the chosen entry in a clean process and collect diagnostics."""
-    files, entry = request['files'], request['entry']
+    project = drafts.workspace(request)
+    files, entry = project['files'], project['entry']
     size = request.get('size', 0)
-    if not isinstance(files, dict) or entry not in files or len(files) > 64:
-        raise ValueError('Choose an entry from up to 64 files.')
     if size not in (0, 32, 64, 96, 128) or (size and not entry.endswith('.seq')):
         raise ValueError('Invalid simulation input.')
     with tempfile.TemporaryDirectory() as folder:
@@ -39,8 +39,6 @@ def run(request: dict, cancel: Event | None = None) -> dict:
         work = root / 'workspace'
         work.mkdir()
         for name, content in files.items():
-            if Path(name).name != name or '\\' in name or not name.endswith(('.py', '.seq')):
-                raise ValueError('Use flat .py or .seq filenames.')
             (work / name).write_text(content, encoding='utf-8')
         output = root / 'result.json'
         with tempfile.TemporaryFile() as logs:
@@ -78,6 +76,48 @@ def run(request: dict, cancel: Event | None = None) -> dict:
         if process.returncode or not output.exists():
             raise ValueError(log or f'Worker exited with status {process.returncode}')
         return {**json.loads(output.read_text()), 'log': log}
+
+
+def process(path: str, request: dict, host: str) -> dict:
+    """Share authentication, job limits and cancellation across UI and API requests."""
+    if not isinstance(request, dict):
+        raise ValueError('Expected a JSON object.')
+    if path == '/language':
+        return language(request)
+    if path == '/api/drafts':
+        key = drafts.create(request)
+        return {'draft': key, 'url': f'http://{host}/#draft={key}', 'expires_in': drafts.LIFETIME}
+    if path == '/api/read':
+        return drafts.read(request['draft'])
+    job = request.get('job') or secrets.token_urlsafe(16)
+    with LOCK:
+        if path == '/cancel':
+            if job in JOBS:
+                JOBS[job].set()
+            return {}
+        if job in JOBS or len(JOBS) >= 2:
+            raise ValueError('Worker busy. Retry when a run finishes.')
+        JOBS[job] = cancel = Event()
+    try:
+        if path == '/run':
+            return run(request, cancel)
+        project = drafts.read(request['draft']) if 'draft' in request else drafts.workspace(request)
+        if path == '/api/inspect':
+            return run(project, cancel)
+        size = request.get('size', 64)
+        if size not in (32, 64, 96, 128):
+            raise ValueError('Expected grid size 32, 64, 96 or 128.')
+        scan = run(project, cancel)
+        if scan['issues'] or not scan['source'] or not scan['adc']:
+            raise ValueError('Cannot simulate. Inspect timing, Pulseq export and ADC samples first.')
+        if cancel.is_set():
+            raise ValueError('Cancelled.')
+        result = run({'entry': 'scan.seq', 'files': {'scan.seq': scan['source']}, 'size': size}, cancel)
+        result['log'] = scan['log'] + result['log']
+        return result
+    finally:
+        with LOCK:
+            del JOBS[job]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -156,7 +196,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == '/login':
             status = sessions.check(self.headers.get('Authorization', ''))
             cookie = sessions.update(sessions.read(self.headers.get('Cookie', '')), login=True) if status == 200 else ''
-            self.respond(b'{}', 'application/json', status, cookie)
+            self.respond(
+                json.dumps({'token': TOKEN} if status == 200 else {}).encode(), 'application/json', status, cookie
+            )
             return
         if not self.authorize():
             return
@@ -167,7 +209,15 @@ class Handler(BaseHTTPRequestHandler):
             cookie = sessions.update(sessions.read(self.headers.get('Cookie', '')), login=False)
             self.respond(b'{}', 'application/json', 200, cookie)
             return
-        if self.path not in ('/run', '/cancel', '/language'):
+        if self.path not in (
+            '/run',
+            '/cancel',
+            '/language',
+            '/api/drafts',
+            '/api/read',
+            '/api/inspect',
+            '/api/simulate',
+        ):
             self.send_error(404)
             return
         try:
@@ -175,24 +225,7 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < length <= LIMIT:
                 raise ValueError('Request must fit in 32 MiB.')
             request = json.loads(self.rfile.read(length))
-            if self.path == '/language':
-                self.respond(json.dumps(language(request)).encode(), 'application/json')
-                return
-            job = request['job']
-            with LOCK:
-                if self.path == '/cancel':
-                    if job in JOBS:
-                        JOBS[job].set()
-                    self.respond(b'{}', 'application/json')
-                    return
-                if job in JOBS or len(JOBS) >= 2:
-                    raise ValueError('Worker busy. Retry when a run finishes.')
-                JOBS[job] = cancel = Event()
-            try:
-                result = run(request, cancel)
-            finally:
-                with LOCK:
-                    del JOBS[job]
+            result = process(self.path, request, self.headers['Host'])
         except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as exc:
             self.respond(json.dumps({'error': str(exc)}).encode(), 'application/json', HTTPStatus.BAD_REQUEST)
             return

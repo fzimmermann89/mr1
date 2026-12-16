@@ -173,9 +173,11 @@ $("split").onpointermove = (e) => {
     Math.min(height * 0.6, Math.max(194, bottom - e.clientY - 28)) + "px",
   );
 };
+const draft = new URLSearchParams(location.hash.slice(1)).get("draft");
+window.addEventListener("hashchange", () => location.reload());
 const models = new Map(),
   views = new Map(),
-  key = "mr1.workspace.native.v1";
+  key = draft ? "mr1.draft." + draft : "mr1.workspace.native.v1";
 if (!navigator.platform.includes("Mac"))
   document.querySelector("kbd").textContent = "Ctrl ↵";
 const originals = new Set();
@@ -194,11 +196,11 @@ function files() {
 }
 function persist(explicit = false) {
   try {
-    localStorage.setItem(
+    (draft ? sessionStorage : localStorage).setItem(
       key,
       JSON.stringify({ files: files(), pinned, active }),
     );
-    if (explicit && !job) status("Saved");
+    if (explicit && !job) status(draft ? "Saved in this tab" : "Saved");
   } catch {
     status("Storage full · download your files", true);
   }
@@ -613,7 +615,7 @@ async function api(url, options) {
   const response = await fetch(url, options);
   if (response.status === 401) {
     if (active) persist();
-    location.replace("/");
+    location.reload();
     throw Error("Session expired. Sign in again.");
   }
   return response;
@@ -681,13 +683,26 @@ async function init() {
   explorer({ catalog, models, add, openExample });
   let saved;
   try {
-    saved = JSON.parse(localStorage.getItem(key));
+    saved = JSON.parse((draft ? sessionStorage : localStorage).getItem(key));
   } catch {}
   for (const item of Object.values(catalog)) originals.add(item.code);
+  if (draft && !saved) {
+    const snapshot = await post("/api/read", { draft });
+    saved = { files: snapshot.files, active: snapshot.entry };
+  }
   const project = saved?.files || { [entry]: catalog.radial_flash.code };
   for (const [name, text] of Object.entries(project)) add(name, text);
   pinned = saved?.pinned;
   activate(saved?.active || entry);
+  if (draft) {
+    document.title = target() + " · Draft · MR1";
+    $("empty").textContent = "Temporary draft · Run to inspect " + target();
+    $("log").textContent =
+      "This draft stays in this tab. Download your files to keep them.";
+    status("Temporary draft");
+    showCode();
+    return;
+  }
   if (
     originals.has(models.get(target()).getValue()) ||
     target().endsWith(".seq")

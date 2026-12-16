@@ -4,6 +4,8 @@ A browser editor and viewer for native `mr1.seq` projects and Pulseq files. Mona
 
 ![Radial FLASH with block 6 selected and its ADC samples highlighted](screenshots/sequence.png)
 
+[Python API, HTTP endpoints and MCP setup](API.md)
+
 ## Start
 
 Use Python 3.12, Rust, Node.js 20+ and npm. From the repository root with your Python environment activated, run

@@ -59,7 +59,11 @@ class SessionsTest(unittest.TestCase):
 
         def request(route: str, headers: str = '') -> bytes:
             stream = Mock()
-            method = 'POST' if route in ('/run', '/cancel', '/language', '/login', '/logout') else 'GET'
+            method = (
+                'POST'
+                if route.startswith('/api/') or route in ('/run', '/cancel', '/language', '/login', '/logout')
+                else 'GET'
+            )
             raw = (
                 f'{method} {route} HTTP/1.1\r\nHost: localhost:8000\r\nOrigin: http://localhost:8000\r\n'
                 f'Content-Type: application/json\r\n{headers}\r\n'
@@ -73,11 +77,23 @@ class SessionsTest(unittest.TestCase):
             return b''.join(call.args[0] for call in stream.sendall.call_args_list)
 
         self.assertNotIn(server.TOKEN.encode(), request('/'))
-        for route in ('/app.js', '/library', '/session', '/run', '/cancel', '/language'):
+        for route in (
+            '/app.js',
+            '/library',
+            '/session',
+            '/run',
+            '/cancel',
+            '/language',
+            '/api/drafts',
+            '/api/read',
+            '/api/inspect',
+            '/api/simulate',
+        ):
             self.assertTrue(request(route).startswith(b'HTTP/1.0 401'), route)
         basic = f'Authorization: {self.auth}\r\n'
         self.assertTrue(request('/session', basic).startswith(b'HTTP/1.0 401'))
         response = request('/login', basic)
+        self.assertIn(server.TOKEN.encode(), response)
         cookie = response.split(b'Set-Cookie: ')[1].split(b';')[0].decode()
         headers = f'Cookie: {cookie}\r\n'
         self.assertIn(server.TOKEN.encode(), request('/', headers))
