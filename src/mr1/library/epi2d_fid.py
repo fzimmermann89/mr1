@@ -119,3 +119,7 @@ def epi2d_fid(
         ReadoutOversamplingFactor=oversampling,
     )
     return seq
+
+
+if __name__ == '__main__':
+    seq = epi2d_fid()

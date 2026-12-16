@@ -116,3 +116,7 @@ def t1_t2_spiral_cmrf(
         number_of_readouts=int(n_readout),
     )
     return seq
+
+
+if __name__ == '__main__':
+    seq = t1_t2_spiral_cmrf(n_readout=64, spiral_undersampling=2)

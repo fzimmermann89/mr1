@@ -133,3 +133,7 @@ def t2_t2prep_flash(
         ReadoutOversamplingFactor=oversampling,
     )
     return seq
+
+
+if __name__ == '__main__':
+    seq = t2_t2prep_flash(n_readout=64)

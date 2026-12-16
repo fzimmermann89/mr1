@@ -70,3 +70,7 @@ def t2_multi_echo_se_single_line(
         TR=to_float(tr),
     )
     return seq
+
+
+if __name__ == '__main__':
+    seq = t2_multi_echo_se_single_line(n_readout=64, n_phase_encoding=64)

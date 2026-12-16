@@ -170,3 +170,7 @@ def t1_molli_bssfp(
         ReadoutOversamplingFactor=oversampling,
     )
     return seq
+
+
+if __name__ == '__main__':
+    seq = t1_molli_bssfp(n_readout=64)
