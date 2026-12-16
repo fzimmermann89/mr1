@@ -611,8 +611,8 @@ window.onkeydown = (e) => {
     return;
   const key = {
     " ": "play",
-    ArrowRight: "next",
-    ArrowLeft: "back",
+    arrowright: "next",
+    arrowleft: "back",
     a: "adc",
     r: "rf",
     b: "stop",

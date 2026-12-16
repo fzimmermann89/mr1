@@ -88,9 +88,8 @@ function activate(context) {
     }),
     vscode.commands.registerCommand("mr1.snapshot", async () => {
       const frame = vscode.debug.activeStackItem;
-      const doc = window.activeTextEditor?.document;
+      const doc = window.activeTextEditor?.document ?? current?.doc;
       if (
-        !doc ||
         frame?.frameId == null ||
         !["python", "debugpy"].includes(frame.session.type)
       )
@@ -125,7 +124,9 @@ function activate(context) {
   );
   async function open(doc, snapshot) {
     const id = ++request;
-    const python = await interpreter(doc.uri);
+    const python = await interpreter(
+      doc?.uri ?? workspace.workspaceFolders?.[0]?.uri,
+    );
     if (id !== request) {
       if (snapshot) rmSync(snapshot.dir, { recursive: true, force: true });
       return;
@@ -303,7 +304,7 @@ function activate(context) {
     }
     function start() {
       log.clear();
-      log.appendLine(python + " · " + doc.fileName);
+      log.appendLine(python + " · " + (snapshot?.file ?? doc.fileName));
       child = spawn(
         python,
         [
@@ -312,7 +313,7 @@ function activate(context) {
           snapshot?.file ?? doc.fileName,
         ],
         {
-          cwd: path.dirname(doc.fileName),
+          cwd: snapshot?.dir ?? path.dirname(doc.fileName),
           windowsHide: true,
           env: { ...process.env, PYTHONIOENCODING: "utf-8" },
         },

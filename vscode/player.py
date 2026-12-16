@@ -82,6 +82,15 @@ def gradients(block: Block) -> dict[str, tuple[np.ndarray, np.ndarray]]:
     }
     if not corners or block.rotation is None:
         return corners
+    # Other channels can extend beyond a non-zero boundary. Explicitly
+    # close the shorter waveform so interpolation cannot invent a ramp.
+    duration = float(block.duration)
+    for axis, (t, v) in corners.items():
+        if t[0] > 0 and v[0] != 0:
+            t, v = np.r_[t[0], t], np.r_[0, v]
+        if t[-1] < duration and v[-1] != 0:
+            t, v = np.r_[t, t[-1]], np.r_[v, 0]
+        corners[axis] = t, v
     # Keep coincident knots. Multiple values at the same time encode steps.
     times = np.sort(np.concatenate([t for t, _ in corners.values()]))
     axes = ('gx', 'gy', 'gz')

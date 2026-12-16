@@ -132,3 +132,16 @@ def test_nonfinite_gradient() -> None:
     data = inspect(seq, [[]])
     assert data['issues']
     assert not data['blocks'][0]['waves']
+
+
+def test_rotated_support() -> None:
+    """A shorter gradient must not ramp to zero across the other channel's tail."""
+    seq = pp.Sequence()
+    seq.add_block(
+        pp.make_extended_trapezoid('x', [0, 1000], [0, 0.001]),
+        pp.make_extended_trapezoid('y', [0, 1000, 0], [0, 0.0015, 0.002]),
+        pp.make_rotation(phi=0.0),
+    )
+    wave = inspect(seq, [[]])['blocks'][0]['waves']['Gx']
+    assert [v > 0 for t, v in wave if t == 1] == [True, False]
+    assert all(v == 0 for t, v in wave if t > 1)
