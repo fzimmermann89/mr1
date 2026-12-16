@@ -1,0 +1,8 @@
+**/__pycache__/**
+**/.pytest_cache/**
+**/.ruff_cache/**
+test_*.py
+*.vsix
+screenshots/paused.png
+screenshots/reconstruction.png
+.vscode/**
