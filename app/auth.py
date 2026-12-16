@@ -1,4 +1,4 @@
-"""Login and expiring sessions for the local studio."""
+"""Login and expiring sessions for the local app."""
 
 import base64
 import secrets
@@ -14,6 +14,7 @@ class Sessions:
     """One local account with separate, revocable browser sessions."""
 
     def __init__(self, password: str, port: int, *, secure: bool = False) -> None:
+        """Use a separate cookie per port so local app instances can coexist."""
         self.secure = secure
         self.credentials = base64.b64encode(f'mr1:{password}'.encode())
         self.cookie = f'mr1_session_{port}'

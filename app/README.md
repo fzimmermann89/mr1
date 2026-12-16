@@ -1,4 +1,4 @@
-# MR1 sequence studio
+# MR1 App
 
 A browser editor and viewer for native `mr1.seq` projects and Pulseq files. Monaco provides the VS Code editor, Pyright supplies Python language features, and a local Python worker runs MR1 simulation and MR2 reconstruction.
 
@@ -17,13 +17,13 @@ npm --prefix app run build
 python app/server.py
 ```
 
-Open the printed URL (normally `http://127.0.0.1:8000/`) and sign in as **mr1** with the randomly generated password printed at launch. Set `MR1_STUDIO_PASSWORD` before starting the server to supply your own password instead. Keep launch output private. Use `--port 8001` to change the default port.
+Open the printed URL (normally `http://127.0.0.1:8000/`) and sign in as **mr1** with the randomly generated password printed at launch. Set `MR1_APP_PASSWORD` before starting the server to supply your own password instead. Keep launch output private. Use `--port 8001` to change the default port.
 
 In T3 Code, open the browser panel for this thread and use the environment port for the server, e.g. `http://localhost:8080/` with `--port 8080`. Keep using the same hostname and port to see the same saved drafts and login session.
 
 The sign-in page exchanges HTTP Basic credentials for an eight-hour session. The server keeps sessions in memory and checks an additional request token for API calls. **Files → Sign out** revokes the browser session. Restarting the server revokes all sessions. Signing out leaves local drafts in the browser profile. Use a private browser profile on shared machines.
 
-![Studio sign-in page](screenshots/login.png)
+![App sign-in page](screenshots/login.png)
 
 **Only run trusted projects.** Scripts and imported modules have your account's filesystem, environment and network access. The temporary working directory isolates successive runs but provides no sandbox. The server defaults to loopback.
 
@@ -32,10 +32,10 @@ The sign-in page exchanges HTTP Basic credentials for an eight-hour session. The
 On a trusted private network, use the server’s DNS name or IPv4 address and a matching certificate trusted by clients.
 
 ```sh
-python app/server.py --host studio.example --port 8443 --cert fullchain.pem --key privkey.pem
+python app/server.py --host app.example --port 8443 --cert fullchain.pem --key privkey.pem
 ```
 
-Open `https://studio.example:8443` or set `MR1_STUDIO_URL` to that URL for Python and MCP. Use the generated password or a random one of at least 16 characters. Keep the port off the public internet.
+Open `https://app.example:8443` or set `MR1_APP_URL` to that URL for Python and MCP. Use the generated password or a random one of at least 16 characters. Keep the port off the public internet.
 
 ## Edit a sequence
 

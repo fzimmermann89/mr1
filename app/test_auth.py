@@ -1,4 +1,4 @@
-"""Tests for local studio authentication."""
+"""Tests for local app authentication."""
 
 import base64
 import io
@@ -64,9 +64,7 @@ class SessionsTest(unittest.TestCase):
         def request(route: str, headers: str = '', origin: str = 'http://localhost:8000') -> bytes:
             stream = Mock()
             method = (
-                'POST'
-                if route.startswith('/api/') or route in ('/run', '/cancel', '/language', '/login', '/logout')
-                else 'GET'
+                'POST' if route.startswith('/api/') or route in ('/cancel', '/language', '/login', '/logout') else 'GET'
             )
             raw = (
                 f'{method} {route} HTTP/1.1\r\nHost: localhost:8000\r\nOrigin: {origin}\r\n'
@@ -85,7 +83,6 @@ class SessionsTest(unittest.TestCase):
             '/app.js',
             '/library',
             '/session',
-            '/run',
             '/cancel',
             '/language',
             '/api/drafts',
@@ -102,6 +99,6 @@ class SessionsTest(unittest.TestCase):
         cookie = response.split(b'Set-Cookie: ')[1].split(b';')[0].decode()
         headers = f'Cookie: {cookie}\r\n'
         self.assertIn(server.TOKEN.encode(), request('/', headers))
-        self.assertTrue(request('/run', headers).startswith(b'HTTP/1.0 403'))
+        self.assertTrue(request('/api/inspect', headers).startswith(b'HTTP/1.0 403'))
         self.assertTrue(request('/logout', headers + f'X-MR1-Token: {server.TOKEN}\r\n').startswith(b'HTTP/1.0 200'))
         self.assertTrue(request('/session', headers).startswith(b'HTTP/1.0 401'))

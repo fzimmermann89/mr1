@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Sign in · MR1 Sequence studio</title>
+    <title>Sign in · MR1 App</title>
     <link rel="icon" href="data:," />
     <style>
       @font-face {
@@ -151,7 +151,7 @@
   <body>
     <main>
       <form method="post" action="/login">
-        <div class="brand">MR1 <span>Sequence studio</span></div>
+        <div class="brand">MR1 <span>App</span></div>
         <h1>Sign in</h1>
         <label for="username">Username</label>
         <input
@@ -215,7 +215,7 @@
               : "Incorrect username or password.";
           password.select();
         } catch {
-          message.textContent = "Could not reach the studio. Try again.";
+          message.textContent = "Could not reach the app. Try again.";
         }
         submit.disabled = false;
       };

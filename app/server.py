@@ -1,6 +1,13 @@
-"""Single-user Pulseq workbench. Trusted scripts run with your full permissions."""
+"""MR1 App HTTP server, Python client and optional MCP adapter.
+
+The browser and MCP use the same authenticated API. Only disposable workers
+execute sequence code. They inherit the server user's permissions.
+"""
+
+from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import json
 import os
@@ -11,26 +18,70 @@ import subprocess
 import sys
 import tempfile
 from http import HTTPStatus
+from http.client import HTTPConnection, HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Event, Lock
 from time import monotonic
+from urllib.parse import urlsplit
 
-import drafts
-from auth import Sessions
-from catalog import examples
-from language import language
+if __package__:
+    from .auth import Sessions
+    from .catalog import examples
+    from .language import language
+else:
+    from auth import Sessions
+    from catalog import examples
+    from language import language
 
 ROOT = Path(__file__).resolve().parent
 LIMIT = 32 * 1024 * 1024
 TOKEN = secrets.token_urlsafe(32)
 JOBS: dict[str, Event] = {}
 LOCK = Lock()
+DRAFT_LIFETIME = 3600
+MAX_DRAFT_BYTES = 64 * 1024 * 1024
+_drafts: dict[str, tuple[float, int, dict]] = {}
+
+
+def workspace(request: dict) -> dict:
+    """Validate a flat project before displaying it or passing it to a worker."""
+    files, entry = request['files'], request['entry']
+    if not isinstance(files, dict) or entry not in files or len(files) > 64:
+        raise ValueError('Choose an entry from up to 64 files.')
+    for name, text in files.items():
+        if '/' in name or '\\' in name or '\0' in name or not name.endswith(('.py', '.seq')):
+            raise ValueError('Use flat .py or .seq filenames.')
+        if not isinstance(text, str):
+            raise ValueError('Expected text for each file.')
+    return {'entry': entry, 'files': files}
+
+
+def create_draft(request: dict) -> str:
+    """Keep immutable source snapshots only, evicting oldest drafts when full."""
+    project = workspace(request)
+    size = sum(len(text.encode()) for text in project['files'].values())
+    key = secrets.token_urlsafe(24)
+    with LOCK:
+        used = sum(item[1] for item in _drafts.values())
+        while _drafts and (len(_drafts) >= 32 or used + size > MAX_DRAFT_BYTES):
+            used -= _drafts.pop(next(iter(_drafts)))[1]
+        _drafts[key] = monotonic() + DRAFT_LIFETIME, size, project
+    return key
+
+
+def read_draft(key: str) -> dict:
+    """Resolve a draft without executing it."""
+    with LOCK:
+        if key not in _drafts or _drafts[key][0] <= monotonic():
+            _drafts.pop(key, None)
+            raise ValueError('Unknown or expired draft. Create a new draft.')
+        return _drafts[key][2]
 
 
 def run(request: dict, cancel: Event | None = None) -> dict:
     """Stage flat files, run the chosen entry in a clean process and collect diagnostics."""
-    project = drafts.workspace(request)
+    project = workspace(request)
     files, entry = project['files'], project['entry']
     size = request.get('size', 0)
     if size not in (0, 32, 64, 96, 128) or (size and not entry.endswith('.seq')):
@@ -80,16 +131,16 @@ def run(request: dict, cancel: Event | None = None) -> dict:
 
 
 def process(path: str, request: dict, origin: str) -> dict:
-    """Share authentication, job limits and cancellation across UI and API requests."""
+    """Dispatch authenticated requests. Hold a job slot through inspection and reconstruction."""
     if not isinstance(request, dict):
         raise ValueError('Expected a JSON object.')
     if path == '/language':
         return language(request)
     if path == '/api/drafts':
-        key = drafts.create(request)
-        return {'draft': key, 'url': f'{origin}/#draft={key}', 'expires_in': drafts.LIFETIME}
+        key = create_draft(request)
+        return {'draft': key, 'url': f'{origin}/#draft={key}', 'expires_in': DRAFT_LIFETIME}
     if path == '/api/read':
-        return drafts.read(request['draft'])
+        return read_draft(request['draft'])
     job = request.get('job') or secrets.token_urlsafe(16)
     with LOCK:
         if path == '/cancel':
@@ -100,21 +151,25 @@ def process(path: str, request: dict, origin: str) -> dict:
             raise ValueError('Worker busy. Retry when a run finishes.')
         JOBS[job] = cancel = Event()
     try:
-        if path == '/run':
-            return run(request, cancel)
-        project = drafts.read(request['draft']) if 'draft' in request else drafts.workspace(request)
-        if path == '/api/inspect':
-            return run(project, cancel)
+        # The editor can reuse the Pulseq export it just inspected. A draft
+        # needs inspection first so Python executes exactly once per request.
         size = request.get('size', 64)
-        if size not in (32, 64, 96, 128):
+        if path == '/api/simulate' and size not in (32, 64, 96, 128):
             raise ValueError('Expected grid size 32, 64, 96 or 128.')
-        scan = run(project, cancel)
-        if scan['issues'] or not scan['source'] or not scan['adc']:
-            raise ValueError('Cannot simulate. Inspect timing, Pulseq export and ADC samples first.')
+        if path == '/api/simulate' and 'source' in request:
+            source, log = request['source'], ''
+        else:
+            project = read_draft(request['draft']) if 'draft' in request else workspace(request)
+            scan = run(project, cancel)
+            if path == '/api/inspect':
+                return scan
+            if scan['issues'] or not scan['source'] or not scan['adc']:
+                raise ValueError('Cannot simulate. Inspect timing, Pulseq export and ADC samples first.')
+            source, log = scan['source'], scan['log']
         if cancel.is_set():
             raise ValueError('Cancelled.')
-        result = run({'entry': 'scan.seq', 'files': {'scan.seq': scan['source']}, 'size': size}, cancel)
-        result['log'] = scan['log'] + result['log']
+        result = run({'entry': 'scan.seq', 'files': {'scan.seq': source}, 'size': size}, cancel)
+        result['log'] = log + result['log']
         return result
     finally:
         with LOCK:
@@ -122,7 +177,7 @@ def process(path: str, request: dict, origin: str) -> dict:
 
 
 class Handler(BaseHTTPRequestHandler):
-    """Serve only built assets and accept same-origin JSON from the local UI."""
+    """Serve built assets and require the configured origin for JSON requests."""
 
     timeout = 30
 
@@ -210,7 +265,6 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(b'{}', 'application/json', 200, cookie)
             return
         if self.path not in (
-            '/run',
             '/cancel',
             '/language',
             '/api/drafts',
@@ -232,13 +286,154 @@ class Handler(BaseHTTPRequestHandler):
         self.respond(json.dumps(result).encode(), 'application/json')
 
 
+class App:
+    """Connect to a local app or a trusted HTTPS server."""
+
+    def __init__(self, password: str | None = None, port: int | None = None, *, url: str | None = None):
+        """Use an explicit endpoint or read the MR1_APP settings from the environment."""
+        if url is None and port is None:
+            url = os.environ.get('MR1_APP_URL')
+        if url is None:
+            port = port or int(os.environ.get('MR1_APP_PORT', '8000'))
+            url = f'http://127.0.0.1:{port}'
+        target = urlsplit(url)
+        if (
+            not target.hostname
+            or target.username is not None
+            or target.path.strip('/')
+            or target.query
+            or target.fragment
+        ):
+            raise ValueError('Expected an app origin such as https://app.example:8443.')
+        if target.scheme != 'https' and not (target.scheme == 'http' and target.hostname in ('localhost', '127.0.0.1')):
+            raise ValueError('Remote apps require HTTPS.')
+        self.connection = HTTPSConnection if target.scheme == 'https' else HTTPConnection
+        self.host = target.hostname
+        self.port = target.port or self.connection.default_port
+        self.password = password or os.environ['MR1_APP_PASSWORD']
+        self.headers = {
+            'Origin': f'{target.scheme}://{self.host}'
+            + (f':{self.port}' if self.port != self.connection.default_port else ''),
+            'Content-Type': 'application/json',
+        }
+
+    def _request(self, path: str, payload: dict | None = None) -> dict:
+        """Retry only a rejected session, before the server has started a job."""
+        if 'Cookie' not in self.headers:
+            self._login()
+        for attempt in range(2):
+            conn = self.connection(self.host, self.port, timeout=390)
+            try:
+                conn.request(
+                    'GET' if payload is None else 'POST',
+                    path,
+                    None if payload is None else json.dumps(payload).encode(),
+                    self.headers,
+                )
+                response = conn.getresponse()
+                if response.status == 401 and not attempt:
+                    self._login()
+                    continue
+                if response.status not in (200, 400):
+                    raise ValueError(f'App returned HTTP {response.status}.')
+                result = json.load(response)
+                if response.status == 400:
+                    raise ValueError(result['error'])
+                return result
+            finally:
+                conn.close()
+        raise ValueError('Session expired.')
+
+    def _login(self) -> None:
+        """Exchange the password for a session cookie and a request token."""
+        auth = base64.b64encode(f'mr1:{self.password}'.encode()).decode()
+        conn = self.connection(self.host, self.port, timeout=10)
+        try:
+            conn.request('POST', '/login', headers={**self.headers, 'Authorization': 'Basic ' + auth})
+            response = conn.getresponse()
+            if response.status != 200:
+                raise ValueError(f'App sign-in failed (HTTP {response.status}).')
+            self.headers['Cookie'] = response.getheader('Set-Cookie').split(';')[0]
+            self.headers['X-MR1-Token'] = json.load(response)['token']
+        finally:
+            conn.close()
+
+    def library(self) -> dict:
+        """Return the example catalog, including source text."""
+        return self._request('/library')
+
+    def draft(self, text: str, name: str = 'scan.py', files: dict[str, str] | None = None) -> dict[str, object]:
+        """Create an in-memory snapshot with optional sibling files, without running it."""
+        return self._request('/api/drafts', {'files': {**(files or {}), name: text}, 'entry': name})
+
+    def inspect(self, draft: str) -> dict:
+        """Run trusted source and return timing, events, ADC trajectory and Pulseq export."""
+        return self._request('/api/inspect', {'draft': draft})
+
+    def simulate(self, draft: str, size: int = 64) -> dict:
+        """Run trusted source, simulate with MR1 and return base64 PNGs including MR2 reconstruction."""
+        return self._request('/api/simulate', {'draft': draft, 'size': size})
+
+
+def serve_mcp() -> None:
+    """Expose the Python client over stdio, keeping the SDK optional for HTTP users."""
+    from mcp.server.fastmcp import FastMCP, Image
+
+    app = App()
+    mcp = FastMCP('MR1 App')
+
+    @mcp.tool()
+    def library(name: str = '') -> dict[str, object]:
+        """List MR1 examples, or get the full source of a named example without running it."""
+        catalog = app.library()
+        if name:
+            if name not in catalog:
+                raise ValueError('Unknown example. Call library() to see available names.')
+            return catalog[name]
+        return {key: item['title'] for key, item in catalog.items()}
+
+    mcp.add_tool(app.draft, name='create_draft')
+
+    # Keep waveform arrays out of tool responses. Python and HTTP expose the full scan.
+    @mcp.tool()
+    def inspect_sequence(draft: str, first_block: int = 0, count: int = 0) -> dict[str, object]:
+        """Execute a trusted draft with the user's permissions. Report timing and issues, optionally up to 50 blocks."""
+        if first_block < 0 or not 0 <= count <= 50:
+            raise ValueError('Choose a nonnegative block index and 0 to 50 blocks.')
+        scan = app.inspect(draft)
+        return {
+            'duration_ms': scan['duration'],
+            'timing_ms': scan['timing'],
+            'block_count': len(scan['blocks']),
+            'adc_samples': len(scan['adc']),
+            'blocks': scan['blocks'][first_block : first_block + count],
+            'issues': scan['issues'][:50],
+            'issue_count': len(scan['issues']),
+            'notes': scan['notes'],
+            'log': scan['log'],
+        }
+
+    @mcp.tool()
+    def simulate_and_reconstruct(draft: str, size: int = 64) -> list:
+        """Run trusted code, simulate with MR1 and reconstruct with MR2. Grid 32, 64, 96 or 128."""
+        result = app.simulate(draft, size)
+        images = [Image(data=base64.b64decode(result.pop(key)), format='png') for key in ('image', 'phantom', 'kspace')]
+        return [json.dumps(result), 'Reconstruction', images[0], 'Phantom', images[1], 'Log signal', images[2]]
+
+    mcp.run()
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--mcp', action='store_true', help='Connect to the running app as an MCP stdio server')
     parser.add_argument('--port', type=int, default=8000)
     parser.add_argument('--host', default='127.0.0.1', help='Local interface IP or DNS name')
     parser.add_argument('--cert', help='TLS certificate chain in PEM format')
     parser.add_argument('--key', help='TLS private key in PEM format')
     args = parser.parse_args()
+    if args.mcp:
+        serve_mcp()
+        sys.exit(0)
     host = args.host.lower()
     local = host in ('127.0.0.1', 'localhost')
     if not host or host == '0.0.0.0':
@@ -247,7 +442,7 @@ if __name__ == '__main__':
         parser.error('Network access requires --cert and --key.')
     if not (ROOT / 'dist/app.js').exists():
         parser.error('Build the UI with npm ci && npm run build in app/ first.')
-    password = os.environ.pop('MR1_STUDIO_PASSWORD', '')
+    password = os.environ.pop('MR1_APP_PASSWORD', '')
     if not password:
         password = secrets.token_urlsafe(18)
         sys.stderr.write(f'Password: {password}\n')

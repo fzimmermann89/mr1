@@ -1,11 +1,9 @@
-"""Authenticated studio API operations after routing."""
+"""Authenticated app API operations after routing."""
 
 import unittest
 from unittest.mock import patch
 
-import drafts
-from server import JOBS, process
-from studio import Studio
+from server import JOBS, App, create_draft, process, read_draft
 
 
 class DraftTest(unittest.TestCase):
@@ -14,40 +12,47 @@ class DraftTest(unittest.TestCase):
     def setUp(self) -> None:
         """Use a fresh store for each test."""
         self.project = {'entry': 'scan.py', 'files': {'scan.py': 'from params import x', 'params.py': 'x=2'}}
-        store = patch.object(drafts, '_drafts', {})
+        store = patch('server._drafts', {})
         store.start()
         self.addCleanup(store.stop)
 
     def test_snapshot(self) -> None:
         """No Python runs until an explicit inspection."""
         with patch('server.run') as worker:
-            link = process('/api/drafts', self.project, 'https://studio.example:8443')
-            self.assertEqual(link['url'], 'https://studio.example:8443/#draft=' + link['draft'])
+            link = process('/api/drafts', self.project, 'https://app.example:8443')
+            self.assertEqual(link['url'], 'https://app.example:8443/#draft=' + link['draft'])
             self.assertEqual(process('/api/read', link, ''), self.project)
             worker.assert_not_called()
             process('/api/inspect', link, '')
             self.assertEqual(worker.call_args.args[0], self.project)
-        with patch('drafts.monotonic', return_value=float('inf')), self.assertRaisesRegex(ValueError, 'expired'):
-            drafts.read(link['draft'])
+        with patch('server.monotonic', return_value=float('inf')), self.assertRaisesRegex(ValueError, 'expired'):
+            read_draft(link['draft'])
 
     def test_remote(self) -> None:
         """Both clients use the configured origin and reject plaintext remote logins."""
-        with patch.dict('os.environ', MR1_STUDIO_URL='https://studio.example:8443/'):
-            self.assertEqual(Studio('test').headers['Origin'], 'https://studio.example:8443')
-            self.assertEqual(Studio('test', port=8080).headers['Origin'], 'http://127.0.0.1:8080')
+        with patch.dict('os.environ', MR1_APP_URL='https://app.example:8443/'):
+            self.assertEqual(App('test').headers['Origin'], 'https://app.example:8443')
+            self.assertEqual(App('test', port=8080).headers['Origin'], 'http://127.0.0.1:8080')
         with self.assertRaisesRegex(ValueError, 'HTTPS'):
-            Studio('test', url='http://studio.example:8000')
+            App('test', url='http://app.example:8000')
 
     def test_invalid(self) -> None:
         """Invalid filenames cannot become editor tabs."""
         with self.assertRaisesRegex(ValueError, 'flat'):
-            drafts.create({'entry': '../x.py', 'files': {'../x.py': 'pass'}})
+            create_draft({'entry': '../x.py', 'files': {'../x.py': 'pass'}})
+
+    def test_editor_export(self) -> None:
+        """The browser can reconstruct a checked export without re-running Python."""
+        with patch('server.run', return_value={'log': ''}) as worker:
+            process('/api/simulate', {'source': 'export', 'size': 32}, '')
+            worker.assert_called_once()
+            self.assertEqual(worker.call_args.args[0]['files'], {'scan.seq': 'export'})
 
     def test_simulate(self) -> None:
         """Reconstruct exactly the inspected export and release the worker slot."""
         scan = {'issues': [], 'adc': [1], 'source': 'export', 'log': 'inspect'}
         with patch('server.run', side_effect=[scan, {'image': 'png', 'log': 'simulate'}]) as worker:
-            result = process('/api/simulate', {'draft': drafts.create(self.project), 'size': 32}, '')
+            result = process('/api/simulate', {'draft': create_draft(self.project), 'size': 32}, '')
             self.assertEqual(
                 worker.call_args.args[0], {'files': {'scan.seq': 'export'}, 'entry': 'scan.seq', 'size': 32}
             )

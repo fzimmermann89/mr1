@@ -1,5 +1,7 @@
 """Local Pyright LSP session for the single-user workspace and Ruff formatting."""
 
+from __future__ import annotations
+
 import atexit
 import json
 import os
@@ -37,6 +39,7 @@ class Pyright:
     """Mirror editor buffers into an isolated folder and translate LSP file URIs."""
 
     def __init__(self) -> None:
+        """Start a single language server with an isolated mirror of the editor files."""
         self.directory = tempfile.TemporaryDirectory()
         self.root = Path(self.directory.name)
         self.files: dict[str, str] = {}

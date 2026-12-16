@@ -1,4 +1,5 @@
 const $ = (id) => document.getElementById(id);
+// Times are in milliseconds. Waveform arrays follow this order, with ADC stored separately.
 const channels = ["RF", "Gx", "Gy", "Gz", "ADC"];
 const mono = '11px "Geist Mono", monospace';
 let dotColor,
@@ -247,6 +248,7 @@ $("overview").onkeydown = (e) => {
   if (e.key === "ArrowLeft") pan(left - span / 4);
   if (e.key === "ArrowRight") pan(left + span / 4);
 };
+/** Use one scale for both axes so oblique readouts keep their true angles. */
 function trajectory() {
   if (!data || !$("trajectory").clientWidth) return;
   const { c, w, h } = setup("trajectory"),
@@ -306,6 +308,7 @@ function trajectory() {
   for (const [x, y] of highlight) c.fillRect(x - 1, y - 1, 2.4, 2.4);
 }
 
+/** Synchronize the block inspector, waveform selection and highlighted ADC samples. */
 function select(n, center = true) {
   index = Math.max(0, Math.min(data.blocks.length - 1, n));
   const b = data.blocks[index];
@@ -435,6 +438,7 @@ $("projection").onchange = trajectory;
 new ResizeObserver(timeline).observe($("wave"));
 new ResizeObserver(trajectory).observe($("trajectory"));
 
+/** Reset the viewport and channel scales for a newly inspected sequence. */
 export function render(result) {
   data = result;
   left = 0;

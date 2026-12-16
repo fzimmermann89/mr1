@@ -741,6 +741,7 @@ img {
     padding: 0 8px;
   }
 }
+/* Narrow layouts show one workspace view at a time. */
 @media (max-width: 840px) {
   body {
     height: 100dvh;
@@ -904,6 +905,7 @@ img {
     height: 20px;
   }
 }
+/* The trajectory and block inspector share the lower pane on phones. */
 @media (max-width: 560px) {
   header strong {
     display: none;

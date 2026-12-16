@@ -1,5 +1,6 @@
 import { createElement, FileCode2 } from "lucide";
 
+/** Reuse an unchanged example and open a numbered copy if the user has edited it. */
 export function explorer({ catalog, models, add, openExample }) {
   const $ = (id) => document.getElementById(id);
   const dialog = $("explorer");

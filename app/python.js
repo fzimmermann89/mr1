@@ -1,5 +1,6 @@
 import * as monaco from "monaco-editor/esm/vs/editor/edcore.main.js";
 
+// Monaco positions start at one. Pyright uses zero-based LSP positions.
 const range = ({ start, end }) =>
   new monaco.Range(
     start.line + 1,
@@ -44,6 +45,7 @@ const kinds = [
   "TypeParameter",
 ];
 
+/** Attach language services and return a way to leave read-only source navigation. */
 export function connectPython({
   editor,
   models,
@@ -57,6 +59,7 @@ export function connectPython({
   const bar = document.getElementById("source-bar");
   const path = document.getElementById("source-path");
   const definition = document.getElementById("definition");
+  // Keep library definitions separate from editable files and worker inputs.
   const sources = new Map();
   const history = [];
   function display(model, state) {
@@ -224,6 +227,7 @@ export function connectPython({
   }
   editor.onDidChangeModel(check);
   editor.onDidChangeModelContent(check);
+  /** Apply Ruff as one undoable edit only if the submitted buffer is still current. */
   async function save() {
     const model = editor.getModel();
     if (!model || saveButton.disabled || !bar.hidden) return;

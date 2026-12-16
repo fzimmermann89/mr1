@@ -20,6 +20,7 @@ from mr1.seq.pulseq import format_sequence
 def load(path: Path) -> Sequence:
     """Load a text sequence or run a trusted workspace entry point."""
     if path.suffix == '.py':
+        # Only accept a written export if the script created or replaced it.
         staged = {p: p.stat().st_mtime_ns for p in path.parent.glob('*.seq')}
         sys.path.insert(0, str(path.parent.resolve()))
         scope = runpy.run_path(str(path), run_name='__main__')

@@ -71,7 +71,7 @@ monaco.languages.setMonarchTokensProvider("pulseq", {
     ],
   },
 });
-monaco.editor.defineTheme("studio", {
+monaco.editor.defineTheme("night", {
   base: "vs-dark",
   inherit: true,
   rules: [
@@ -92,7 +92,7 @@ const editor = monaco.editor.create($("editor"), {
   model: null,
   automaticLayout: true,
   occurrencesHighlight: "off",
-  theme: "studio",
+  theme: "night",
   fontFamily: "Geist Mono, monospace",
   minimap: { enabled: false },
   fontSize: 12,
@@ -123,7 +123,7 @@ function setTheme(dark) {
   const mode = dark ? "dark" : "light";
   document.documentElement.style.colorScheme = mode;
   $("theme").replaceChildren(createElement(dark ? Sun : Moon));
-  monaco.editor.setTheme(dark ? "studio" : "day");
+  monaco.editor.setTheme(dark ? "night" : "day");
   themePlots(dark);
   try {
     localStorage.setItem("mr1.theme", mode);
@@ -173,6 +173,7 @@ $("split").onpointermove = (e) => {
     Math.min(height * 0.6, Math.max(194, bottom - e.clientY - 28)) + "px",
   );
 };
+// Shared links get a tab-local copy so opening one cannot replace the normal workspace.
 const draft = new URLSearchParams(location.hash.slice(1)).get("draft");
 window.addEventListener("hashchange", () => location.reload());
 const models = new Map(),
@@ -209,6 +210,7 @@ function status(text, warn = false) {
   $("state").textContent = text;
   $("state").classList.toggle("warn", warn);
 }
+// A change in any sibling can affect imports, even when the entry is pinned.
 function invalidate() {
   revision++;
   changesPending();
@@ -221,6 +223,7 @@ function changesPending() {
   $("empty").textContent = progress || "Run to inspect your changes.";
 }
 let timer;
+/** Keep one Monaco model per file so replacing an open file remains undoable. */
 function add(name, text) {
   if (models.has(name)) {
     const model = models.get(name);
@@ -409,6 +412,7 @@ $("simulation").onclick = () => page(true);
 function canSimulate() {
   return result?.source && result.adc.length && !result.issues.length;
 }
+/** Derive available actions and stale indicators from the last successful run. */
 function enable() {
   const busy = !!job;
   const stale = result?.revision !== revision;
@@ -482,14 +486,15 @@ function showImages(data) {
     $("images").append(figure);
   }
 }
-async function execute(payload, message, display) {
+/** Ignore a response when the user has edited or switched the run target. */
+async function execute(path, payload, message, display) {
   const version = revision;
   job = crypto.randomUUID();
   enable();
   $("log").textContent = message;
   const start = performance.now();
   try {
-    const data = await post("/run", { ...payload, job });
+    const data = await post(path, { ...payload, job });
     if (version !== revision) return;
     display(data, ((performance.now() - start) / 1000).toFixed(2) + " s");
     return true;
@@ -502,7 +507,7 @@ async function execute(payload, message, display) {
       if (!result) $("empty").textContent = "Cancelled · Run to inspect";
       return;
     }
-    if (payload.size === undefined) {
+    if (path === "/api/inspect") {
       if (result) result.revision = undefined;
       $("empty").textContent = "Inspection failed. See console.";
     }
@@ -532,6 +537,7 @@ function inspect() {
   status(result ? message : "");
   $("message").textContent = message;
   return execute(
+    "/api/inspect",
     { entry, files: isolated ? { [entry]: text } : files() },
     message,
     (data, elapsed) => {
@@ -567,7 +573,8 @@ function simulate() {
   const grid = $("size").value;
   $("message").textContent = "Simulating…";
   return execute(
-    { entry: "scan.seq", files: { "scan.seq": result.source }, size: +grid },
+    "/api/simulate",
+    { source: result.source, size: +grid },
     "Simulating and reconstructing…",
     (data, elapsed) => {
       result.grid = grid;
@@ -628,7 +635,7 @@ async function post(url, payload, keepalive = false) {
     keepalive,
   });
   if (!response.headers.get("Content-Type")?.includes("application/json"))
-    throw Error("Reload the studio to reconnect.");
+    throw Error("Reload the app to reconnect.");
   const data = await response.json();
   if (data.error || !response.ok)
     throw Error(data.error || response.statusText);
