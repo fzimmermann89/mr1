@@ -180,7 +180,6 @@ if (!navigator.platform.includes("Mac"))
   document.querySelector("kbd").textContent = "Ctrl ↵";
 const originals = new Set();
 let pinned,
-  trusted = false,
   job,
   active,
   result,
@@ -314,8 +313,21 @@ $("add").onclick = () => {
   editor.focus();
 };
 $("remove").onclick = () => {
-  if (!confirm("Remove " + active + " from this workspace?")) return;
   closeSource();
+  const name = active;
+  const text = models.get(name).getValue();
+  $("restore").hidden = false;
+  $("restore").onclick = () => {
+    $("restore").hidden = true;
+    $("restore").onclick = null;
+    let restored = name;
+    for (let i = 2; models.has(restored); i++)
+      restored = name.replace(/\.(py|seq)$/, `_${i}.$1`);
+    add(restored, text);
+    invalidate();
+    activate(restored);
+    showCode();
+  };
   const i = [...models.keys()].indexOf(active);
   models.get(active).dispose();
   models.delete(active);
@@ -336,13 +348,7 @@ $("files").onchange = async (e) => {
   if (!input.length) return;
   if (input.some((f) => !f.name.match(/\.(py|seq)$/)))
     return alert("Choose .py or .seq files.");
-  if (
-    input.some((f) => models.has(f.name)) &&
-    !confirm("Replace matching workspace files?")
-  )
-    return;
   const contents = await Promise.all(input.map((f) => f.text()));
-  trusted = false;
   input.forEach((f, i) => add(f.name, contents[i]));
   pinned = undefined;
   invalidate();
@@ -519,15 +525,6 @@ function inspect() {
   const text = models.get(entry).getValue();
   // Never stage arbitrary sibling modules for an automatically run library script.
   const isolated = entry.endsWith(".seq") || originals.has(text);
-  if (!isolated && !trusted) {
-    if (
-      !confirm(
-        "Trust this workspace? Python runs with your account’s file and network access.",
-      )
-    )
-      return;
-    trusted = true;
-  }
   const message = "Inspecting " + entry + "…";
   if (!result) $("empty").textContent = message;
   status(result ? message : "");

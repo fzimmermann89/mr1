@@ -34,7 +34,8 @@ The starter opens an editable copy of `radial_flash.py`. Change `flip_angle` in 
 - Pyright provides completion (Ctrl+Space), signature help, hover documentation, inline diagnostics and go-to-definition across workspace files and MR1. Ctrl-click or Cmd-click an import or function, press F12, or place the cursor on a name and tap **Go to definition** (`</>`). Definitions in the example itself remain editable. Imported MR1 sources open read-only at the definition. **Back** retraces jumps and **×** returns to the editable file. Looking at library definitions leaves the run target and plots unchanged.
 - With the editor focused on Windows, use Ctrl+O to open files, Ctrl+F to find, Ctrl+Z to undo, Ctrl+Y to redo, and Tab or Shift+Tab to indent or outdent.
 - **Save** or Ctrl/Cmd+S formats the active Python buffer with Ruff. Background draft storage preserves exactly what you typed. Browser storage is specific to the host and port. Download a file or the workspace ZIP to keep a backup.
-- **Run** checks the active tab. With multiple files open, choose **Files → Pin as run target** to keep running one script while editing its helpers. The first run of edited or imported Python after opening files or reloading asks you to trust the workspace. The console shows output and tracebacks. **Files → Export .seq** downloads the inspected sequence.
+- Opening a file replaces a matching tab. Undo the replacement in that tab with Ctrl+Z. **Files → Restore last removed file** recovers the most recent removal until you reload.
+- **Run** checks the active tab. With multiple files open, choose **Files → Pin as run target** to keep running one script while editing its helpers. Edited and imported Python runs immediately when you select Run or Simulate. Only run code you trust. The console shows output and tracebacks. **Files → Export .seq** downloads the inspected sequence.
 
 ![Definition of radial_flash_kernel in the read-only library viewer](screenshots/source.png)
 
