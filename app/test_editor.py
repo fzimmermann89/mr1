@@ -86,3 +86,16 @@ class EditorTest(unittest.TestCase):
         self.assertEqual(language(payload)['result'], 'flip = 10\n')
         with self.assertRaises(ValueError):
             language({**payload, 'files': {'scan.py': 'flip = ('}})
+
+    def test_pyright_restart(self) -> None:
+        """A terminated language server releases its files and accepts new buffers."""
+        import language as service
+
+        request = {'files': {'scan.py': 'x = 1'}, 'entry': 'scan.py', 'method': 'diagnostics'}
+        service.language(request)
+        previous = service._session
+        self.assertIsNotNone(previous)
+        previous.process.kill()
+        previous.process.wait(timeout=5)
+        self.assertEqual(service.language(request)['result'], [])
+        self.assertFalse(previous.root.exists())

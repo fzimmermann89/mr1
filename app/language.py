@@ -11,7 +11,8 @@ import tempfile
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Lock, Thread
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 ROOT = Path(__file__).resolve().parent
 PACKAGE = (ROOT.parent / 'src/mr1').resolve()
@@ -44,7 +45,8 @@ class Pyright:
         self.root = Path(self.directory.name)
         self.files: dict[str, str] = {}
         self.version = 0
-        self.responses: Queue[dict] = Queue()
+        self.responses: Queue[dict | None] = Queue()
+        self.write_lock = Lock()
         self.process = subprocess.Popen(
             ['node', str(ROOT / 'node_modules/pyright/langserver.index.js'), '--stdio'],
             cwd=self.root,
@@ -52,7 +54,8 @@ class Pyright:
             stdout=subprocess.PIPE,
         )
         atexit.register(self.close)
-        Thread(target=self.read, daemon=True).start()
+        self.reader = Thread(target=self.read, daemon=True)
+        self.reader.start()
         self.call(
             'initialize',
             {
@@ -86,8 +89,10 @@ class Pyright:
 
     def close(self) -> None:
         """Release the subprocess and staged sources on server shutdown."""
-        self.process.terminate()
-        self.process.wait()
+        atexit.unregister(self.close)
+        self.process.kill()
+        self.process.wait(timeout=3)
+        self.reader.join(timeout=3)
         if self.process.stdin:
             self.process.stdin.close()
         if self.process.stdout:
@@ -96,6 +101,16 @@ class Pyright:
 
     def read(self) -> None:
         """Queue replies and acknowledge diagnostic registration and refresh requests."""
+        try:
+            self._read_frames()
+        except (ValueError, OSError):
+            # A truncated frame makes the stream unusable.
+            self.process.kill()
+        finally:
+            self.responses.put(None)
+
+    def _read_frames(self) -> None:
+        """Read complete LSP frames until Pyright closes the pipe."""
         stream = self.process.stdout
         assert stream is not None
         while line := stream.readline():
@@ -104,7 +119,10 @@ class Pyright:
             size = int(line.split(b':')[1])
             while stream.readline().strip():
                 pass
-            message = json.loads(stream.read(size))
+            payload = stream.read(size)
+            if len(payload) != size:
+                return
+            message = json.loads(payload)
             if 'id' not in message:
                 continue
             if 'method' not in message:
@@ -126,18 +144,28 @@ class Pyright:
         payload = json.dumps({'jsonrpc': '2.0', **message}).encode()
         stream = self.process.stdin
         assert stream is not None
-        stream.write(f'Content-Length: {len(payload)}\r\n\r\n'.encode() + payload)
-        stream.flush()
+        with self.write_lock:
+            try:
+                stream.write(f'Content-Length: {len(payload)}\r\n\r\n'.encode() + payload)
+                stream.flush()
+            except OSError:
+                self.process.kill()
+                raise
 
     def call(self, method: str, params: dict) -> dict | list | None:
         """Only one client request is in flight at a time."""
         self.version += 1
         self.notify(method, params, id=self.version)
         try:
-            while (reply := self.responses.get(timeout=15))['id'] != self.version:
-                continue
+            reply = self.responses.get(timeout=15)
         except Empty as exc:
+            self.process.kill()
+            self.process.wait(timeout=3)
             raise ValueError('Pyright did not respond.') from exc
+        if reply is None or reply['id'] != self.version:
+            self.process.kill()
+            self.process.wait(timeout=3)
+            raise ValueError('Pyright disconnected.')
         if 'error' in reply:
             raise ValueError(reply['error']['message'])
         return reply.get('result')
@@ -159,9 +187,10 @@ class Pyright:
             else:
                 self.notify('textDocument/didOpen', {'textDocument': {**doc, 'languageId': 'python', 'text': text}})
         # Pyright caches directory listings across requests.
-        if self.files and files.keys() != self.files.keys():
-            self.call('workspace/executeCommand', {'command': 'pyright.restartserver', 'arguments': []})
+        changed = self.files and files.keys() != self.files.keys()
         self.files = files.copy()
+        if changed:
+            self.call('workspace/executeCommand', {'command': 'pyright.restartserver', 'arguments': []})
 
 
 _session: Pyright | None = None
@@ -192,7 +221,10 @@ def language(request: dict) -> dict:
     if method not in METHODS:
         raise ValueError('Unknown editor action.')
     with LOCK:
-        if _session is None or _session.process.poll() is not None:
+        if _session is not None and _session.process.poll() is not None:
+            _session.close()
+            _session = None
+        if _session is None:
             _session = Pyright()
         session = _session
         session.sync(files)
@@ -205,7 +237,7 @@ def language(request: dict) -> dict:
         if method == 'definition':
             locations = []
             for location in result or []:
-                path = Path(unquote(urlparse(location['uri']).path)).resolve()
+                path = Path(url2pathname(urlparse(location['uri']).path)).resolve()
                 if is_package_source(path):
                     locations.append(
                         {

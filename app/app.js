@@ -219,6 +219,7 @@ function invalidate() {
 function changesPending() {
   const progress = job ? "Running previous version…" : "";
   status(progress);
+  $("message").title = "";
   $("message").textContent = progress;
   $("empty").textContent = progress || "Run to inspect your changes.";
 }
@@ -363,9 +364,9 @@ $("files").onchange = async (e) => {
     run();
   } else showCode();
 };
-function download(name, text) {
+function download(name, text, type = "text/plain") {
   const a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
+  a.href = URL.createObjectURL(new Blob([text], { type }));
   a.download = name;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
@@ -378,6 +379,7 @@ $("zip").onclick = () =>
         Object.entries(files()).map(([name, value]) => [name, strToU8(value)]),
       ),
     ),
+    "application/zip",
   );
 $("download").onclick = () => download(active, models.get(active).getValue());
 $("export").onclick = () =>
@@ -490,6 +492,7 @@ function showImages(data) {
 async function execute(path, payload, message, display) {
   const version = revision;
   job = crypto.randomUUID();
+  $("message").title = "";
   enable();
   $("log").textContent = message;
   const start = performance.now();
@@ -554,7 +557,8 @@ function inspect() {
         entry + " · " + data.blocks.length + " blocks · " + elapsed,
         summary,
         ...data.issues.map(
-          (i) => i.block + " · " + i.event + "." + i.field + " · " + i.message,
+          ({ block, event, field, message }) =>
+            `${block < 0 ? "Sequence" : block} · ${event}.${field} · ${message}`,
         ),
         ...data.notes,
         data.log,
@@ -602,6 +606,7 @@ async function run() {
 $("run").onclick = run;
 editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, run);
 $("size").onchange = () => {
+  $("message").title = "";
   if ($("images").childElementCount && !$("run").disabled)
     $("message").textContent = "";
   enable();
@@ -693,14 +698,17 @@ async function init() {
     saved = JSON.parse((draft ? sessionStorage : localStorage).getItem(key));
   } catch {}
   for (const item of Object.values(catalog)) originals.add(item.code);
+  if (!Object.keys(saved?.files || {}).length) saved = null;
   if (draft && !saved) {
     const snapshot = await post("/api/read", { draft });
     saved = { files: snapshot.files, active: snapshot.entry };
   }
   const project = saved?.files || { [entry]: catalog.radial_flash.code };
   for (const [name, text] of Object.entries(project)) add(name, text);
-  pinned = saved?.pinned;
-  activate(saved?.active || entry);
+  pinned = models.has(saved?.pinned) ? saved.pinned : undefined;
+  activate(
+    models.has(saved?.active) ? saved.active : models.keys().next().value,
+  );
   if (draft) {
     document.title = target() + " · Draft · MR1";
     $("empty").textContent = "Temporary draft · Run to inspect " + target();

@@ -88,3 +88,46 @@ seq.add_block(
         self.assertGreater(scan['blocks'][0]['stats']['gy'][0], 0.1)
         self.assertLess(max((abs(v) for _, v in scan['waves'][1]), default=0), 1e-5)
         self.assertTrue(scan['source'])
+
+    def test_rotated_step(self) -> None:
+        """A zero-duration ramp has two corners and unbounded slew after rotation."""
+        from pathlib import Path
+
+        from worker import inspect_sequence
+
+        import mr1.seq as mr
+
+        seq = mr.Sequence()
+        grad = mr.make_trapezoid('x', flat_area=10, flat_time=1e-3)
+        grad.rise_time.zero_()
+        grad.fall_time.zero_()
+        seq.add_block(grad, mr.make_rotation(phi=0.0))
+        scan = inspect_sequence(seq, Path('step.py'))
+        times, amplitudes = zip(*scan['waves'][1], strict=True)
+        self.assertEqual(times, (0, 0, 1, 1))
+        self.assertEqual(amplitudes[1], amplitudes[2])
+        self.assertGreater(amplitudes[1], 0)
+        self.assertIsNone(scan['blocks'][0]['stats']['gx'][1])
+
+    def test_nonfinite(self) -> None:
+        """An invalid gradient still returns the checker's issue in valid JSON."""
+        code = """
+import mr1.seq as mr
+seq = mr.Sequence()
+grad = mr.make_trapezoid('x', flat_area=10, flat_time=1e-3)
+grad.amplitude.fill_(float('nan'))
+seq.add_block(grad)
+"""
+        scan = run({'files': {'bad.py': code}, 'entry': 'bad.py'})
+        self.assertTrue(any('not finite' in issue['message'] for issue in scan['issues']))
+        self.assertFalse(scan['waves'][1])
+        self.assertIsNone(scan['source'])
+
+    def test_cancel(self) -> None:
+        """A cancelled worker must stop before a long script returns."""
+        from threading import Event
+
+        cancel = Event()
+        cancel.set()
+        with self.assertRaisesRegex(ValueError, 'Cancelled'):
+            run({'files': {'slow.py': 'import time; time.sleep(10)'}, 'entry': 'slow.py'}, cancel)

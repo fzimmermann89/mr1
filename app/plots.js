@@ -60,7 +60,7 @@ function lowerBound(array, time, getTime) {
   return lo;
 }
 const atPoint = (p) => p[0],
-  atSample = (t) => t,
+  adcEnd = (block) => block.adcStart + block.samples,
   atBlock = (b) => b.start;
 function interpolate(points, t) {
   const i = lowerBound(points, t, atPoint);
@@ -96,7 +96,7 @@ function timeline() {
   }
   const rough = span / Math.max(2, width / 78),
     power = 10 ** Math.floor(Math.log10(rough));
-  const step = power * [1, 2, 5, 10].find((n) => n * power >= rough);
+  const step = power * ([1, 2, 5].find((n) => n * power >= rough) || 10);
   c.textAlign = "center";
   c.fillStyle = ink;
   for (let t = Math.ceil(left / step) * step; t <= left + span; t += step) {
@@ -155,7 +155,7 @@ function timeline() {
       for (let j = first; j < last; j++) {
         const block = data.blocks[j];
         if (!block.samples) continue;
-        const offset = lowerBound(data.adc, block.start - 1e-7, atSample);
+        const offset = block.adcStart;
         const pitch = (block.dwell * width) / span / 1000;
         const x0 = x(data.adc[offset]) - pitch / 2;
         c.fillStyle = color + "4d";
@@ -262,7 +262,7 @@ function trajectory() {
   const limit =
     points.reduce((m, p) => Math.max(m, Math.abs(p[a]), Math.abs(p[b])), 0) ||
     1;
-  const scale = Math.min(w - 76, h - 42) / 2 / limit;
+  const scale = Math.max(0, Math.min(w - 76, h - 42)) / 2 / limit;
   const cx = w / 2,
     cy = h / 2;
   line(c, cx - scale * limit - 7, cy, cx + scale * limit + 7, cy, zero);
@@ -289,19 +289,14 @@ function trajectory() {
         distance = d;
       }
     });
-    if (nearest >= 0)
-      select(lowerBound(data.blocks, data.adc[nearest], atBlock) - 1);
+    if (nearest >= 0) select(lowerBound(data.blocks, nearest + 1, adcEnd));
   };
   const highlight = [];
   c.fillStyle = dotColor;
   points.forEach((p, i) => {
     const x = cx + scale * p[a],
       y = cy - scale * p[b];
-    if (
-      data.adc[i] >= block.start &&
-      data.adc[i] < block.start + block.duration
-    )
-      highlight.push([x, y]);
+    if (i >= block.adcStart && i < adcEnd(block)) highlight.push([x, y]);
     else c.fillRect(x - 0.75, y - 0.75, 1.5, 1.5);
   });
   c.fillStyle = "#3b82f6";
@@ -320,12 +315,7 @@ function select(n, center = true) {
     ["Start", b.start.toFixed(3) + " ms"],
     ["Duration", b.duration.toFixed(3) + " ms"],
 
-    [
-      "Events",
-      b.events
-        .map((e) => channels.find((c) => c.toLowerCase() === e))
-        .join(" · ") || "Delay",
-    ],
+    ["Events", "Delay"],
     ...(b.labels.length ? [["Labels", b.labels.join(" · ")]] : []),
     ...(b.samples
       ? [["ADC", b.samples + " × " + Number(b.dwell.toPrecision(5)) + " µs"]]
@@ -334,7 +324,7 @@ function select(n, center = true) {
       "G" + axis[1] + " peak / slew",
       Number(peak.toPrecision(3)) +
         " mT/m · " +
-        Number(slew.toPrecision(3)) +
+        (slew === null ? "∞" : Number(slew.toPrecision(3))) +
         " T/m/s",
     ]),
   ];
@@ -408,6 +398,7 @@ $("wave").onpointermove = (e) => {
   pan(gesture.time - mid * span);
 };
 $("wave").onpointerup = (e) => {
+  if (!pointers.has(e.pointerId)) return;
   if (!gesture.moved) {
     const t = left + ratio(e) * span;
     const i = lowerBound(data.blocks, t, atBlock);
@@ -441,6 +432,12 @@ new ResizeObserver(trajectory).observe($("trajectory"));
 /** Reset the viewport and channel scales for a newly inspected sequence. */
 export function render(result) {
   data = result;
+  // ADC and trajectory samples follow block order even at shared time boundaries.
+  let offset = 0;
+  for (const block of data.blocks) {
+    block.adcStart = offset;
+    offset += block.samples;
+  }
   left = 0;
   span = Math.min(
     matchMedia("(max-width: 560px)").matches ? 13 : 25,

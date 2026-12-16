@@ -64,3 +64,39 @@ class DraftTest(unittest.TestCase):
             process('/api/simulate', self.project, '')
         worker.assert_called_once()
         self.assertFalse(JOBS)
+
+    def test_busy_and_cancel(self) -> None:
+        """Even when both slots are taken a client can cancel its own job."""
+        from threading import Event
+
+        with patch.dict(JOBS, {'a': Event(), 'b': Event()}):
+            with self.assertRaisesRegex(ValueError, 'busy'):
+                process('/api/inspect', self.project, '')
+            process('/cancel', {'job': 'a'}, '')
+            self.assertTrue(JOBS['a'].is_set())
+            self.assertFalse(JOBS['b'].is_set())
+
+    def test_client_refresh(self) -> None:
+        """Retry an expired session once and preserve worker error messages."""
+        import io
+        from unittest.mock import Mock
+
+        def response(status: int, data: bytes) -> Mock:
+            return Mock(status=status, read=io.BytesIO(data).read, getheader=lambda _: 'session=new; HttpOnly')
+
+        client = App('test', port=8080)
+        client.headers['Cookie'] = 'session=old'
+        connection = Mock()
+        connection.getresponse.side_effect = [
+            response(401, b'{}'),
+            response(200, b'{"token":"new"}'),
+            response(400, b'{"error":"bad timing"}'),
+        ]
+        with (
+            patch.object(client, 'connection', return_value=connection),
+            self.assertRaisesRegex(ValueError, 'bad timing'),
+        ):
+            client.inspect('key')
+        login = connection.request.call_args_list[1]
+        self.assertNotIn('Cookie', login.kwargs['headers'])
+        self.assertEqual(client.headers['X-MR1-Token'], 'new')

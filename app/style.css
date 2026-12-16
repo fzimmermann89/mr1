@@ -364,14 +364,19 @@ footer button,
 footer,
 #metrics {
   border-top: 1px solid var(--line);
-  height: 28px;
+  min-height: 28px;
   flex: none;
   padding: 0 12px;
   gap: 16px;
   font-size: 11px;
   color: var(--muted);
 }
+#metrics {
+  flex-wrap: wrap;
+  row-gap: 0;
+}
 footer {
+  height: 28px;
   padding-left: 5px;
   gap: 10px;
 }
@@ -401,6 +406,7 @@ footer button svg {
   color: var(--bad);
 }
 #metrics div {
+  white-space: nowrap;
   gap: 6px;
 }
 #metrics b {
@@ -616,33 +622,6 @@ img {
   object-fit: contain;
   image-rendering: pixelated;
 }
-@media (max-width: 1120px) {
-  #position,
-  kbd {
-    display: none;
-  }
-  #metrics {
-    gap: 10px;
-  }
-  #bottom {
-    grid-template-columns: 1.1fr 1fr;
-  }
-}
-@media (max-width: 940px) {
-  #language {
-    display: none;
-  }
-  #metrics {
-    gap: 7px;
-    padding: 0 6px;
-  }
-  .panel .bar {
-    padding: 0 5px;
-  }
-  #bottom {
-    grid-template-columns: 1.2fr 1fr;
-  }
-}
 #code,
 #panels {
   display: none;
@@ -728,9 +707,62 @@ img {
   display: block;
   color: var(--muted);
 }
+#trajectory {
+  cursor: crosshair;
+}
+.running header {
+  position: relative;
+}
+.running header:after {
+  content: "";
+  position: absolute;
+  bottom: -1px;
+  left: 0;
+  height: 2px;
+  background: linear-gradient(
+    to right,
+    transparent,
+    var(--accent),
+    transparent
+  );
+  width: 100%;
+  background-size: 50% 100%;
+  background-repeat: no-repeat;
+  animation: progress 1.5s linear infinite;
+  pointer-events: none;
+}
+@keyframes progress {
+  from {
+    background-position: -100% 0;
+  }
+  to {
+    background-position: 200% 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .running header:after {
+    animation: none;
+    background: var(--accent);
+  }
+}
+.running #images:empty:after {
+  content: "Processing…";
+}
 @media (max-height: 820px) {
   dl div {
     min-height: 22px;
+  }
+}
+@media (max-width: 1120px) {
+  #position,
+  kbd {
+    display: none;
+  }
+  #metrics {
+    gap: 10px;
+  }
+  #bottom {
+    grid-template-columns: 1.1fr 1fr;
   }
 }
 @media (max-width: 1060px) {
@@ -739,6 +771,21 @@ img {
   }
   #tabs button {
     padding: 0 8px;
+  }
+}
+@media (max-width: 940px) {
+  #language {
+    display: none;
+  }
+  #metrics {
+    gap: 7px;
+    padding: 0 6px;
+  }
+  .panel .bar {
+    padding: 0 5px;
+  }
+  #bottom {
+    grid-template-columns: 1.2fr 1fr;
   }
 }
 /* Narrow layouts show one workspace view at a time. */
@@ -973,6 +1020,22 @@ img {
     margin-left: 5px;
   }
 }
+@media (max-width: 540px) {
+  #metrics {
+    display: grid;
+    grid-template-columns: repeat(3, auto);
+    gap: 1px 5px;
+  }
+  #metrics button {
+    justify-self: end;
+  }
+  #metrics div {
+    font-size: 10px;
+  }
+  #details dd {
+    font-size: 11px;
+  }
+}
 @media (max-width: 370px) {
   header {
     padding: 3px;
@@ -993,74 +1056,5 @@ img {
   }
   #wave-tools #cursor {
     font-size: 9px;
-  }
-}
-#trajectory {
-  cursor: crosshair;
-}
-#metrics {
-  height: auto;
-  min-height: 28px;
-  flex-wrap: wrap;
-  row-gap: 0;
-}
-#metrics div {
-  white-space: nowrap;
-}
-#matches {
-  display: inline;
-}
-.running header {
-  position: relative;
-}
-.running header:after {
-  content: "";
-  position: absolute;
-  bottom: -1px;
-  left: 0;
-  height: 2px;
-  background: linear-gradient(
-    to right,
-    transparent,
-    var(--accent),
-    transparent
-  );
-  width: 100%;
-  background-size: 50% 100%;
-  background-repeat: no-repeat;
-  animation: progress 1.5s linear infinite;
-  pointer-events: none;
-}
-@keyframes progress {
-  from {
-    background-position: -100% 0;
-  }
-  to {
-    background-position: 200% 0;
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .running header:after {
-    animation: none;
-    background: var(--accent);
-  }
-}
-.running #images:empty:after {
-  content: "Processing…";
-}
-@media (max-width: 540px) {
-  #metrics {
-    display: grid;
-    grid-template-columns: repeat(3, auto);
-    gap: 1px 5px;
-  }
-  #metrics button {
-    justify-self: end;
-  }
-  #metrics div {
-    font-size: 10px;
-  }
-  #details dd {
-    font-size: 11px;
   }
 }

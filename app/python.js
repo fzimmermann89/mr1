@@ -196,7 +196,10 @@ export function connectPython({
       id = ++revision;
     clearTimeout(timer);
     definition.hidden = !python(model);
-    if (!python(model) || !bar.hidden) return;
+    if (!python(model) || !bar.hidden) {
+      indicator.textContent = indicator.title = "";
+      return;
+    }
     timer = setTimeout(async () => {
       try {
         const issues = await send("diagnostics", model);
@@ -245,7 +248,7 @@ export function connectPython({
             { range: model.getFullModelRange(), text },
           ]);
           editor.pushUndoStop();
-          editor.setPosition(cursor);
+          if (cursor) editor.setPosition(cursor);
         }
       }
       persist();

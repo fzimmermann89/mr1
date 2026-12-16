@@ -44,15 +44,23 @@ def gradients(block: Block) -> dict[str, tuple[np.ndarray, np.ndarray]]:
     }
     if not corners or block.rotation is None:
         return corners
-    times = np.unique(np.concatenate([t for t, _ in corners.values()]))
-    axes = ('gz', 'gy', 'gx')  # MR2 rotation matrices use z, y, x order.
-    logical = np.stack(
-        [
-            np.interp(times, *corners[axis], left=0, right=0) if axis in corners else np.zeros_like(times)
-            for axis in axes
-        ]
-    )
-    played = block.rotation.as_matrix().reshape(3, 3).numpy() @ logical
+    # At a step the same time has two distinct values. Keep both sides when
+    # merging the channel grids, then rotate the synchronized corner vectors.
+    grid = np.unique(np.concatenate([t for t, _ in corners.values()]))
+    edges = np.unique(np.concatenate([t[:-1][np.diff(t) == 0] for t, _ in corners.values()]))
+    times = np.sort(np.concatenate((grid, edges)))
+    axes = ('gx', 'gy', 'gz')
+    logical = np.zeros((3, len(times)))
+    for i, axis in enumerate(axes):
+        if axis not in corners:
+            continue
+        t, v = corners[axis]
+        logical[i] = np.interp(times, t, v, left=0, right=0)
+        # Interpolation at duplicate knots gives the right-hand value.
+        jumps = np.flatnonzero(np.diff(t) == 0)
+        logical[i, np.searchsorted(times, t[jumps])] = v[jumps]
+    matrix = block.rotation.as_matrix().reshape(3, 3).numpy()
+    played = matrix[::-1, ::-1] @ logical  # MR2 uses z, y, x order.
     return {axis: (times, v) for axis, v in zip(axes, played, strict=True) if np.any(v)}
 
 
@@ -65,6 +73,7 @@ def inspect_sequence(seq: Sequence, path: Path) -> dict:
     errors = seq.check(interpreter=None)
     gamma = effective_system(seq).gamma
     waves: dict[str, list] = {axis: [] for axis in ('rf', 'gx', 'gy', 'gz')}
+    notes = []
     blocks = []
     time = 0.0
     for number, block in enumerate(seq):
@@ -79,17 +88,24 @@ def inspect_sequence(seq: Sequence, path: Path) -> dict:
             if not rf.explicit:
                 t = np.repeat(np.arange(len(samples) + 1) * float(rf.dwell), 2)[1:-1]
                 samples = np.repeat(samples, 2)
-            waves['rf'].append(
-                np.column_stack(((start + np.r_[0, t, float(rf.duration)]) * 1000, np.r_[0, samples, 0]))
-            )
+            if len(t) and np.isfinite(samples).all() and np.isfinite(t).all():
+                waves['rf'].append(
+                    np.column_stack(((start + np.r_[t[0], t, float(rf.duration)]) * 1000, np.r_[0, samples, 0]))
+                )
+            else:
+                notes.append(f'Block {number}: omitted non-finite RF waveform.')
         for axis, (times, values) in gradients(block).items():
             events.append(axis)
+            if not np.isfinite(times).all() or not np.isfinite(values).all():
+                notes.append(f'Block {number}: omitted non-finite {axis} waveform.')
+                continue
             values = values.astype(np.float64)
             dt = np.diff(times)
-            slope = np.divide(np.diff(values), dt, out=np.zeros_like(dt), where=dt > 0)
+            dv = np.diff(values)
+            slope = np.divide(dv, dt, out=np.zeros_like(dt), where=dt > 0)
             stats[axis] = [
                 float(np.max(np.abs(values))) * 1000 / abs(gamma),
-                float(np.max(np.abs(slope), initial=0)) / abs(gamma),
+                None if np.any((dt == 0) & (dv != 0)) else float(np.max(np.abs(slope), initial=0)) / abs(gamma),
             ]
             waves[axis].append(np.column_stack(((time + times) * 1000, values * (1000 / gamma))))
         if (adc := block.adc) is not None:
@@ -109,17 +125,19 @@ def inspect_sequence(seq: Sequence, path: Path) -> dict:
         time += duration
     if time <= 0:
         raise ValueError('The sequence must have positive duration.')
-    notes = []
     adc_times = seq.adc_times().samples
     trajectory = []
     if len(adc_times):
         try:
-            trajectory = seq.calculate_kspace().k_adc.T.numpy().round(6).tolist()
+            points = seq.calculate_kspace().k_adc.T.numpy()
+            if not np.isfinite(points).all():
+                raise ValueError('Non-finite ADC coordinates.')
+            trajectory = points.round(6).tolist()
         except (ValueError, RuntimeError) as exc:
             notes.append(f'Trajectory unavailable: {exc}')
     source = None
     if path.suffix == '.seq':
-        source = path.read_text()
+        source = path.read_text(encoding='utf-8')
     elif not errors:
         try:
             source = format_sequence(seq)
@@ -130,7 +148,9 @@ def inspect_sequence(seq: Sequence, path: Path) -> dict:
         'timing': {
             key: float(seq.definitions[key]) * 1000
             for key in ('TE', 'TR')
-            if key in seq.definitions and isinstance(seq.definitions[key], (float, int))
+            if key in seq.definitions
+            and isinstance(seq.definitions[key], (float, int))
+            and np.isfinite(seq.definitions[key])
         },
         'waves': [np.concatenate(parts).round(8).tolist() if parts else [] for parts in waves.values()],
         'adc': (adc_times.numpy() * 1000).round(8).tolist(),
@@ -205,4 +225,4 @@ if __name__ == '__main__':
     size = int(sys.argv[2])
     output = Path(sys.argv[3])
     result = simulate(entry, size) if size else inspect_sequence(load(entry), entry)
-    output.write_text(json.dumps(result, allow_nan=False, default=lambda value: value.item()))
+    output.write_text(json.dumps(result, allow_nan=False, default=lambda value: value.item()), encoding='utf-8')

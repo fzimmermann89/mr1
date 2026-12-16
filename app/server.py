@@ -127,7 +127,7 @@ def run(request: dict, cancel: Event | None = None) -> dict:
             raise ValueError(f'{log}\n{reason}')
         if process.returncode or not output.exists():
             raise ValueError(log or f'Worker exited with status {process.returncode}')
-        return {**json.loads(output.read_text()), 'log': log}
+        return {**json.loads(output.read_text(encoding='utf-8')), 'log': log}
 
 
 def process(path: str, request: dict, origin: str) -> dict:
@@ -201,7 +201,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def authorize(self) -> bool:
         """Require a session established through the login endpoint."""
-        if sessions.read(self.headers.get('Cookie', '')):
+        if self.server.sessions.read(self.headers.get('Cookie', '')):
             return True
         if self.command == 'GET' and self.path == '/':
             self.respond((ROOT / 'login.html').read_bytes(), 'text/html; charset=utf-8')
@@ -245,9 +245,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         """Require a browser Origin and a non-simple request. Never enable CORS."""
         origin = self.origin()
-        if not origin or self.headers.get('Origin') != origin or self.headers.get('Content-Type') != 'application/json':
+        if not origin or self.headers.get('Origin') != origin or self.headers.get_content_type() != 'application/json':
             self.send_error(403)
             return
+        sessions = self.server.sessions
         if self.path == '/login':
             status = sessions.check(self.headers.get('Authorization', ''))
             cookie = sessions.update(sessions.read(self.headers.get('Cookie', '')), login=True) if status == 200 else ''
@@ -292,7 +293,7 @@ class App:
     def __init__(self, password: str | None = None, port: int | None = None, *, url: str | None = None):
         """Use an explicit endpoint or read the MR1_APP settings from the environment."""
         if url is None and port is None:
-            url = os.environ.get('MR1_APP_URL')
+            url = os.environ.get('MR1_APP_URL') or None
         if url is None:
             port = port or int(os.environ.get('MR1_APP_PORT', '8000'))
             url = f'http://127.0.0.1:{port}'
@@ -311,6 +312,7 @@ class App:
         self.host = target.hostname
         self.port = target.port or self.connection.default_port
         self.password = password or os.environ['MR1_APP_PASSWORD']
+        self._login_lock = Lock()
         self.headers = {
             'Origin': f'{target.scheme}://{self.host}'
             + (f':{self.port}' if self.port != self.connection.default_port else ''),
@@ -319,20 +321,24 @@ class App:
 
     def _request(self, path: str, payload: dict | None = None) -> dict:
         """Retry only a rejected session, before the server has started a job."""
-        if 'Cookie' not in self.headers:
-            self._login()
+        headers = self.headers
         for attempt in range(2):
+            if attempt or 'Cookie' not in headers:
+                # A concurrent request may already have refreshed these credentials.
+                with self._login_lock:
+                    if headers is self.headers:
+                        self._login()
+                    headers = self.headers
             conn = self.connection(self.host, self.port, timeout=390)
             try:
                 conn.request(
                     'GET' if payload is None else 'POST',
                     path,
                     None if payload is None else json.dumps(payload).encode(),
-                    self.headers,
+                    headers,
                 )
                 response = conn.getresponse()
-                if response.status == 401 and not attempt:
-                    self._login()
+                if response.status == 401:
                     continue
                 if response.status not in (200, 400):
                     raise ValueError(f'App returned HTTP {response.status}.')
@@ -349,12 +355,16 @@ class App:
         auth = base64.b64encode(f'mr1:{self.password}'.encode()).decode()
         conn = self.connection(self.host, self.port, timeout=10)
         try:
-            conn.request('POST', '/login', headers={**self.headers, 'Authorization': 'Basic ' + auth})
+            headers = {'Origin': self.headers['Origin'], 'Content-Type': 'application/json'}
+            conn.request('POST', '/login', headers={**headers, 'Authorization': 'Basic ' + auth})
             response = conn.getresponse()
             if response.status != 200:
                 raise ValueError(f'App sign-in failed (HTTP {response.status}).')
-            self.headers['Cookie'] = response.getheader('Set-Cookie').split(';')[0]
-            self.headers['X-MR1-Token'] = json.load(response)['token']
+            self.headers = {
+                **headers,
+                'Cookie': response.getheader('Set-Cookie').split(';')[0],
+                'X-MR1-Token': json.load(response)['token'],
+            }
         finally:
             conn.close()
 
@@ -458,7 +468,7 @@ if __name__ == '__main__':
     suffix = '' if port == (443 if args.cert else 80) else f':{port}'
     names = ('127.0.0.1', 'localhost') if local else (host,)
     server.origins = {name + suffix: f'{scheme}://{name}{suffix}' for name in names}
-    sessions = Sessions(password, port, secure=bool(args.cert))
+    server.sessions = Sessions(password, port, secure=bool(args.cert))
     del password
     sys.stderr.write(f'Open {scheme}://{host}{suffix}/ • Username: mr1 • Only run trusted Python files.\n')
     server.serve_forever()

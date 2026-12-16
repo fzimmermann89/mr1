@@ -68,14 +68,15 @@ class SessionsTest(unittest.TestCase):
             )
             raw = (
                 f'{method} {route} HTTP/1.1\r\nHost: localhost:8000\r\nOrigin: {origin}\r\n'
-                f'Content-Type: application/json\r\n{headers}\r\n'
+                f'Content-Type: application/json; charset=utf-8\r\n{headers}\r\n'
             )
             stream.makefile.return_value = io.BytesIO(raw.encode())
-            with (
-                patch.object(server, 'sessions', self.sessions, create=True),
-                patch.object(server.Handler, 'log_message'),
-            ):
-                server.Handler(stream, ('127.0.0.1', 12345), Mock(origins={'localhost:8000': 'http://localhost:8000'}))
+            with patch.object(server.Handler, 'log_message'):
+                server.Handler(
+                    stream,
+                    ('127.0.0.1', 12345),
+                    Mock(sessions=self.sessions, origins={'localhost:8000': 'http://localhost:8000'}),
+                )
             return b''.join(call.args[0] for call in stream.sendall.call_args_list)
 
         self.assertNotIn(server.TOKEN.encode(), request('/'))
