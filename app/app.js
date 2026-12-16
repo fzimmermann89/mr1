@@ -327,6 +327,9 @@ $("remove").onclick = () => {
   showCode();
 };
 $("open").onclick = () => $("files").click();
+editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyO, () =>
+  $("open").click(),
+);
 $("files").onchange = async (e) => {
   const input = [...e.target.files];
   e.target.value = "";
@@ -702,20 +705,6 @@ async function init() {
 init().catch((err) => {
   $("empty").textContent = "Could not load the workspace. " + err.message;
 });
-for (const control of $("keys").children) {
-  control.onpointerdown = (e) => e.preventDefault();
-  control.onclick = () => {
-    const actions = {
-      tab: "tab",
-      outdent: "outdent",
-      suggest: "editor.action.triggerSuggest",
-      undo: "undo",
-      redo: "redo",
-    };
-    editor.focus();
-    editor.trigger("phone", actions[control.dataset.key], {});
-  };
-}
 function mobileSizing() {
   if (active) enable();
   editor.updateOptions({

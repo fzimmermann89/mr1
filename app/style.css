@@ -644,7 +644,6 @@ img {
   }
 }
 #code,
-#keys,
 #panels {
   display: none;
 }
@@ -823,8 +822,7 @@ img {
   }
   .bar button,
   .options select,
-  #projection,
-  #keys button {
+  #projection {
     height: 36px;
     min-width: 36px;
   }
@@ -848,17 +846,6 @@ img {
   }
   #sim {
     min-height: 435px;
-  }
-  #keys {
-    display: flex;
-    padding: 3px;
-    background: var(--bg);
-    border-top: 1px solid var(--line);
-  }
-  #keys button {
-    flex: 1;
-    font-size: 12px;
-    padding: 0 3px;
   }
   #language {
     display: inline;

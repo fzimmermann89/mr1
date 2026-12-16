@@ -32,6 +32,7 @@ The starter opens an editable copy of `radial_flash.py`. Change `flip_angle` in 
 - **Library** searches the sequence functions in this checkout's [MR1 library](../docs/library.md). Select a name to open the library file exactly as written and run it in isolation from your other files. The main section uses smaller preview settings for some parameters. Importing the file from another script skips that section. Your edits stay in the workspace. Reopening an edited example creates a fresh numbered copy.
 - **Files → Open files** accepts one or more `.py` or `.seq` files. Files share one flat temporary directory, so sibling imports work. Each run starts a new Python interpreter. Assign an `mr1.seq.Sequence` to `seq` or `sequence`, or write a single `.seq` in the working directory.
 - Pyright provides completion (Ctrl+Space), signature help, hover documentation, inline diagnostics and go-to-definition across workspace files and MR1. Ctrl-click or Cmd-click an import or function, press F12, or place the cursor on a name and tap **Go to definition** (`</>`). Definitions in the example itself remain editable. Imported MR1 sources open read-only at the definition. **Back** retraces jumps and **×** returns to the editable file. Looking at library definitions leaves the run target and plots unchanged.
+- With the editor focused on Windows, use Ctrl+O to open files, Ctrl+F to find, Ctrl+Z to undo, Ctrl+Y to redo, and Tab or Shift+Tab to indent or outdent.
 - **Save** or Ctrl/Cmd+S formats the active Python buffer with Ruff. Background draft storage preserves exactly what you typed. Browser storage is specific to the host and port. Download a file or the workspace ZIP to keep a backup.
 - **Run** checks the active tab. With multiple files open, choose **Files → Pin as run target** to keep running one script while editing its helpers. The first run of edited or imported Python after opening files or reloading asks you to trust the workspace. The console shows output and tracebacks. **Files → Export .seq** downloads the inspected sequence.
 
@@ -51,7 +52,7 @@ MR1 checks timing and gradient limits with `seq.check(interpreter=None)`. The ch
 
 <img src="screenshots/library.png" width="30%" alt="MR1 library on a phone"> <img src="screenshots/phone.png" width="30%" alt="Phone sequence viewer"> <img src="screenshots/spiral.png" width="30%" alt="Spiral reconstruction on a phone">
 
-Use **Code**, **Sequence** and **Simulation** to switch views. The Code view adds touch controls for indentation, undo, redo and suggestions. In the Sequence view, switch between the trajectory and the selected block below the overview.
+Use **Code**, **Sequence** and **Simulation** to switch views. In the Sequence view, switch between the trajectory and the selected block below the overview.
 
 For a phone on a different device, use a private SSH tunnel with the same local and remote port, e.g. `ssh -N -L 8000:127.0.0.1:8000 user@host` in an SSH client on the phone. Open the loopback URL in the phone browser and sign in.
 

@@ -65,7 +65,6 @@ export function connectPython({
     path.textContent = source ? model.uri.path.slice(1) : "";
     path.title = path.textContent;
     saveButton.hidden = source;
-    document.getElementById("keys").hidden = source;
     editor.updateOptions({ readOnly: source });
     editor.setModel(model);
     if (state) editor.restoreViewState(state);
