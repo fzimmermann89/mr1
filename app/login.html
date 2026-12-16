@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Sign in · MR1 Sequence studio</title>
+    <link rel="icon" href="data:," />
+    <style>
+      @font-face {
+        font-family: Geist;
+        src: url("/geist-latin-wght-normal.woff2") format("woff2");
+        font-weight: 100 900;
+        font-display: swap;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        min-height: 100dvh;
+        background: #101113;
+        color: #fafafa;
+        display: grid;
+        place-items: center;
+        font:
+          14px/1.5 Geist,
+          system-ui,
+          sans-serif;
+        color-scheme: dark;
+        padding: 24px;
+      }
+      main {
+        width: min(420px, 100%);
+        border: 1px solid #303238;
+        border-radius: 10px;
+        overflow: hidden;
+        background: #15161a;
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        font-size: 17px;
+        font-weight: 650;
+        gap: 8px;
+        letter-spacing: -0.03em;
+      }
+      .brand span {
+        border-left: 1px solid #42454c;
+        color: #abb2bf;
+        padding-left: 12px;
+        margin-left: 4px;
+        font-size: 14px;
+        font-weight: 450;
+        letter-spacing: 0;
+      }
+      form {
+        padding: 48px clamp(28px, 5vw, 56px);
+      }
+      h1 {
+        font-size: 27px;
+        font-weight: 560;
+        letter-spacing: -0.04em;
+        margin: 40px 0 24px;
+      }
+      label {
+        display: block;
+        color: #d9dce3;
+        font-size: 13px;
+        font-weight: 500;
+        margin: 16px 0 6px;
+      }
+      input,
+      button {
+        width: 100%;
+        font: inherit;
+        border-radius: 5px;
+        height: 42px;
+      }
+      input {
+        padding: 0 12px;
+        border: 1px solid #42454c;
+        background: #101113;
+        color: #fafafa;
+      }
+      :focus-visible {
+        outline: 2px solid #3b82f6;
+        outline-offset: 2px;
+      }
+      button {
+        color: white;
+        border: 0;
+        background: #2563eb;
+        cursor: pointer;
+        font-weight: 550;
+        margin-top: 24px;
+      }
+      button:hover {
+        background: #1d4ed8;
+      }
+      button:disabled {
+        opacity: 0.6;
+      }
+      div {
+        position: relative;
+      }
+      #toggle {
+        position: absolute;
+        right: 0;
+        top: 0;
+        width: 58px;
+        background: transparent;
+        color: #abb2bf;
+        font-size: 12px;
+        margin: 0;
+      }
+      #password {
+        padding-right: 60px;
+      }
+      p {
+        font-size: 13px;
+        color: #fca5a5;
+        margin: 12px 0 0;
+      }
+      p:empty {
+        display: none;
+      }
+      @media (max-width: 680px) {
+        form {
+          padding: 28px;
+        }
+        h1 {
+          margin: 24px 0 12px;
+        }
+        input {
+          font-size: 16px;
+        }
+        body {
+          padding: 14px;
+        }
+      }
+      @media (max-height: 540px) {
+        form {
+          padding: 22px;
+        }
+        h1 {
+          margin: 16px 0 0;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <form method="post" action="/login">
+        <div class="brand">MR1 <span>Sequence studio</span></div>
+        <h1>Sign in</h1>
+        <label for="username">Username</label>
+        <input
+          id="username"
+          name="username"
+          value="mr1"
+          autocomplete="username"
+          required
+        />
+        <label for="password">Password</label>
+        <div>
+          <input
+            id="password"
+            type="password"
+            name="password"
+            autocomplete="current-password"
+            required
+            autofocus
+          /><button type="button" id="toggle" aria-controls="password">
+            Show
+          </button>
+        </div>
+        <p role="alert"></p>
+        <button type="submit">Sign in</button>
+      </form>
+    </main>
+    <script>
+      const form = document.querySelector("form"),
+        password = form.elements.password,
+        toggle = document.querySelector("#toggle"),
+        submit = form.querySelector("[type=submit]"),
+        message = form.querySelector("p");
+      toggle.onclick = () => {
+        password.type = password.type === "password" ? "text" : "password";
+        toggle.textContent = password.type === "password" ? "Show" : "Hide";
+      };
+      form.onsubmit = async (event) => {
+        event.preventDefault();
+        submit.disabled = true;
+        message.textContent = "";
+        try {
+          const bytes = new TextEncoder().encode(
+            form.elements.username.value + ":" + password.value,
+          );
+          const response = await fetch("/login", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization:
+                "Basic " +
+                btoa(Array.from(bytes, (b) => String.fromCharCode(b)).join("")),
+            },
+          });
+          if (response.ok) {
+            location.replace("/");
+            return;
+          }
+          message.textContent =
+            response.status === 429
+              ? "Too many attempts. Try again in a minute."
+              : "Incorrect username or password.";
+          password.select();
+        } catch {
+          message.textContent = "Could not reach the studio. Try again.";
+        }
+        submit.disabled = false;
+      };
+    </script>
+  </body>
+</html>

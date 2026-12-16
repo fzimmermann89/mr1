@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="mr1-token" content="{{TOKEN}}" />
+    <title>mr1 · Sequence studio</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/app.css" />
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <strong>MR1</strong>
+      <button id="theme" title="Switch color theme"></button>
+      <span class="rule"></span>
+      <button id="browse" title="Browse MR1 sequences">
+        <i data-icon="Library"></i>Library
+      </button>
+      <button id="file-actions" popovertarget="file-menu">
+        <i data-icon="FolderOpen"></i>Files
+      </button>
+      <input hidden type="file" id="files" multiple accept=".py,.seq" />
+      <div id="file-menu" popover>
+        <button id="open"><i data-icon="FolderOpen"></i>Open files…</button>
+        <button id="pin">
+          <i data-icon="Pin"></i><span>Pin as run target</span>
+        </button>
+        <button id="download">
+          <i data-icon="Download"></i>Download active file
+        </button>
+        <button id="zip">
+          <i data-icon="Archive"></i>Download workspace ZIP
+        </button>
+        <button id="export" disabled>
+          <i data-icon="Download"></i>Export .seq
+        </button>
+        <button id="remove">
+          <i data-icon="Trash2"></i>Remove active file
+        </button>
+        <button id="logout"><i data-icon="LogOut"></i>Sign out</button>
+      </div>
+      <div class="grow"></div>
+      <div class="segments" id="views">
+        <button id="code">Code</button>
+        <button id="inspect" class="active">Sequence</button>
+        <button id="simulation">Simulation</button>
+      </div>
+      <div class="grow"></div>
+      <span id="target" hidden></span><button id="cancel" hidden>Cancel</button
+      ><button
+        class="primary"
+        id="run"
+        title="Run entry file (Ctrl or Cmd + Enter)"
+      >
+        <i data-icon="Play"></i><span id="action">Run</span><kbd>⌘ ↵</kbd>
+      </button>
+    </header>
+    <main>
+      <section id="workspace">
+        <div class="bar tabs">
+          <div id="tabs"></div>
+          <button id="add" title="New file"><i data-icon="Plus"></i></button>
+          <div class="grow"></div>
+          <button
+            id="definition"
+            title="Go to definition (Ctrl/Cmd+click or F12)"
+            aria-label="Go to definition"
+          >
+            <i data-icon="CodeXml"></i>
+          </button>
+          <button id="save-file" title="Save and format Python (Ctrl/Cmd+S)">
+            <i data-icon="Save"></i>Save
+          </button>
+        </div>
+        <div id="source-bar" class="bar" hidden>
+          <button id="source-back" title="Back to previous file">
+            <i data-icon="ChevronLeft"></i>Back
+          </button>
+          <span id="source-path"></span><span class="readonly">Read only</span>
+          <button id="source-close" title="Return to workspace">
+            <i data-icon="X"></i>
+          </button>
+        </div>
+        <div id="editor"></div>
+        <div id="keys" aria-label="Editing shortcuts">
+          <button data-key="tab">Tab</button
+          ><button data-key="outdent">⇧ Tab</button
+          ><button data-key="undo">Undo</button
+          ><button data-key="redo">Redo</button
+          ><button data-key="suggest">Suggest</button>
+        </div>
+        <pre id="log" tabindex="0" hidden></pre>
+        <footer>
+          <button id="console" aria-expanded="false">
+            <i data-icon="Terminal"></i>Console<i data-icon="ChevronUp"></i>
+          </button>
+          <span id="state" role="status"></span>
+          <div class="grow"></div>
+          <span id="position"></span><span id="language"></span>
+        </footer>
+      </section>
+      <div id="divider"></div>
+      <section id="results">
+        <div id="stale" hidden role="status"></div>
+        <div id="empty">Loading starter project…</div>
+        <div hidden id="analysis">
+          <div class="bar tools" id="wave-tools">
+            <h2>Waveforms</h2>
+            <span id="cursor"></span>
+            <div class="grow"></div>
+            <button id="out" title="Zoom out">
+              <i data-icon="ZoomOut"></i>
+            </button>
+            <button id="fit" title="Fit entire sequence">Fit</button>
+            <button id="in" title="Zoom in"><i data-icon="ZoomIn"></i></button>
+            <span class="rule"></span
+            ><button id="expand" title="Expand viewer">
+              <i data-icon="Maximize"></i>
+            </button>
+          </div>
+          <div class="plot">
+            <canvas
+              id="wave"
+              aria-label="Sequence waveforms. Click a block to inspect."
+            ></canvas>
+          </div>
+          <canvas
+            id="overview"
+            tabindex="0"
+            role="slider"
+            aria-label="Timeline position"
+            aria-valuemin="0"
+            aria-valuemax="100"
+          ></canvas>
+          <div id="split"></div>
+          <div id="bottom">
+            <div class="panel">
+              <div class="bar tools">
+                <h2>ADC trajectory</h2>
+                <div class="grow"></div>
+                <div class="segments" id="panels">
+                  <button id="samples" class="active">Trajectory</button
+                  ><button id="selected">Block</button>
+                </div>
+                <select id="projection" aria-label="Trajectory plane">
+                  <option>kx–ky</option>
+                  <option>kx–kz</option>
+                  <option>ky–kz</option>
+                </select>
+              </div>
+              <div class="plot">
+                <canvas
+                  id="trajectory"
+                  aria-label="ADC positions in cycles per metre"
+                ></canvas>
+              </div>
+            </div>
+            <div class="panel">
+              <div class="bar tools">
+                <h2>Block</h2>
+                <div class="grow"></div>
+                <button id="prev" title="Previous block">
+                  <i data-icon="ChevronLeft"></i>
+                </button>
+                <input
+                  type="number"
+                  id="block"
+                  min="0"
+                  aria-label="Block number"
+                /><span id="count"></span>
+                <button id="next" title="Next block">
+                  <i data-icon="ChevronRight"></i>
+                </button>
+              </div>
+              <dl id="details"></dl>
+            </div>
+          </div>
+          <div id="metrics"></div>
+        </div>
+        <div id="sim" hidden>
+          <div class="bar options">
+            <label
+              >Phantom grid
+              <select id="size">
+                <option>32</option>
+                <option selected>64</option>
+                <option>96</option>
+                <option>128</option>
+              </select></label
+            >
+            <span id="message" role="status"></span>
+            <div class="grow"></div>
+            <button id="sim-expand" title="Expand viewer">
+              <i data-icon="Maximize"></i>
+            </button>
+          </div>
+          <div id="images"></div>
+        </div>
+      </section>
+    </main>
+    <dialog id="explorer" aria-label="Library">
+      <div class="explorer-body">
+        <div class="bar">
+          <h2>Library</h2>
+          <span id="matches"></span>
+          <div class="grow"></div>
+          <button id="close-explorer" title="Close library">
+            <i data-icon="X"></i>
+          </button>
+        </div>
+        <div class="filter">
+          <i data-icon="Search"></i
+          ><input
+            id="filter"
+            type="search"
+            placeholder="Search sequences"
+            aria-label="Search sequences"
+          />
+        </div>
+        <div class="file-list">
+          <div id="examples"></div>
+        </div>
+      </div>
+    </dialog>
+  </body>
+</html>
