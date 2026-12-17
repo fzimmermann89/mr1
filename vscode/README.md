@@ -15,7 +15,7 @@ Play a Python sequence or Pulseq file beside the editor. The Python process runs
 ## Debug a sequence
 
 - Drag through the waveforms. The gutter reads the cursor value. Wheel to zoom, Shift+wheel to pan, or drag the overview. Click a trajectory sample to seek.
-- **Shift-drag** a time interval or press **M** at each endpoint. Drag either marker to adjust it. Snapping targets block edges, RF centers and ADC midpoints. Hold **Alt** while dragging for free placement. Click **Δt** to zoom, **Esc** to clear.
+- **Shift-drag** a time interval or press **M** at each endpoint. Drag either marker to adjust it. Snapping targets block edges, RF centers and ADC midpoints. Hold **Alt** while dragging for free placement. Click **Δt** to zoom, **Esc** to clear. The ruler shows physical gradient area M₀ (x, y, z) in 1/m. Hover for M₁ about marker A in ms/m. Both ignore RF sign changes.
 - Drag a divider to resize the plots or double-click to reset. With a divider focused, use the arrow keys or Home and End.
 - In the player use **Space** to play, **← / →** for blocks, **R / A** for the next RF or ADC and **Shift** to go backwards. **F** fits the sequence. In the source editor press **Ctrl+Alt+M** (macOS **Cmd+Option+M**), then Space or an arrow.
 - Click the block ruler or press **B** to stop on a block. Enabled, unconditional VS Code source breakpoints also stop playback on matching blocks. Click a source link to see the construction site. Mapping is best effort for copied or reused blocks.
@@ -40,7 +40,7 @@ The player provides `run` and passes a fresh copy of MR2 KData. You can also wri
 
 Direct and iterative SENSE work with MR2 alone. Install [MRui](https://github.com/fzimmermann89/mrui) in the selected interpreter for its full registry. GRAPPA needs Cartesian calibration lines. Low rank and quantitative mapping need multiple frames. SNRAware downloads weights on first use.
 
-Previews use a single-coil 64 × 64 phantom over the defined FOV on CUDA when available, otherwise CPU. T1 is 0.45 + density seconds and T2 is 0.04 + 0.07 × density seconds. The viewer displays up to 64 independently normalized 2D magnitude frames and the first frame of k-space. Limits are 50,000 blocks and 500,000 ADC samples.
+Previews use a single-coil 64 × 64 phantom over the defined FOV on CUDA when available, otherwise CPU. T1 is 0.45 + density seconds and T2 is 0.04 + 0.07 × density seconds. The viewer displays up to 64 independently normalized 2D magnitude frames and the first frame of k-space. Hover over the reconstruction for its original peak magnitude. Limits are 50,000 blocks and 500,000 ADC samples.
 
 ## Share the player with Codex or Claude Code
 
@@ -55,6 +55,7 @@ Try asking *“Play radial.py, measure the first two RF centers, then show me th
 - `focus` selects a view, block, ADC sample and trajectory plane with an optional note. `seek` and `zoom` navigate by time.
 - `measure`, `probe` and `reconstruct` display results by default. Pass `show=false` for background queries.
 - `list_reconstructions` lists solver IDs, options and saved files. Try `reconstruct(method="tv", options={"iterations": 12})` or `reconstruct(method="radial_tv.py")`.
+- `read_reconstruction(frame=2, show=True)` selects and returns the third frame of the displayed result without rerunning. Background runs return one frame and leave the displayed result unchanged.
 
 Block and sample indices start at zero. The player uses milliseconds. In Python, `seq.timing().interval(0, 5, 'rf_center', 'rf_center')` returns seconds. The ADC midpoint can differ from the k-space origin.
 

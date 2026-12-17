@@ -121,7 +121,20 @@ function snap(t, free = false) {
     }
   return hit;
 }
-function mark(points) {
+function displayMoments(result) {
+  $("moments").textContent = "";
+  if (!result) return;
+  const xyz = (v) => v.map((x) => Number(x.toFixed(3))).join(", ");
+  $("moments").textContent = "M₀ (" + xyz(result.m0_xyz_per_m) + ") /m";
+  $("moments").title =
+    "Physical gradients (x, y, z) · M₁ about A (" +
+    xyz(result.m1_xyz_ms_per_m) +
+    ") ms/m";
+}
+function mark(points, result) {
+  displayMoments(result);
+  if (!result && points.length === 2 && dragging < 0)
+    send("measure", { interval: { times_ms: points.map((p) => p.ms) } });
   marks = points;
   $("measurement").hidden = !points.length;
   $("ruler").setAttribute("aria-pressed", !!points.length);
@@ -688,7 +701,9 @@ for (const el of [$("wave"), $("overview")]) {
     scrub(e);
   };
   el.onlostpointercapture = () => {
+    if (dragging < 0) return;
     dragging = -1;
+    mark(marks);
   };
   el.onpointermove = (e) => {
     if (el.hasPointerCapture(e.pointerId)) scrub(e);
@@ -810,7 +825,7 @@ $("images").onclick = () => page(true);
 const method = $("method");
 let options = {};
 let started,
-  images = [],
+  resultImage,
   acquired = false;
 function catalog() {
   const entries = { ...data.methods };
@@ -848,13 +863,36 @@ $("editMethod").onclick = () => {
     values[key] = options[key] ?? field.default;
   send("editMethod", { method: method.value, options: values });
 };
-$("slice").onchange = () =>
-  ($("image").src =
-    "data:image/png;base64," + images[$("slice").selectedIndex]);
+// The displayed result owns its settings even if the next solver has been selected.
+function frameInfo(result, frame, includeImage = false) {
+  const { frames, peaks } = result;
+  if (!frames[frame])
+    throw Error("Choose a frame from 0 to " + (frames.length - 1) + ".");
+  return {
+    method: result.method,
+    options: result.options,
+    cached: result.cached,
+    frames: frames.length,
+    frame,
+    frame_labels: result.frame_labels,
+    peak: peaks[frame],
+    shape: result.shape,
+    device: result.device,
+    image: includeImage ? frames[frame] : undefined,
+  };
+}
+function showFrame(frame) {
+  $("slice").selectedIndex = frame;
+  $("image").src = "data:image/png;base64," + resultImage.frames[frame];
+  $("image").title =
+    "Peak magnitude: " + resultImage.peaks[frame].toPrecision(5);
+}
+$("slice").onchange = () => showFrame($("slice").selectedIndex);
 $("repeat").onclick = $("simulate").onclick = () => {
   simulate(undefined, { method: method.value, options });
 };
 function simulate(id, config) {
+  resultImage = null;
   started = performance.now();
   $("solver").disabled = true;
   $("repeat").hidden = true;
@@ -930,7 +968,10 @@ function state() {
     plane: ["xy", "xz", "yz"][$("plane").selectedIndex],
     note: $("note").textContent,
     reconstruction_method: method.value,
-    reconstruction_ready: !$("tiles").hidden,
+    reconstruction_ready: !!resultImage,
+    reconstruction: !resultImage
+      ? null
+      : frameInfo(resultImage, $("slice").selectedIndex),
     view: $("timeline").hidden ? "reconstruction" : "sequence",
     stale,
     snapshot: !!data.snapshot,
@@ -1020,11 +1061,11 @@ function agent({ id, action, args }) {
           select(blocks[block].start + blocks[block].center, block, true);
         else jump(block);
         break;
-      case "markers":
-        page(false);
-        mark([snap(args.from_ms, true), snap(args.to_ms, true)]);
-        if (args.interval_ms) fitMarks();
-        return send("reply", { id, result: args });
+      case "measure": {
+        const { show, ...interval } = args;
+        send("measure", { id, show, interval });
+        return;
+      }
       case "zoom":
         if (!(
           start >= 0 &&
@@ -1037,6 +1078,19 @@ function agent({ id, action, args }) {
         span = end - start;
         draw();
         break;
+      case "image": {
+        if (!resultImage) throw Error("Reconstruct an image first.");
+        const frame = args.frame ?? $("slice").selectedIndex;
+        const result = frameInfo(resultImage, frame, true);
+        if (show) {
+          page(true);
+          showFrame(frame);
+        }
+        return send("reply", {
+          id,
+          result,
+        });
+      }
       case "probe":
       case "simulate":
         if (computation)
@@ -1054,7 +1108,7 @@ function agent({ id, action, args }) {
           const entries = catalog();
           if (!Object.hasOwn(entries, name))
             throw Error("Unknown reconstruction. Use list_reconstructions.");
-          const defaults = name === method.value ? options : {};
+          const defaults = args.method == null ? options : {};
           config = { method: name, options: { ...defaults, ...args.options } };
           if (
             Object.keys(config.options).some(
@@ -1067,7 +1121,7 @@ function agent({ id, action, args }) {
             configure(config.options);
           }
         }
-        computation = { id, show, time, beforeRF };
+        computation = { id, show, time, beforeRF, frame: args.frame };
         if (!show) send(action, { id, settings: args.settings, ...config });
         else if (action === "simulate") {
           page(true);
@@ -1087,6 +1141,23 @@ function agent({ id, action, args }) {
   }
 }
 window.onmessage = ({ data: m }) => {
+  if (m.kind === "measure") {
+    const r = m.result;
+    if (m.id) {
+      if (r && m.show) {
+        page(false);
+        mark([snap(r.from_ms, true), snap(r.to_ms, true)], r);
+        if (r.interval_ms) fitMarks();
+      }
+      send("reply", { id: m.id, result: r, error: m.error });
+    } else if (
+      r &&
+      Math.abs(marks[0]?.ms - r.from_ms) < 1e-8 &&
+      Math.abs(marks[1]?.ms - r.to_ms) < 1e-8
+    )
+      displayMoments(r);
+    return;
+  }
   if (m.kind === "saved" && blocks) {
     if (m.select || JSON.stringify(data.saved) !== JSON.stringify(m.saved)) {
       data.saved = m.saved;
@@ -1100,20 +1171,18 @@ window.onmessage = ({ data: m }) => {
   if (m.id && m.id === computation?.id) {
     const job = computation;
     computation = null;
-    const result = m.error
-      ? null
-      : m.kind === "probe"
-        ? spinResult(sampleAt(m.trace, job.time, job.beforeRF))
-        : {
-            method: m.method,
-            cached: m.cached,
-            frames: 1 + m.frames.length,
-            frame_labels: m.frame_labels,
-            shape: m.shape,
-            device: m.device,
-            image: m.image,
-          };
-    send("reply", { id: m.id, result, error: m.error });
+    try {
+      if (m.error) throw Error(m.error);
+      const result =
+        m.kind === "probe"
+          ? spinResult(sampleAt(m.trace, job.time, job.beforeRF))
+          : frameInfo(m, job.frame, true);
+      m.frame = job.frame;
+      send("reply", { id: m.id, result });
+    } catch (error) {
+      // A bad frame selection should not discard a successful reconstruction.
+      send("reply", { id: m.id, error: error.message });
+    }
     if (!job.show) return;
   }
   if (m.kind === "action" && blocks) {
@@ -1202,7 +1271,7 @@ window.onmessage = ({ data: m }) => {
   if (m.kind === "sequence") {
     data = m;
     acquired = false;
-    images = [];
+    resultImage = null;
     $("solver").disabled = false;
     $("slice").hidden = true;
     $("simulate").textContent = "Simulate & reconstruct";
@@ -1292,15 +1361,16 @@ window.onmessage = ({ data: m }) => {
     $("repeat").hidden = false;
     $("repeat").disabled = stale;
     $("tiles").hidden = false;
-    images = [m.image, ...m.frames];
+    resultImage = m;
     $("slice").replaceChildren(
-      ...images.map(
+      ...m.frames.map(
         (_, i) => new Option(m.frame_labels[i] || "Frame " + (i + 1), i),
       ),
     );
-    $("slice").hidden = images.length === 1;
+    $("slice").hidden = m.frames.length === 1;
+    showFrame(m.frame ?? 0);
 
-    for (const name of ["image", "kspace", "phantom"])
+    for (const name of ["kspace", "phantom"])
       $(name).src = "data:image/png;base64," + m[name];
     $("shape").textContent =
       (catalog()[m.method]?.name ?? m.method) +

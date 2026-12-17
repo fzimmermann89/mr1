@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 import torch
 from PIL import Image
-from player import acquire, inspect, load, probe, reconstruct
+from player import acquire, inspect, load, measure, probe, reconstruct
 
 import mr1.seq as pp
 
@@ -54,6 +54,16 @@ def test_spin() -> None:
         assert np.any(np.isclose(trace[:, 0], float(sample) * 1000))
 
 
+def test_measure() -> None:
+    """A symmetric pulse has its area centroid halfway through the interval."""
+    seq = pp.Sequence()
+    seq.add_block(pp.make_trapezoid('x', area=25, duration=1e-3))
+    interval = measure(seq.timing(), first=0, last=0, to_event='end')
+    assert interval['interval_ms'] == pytest.approx(1)
+    np.testing.assert_allclose(interval['m0_xyz_per_m'], [25, 0, 0])
+    np.testing.assert_allclose(interval['m1_xyz_ms_per_m'], [12.5, 0, 0])
+
+
 def test_timing() -> None:
     """Report a timing issue at the correct zero-based block."""
     seq = pp.Sequence(system=pp.Opts())
@@ -74,7 +84,7 @@ def test_radial(tmp_path: Path) -> None:
     assert len(sources[2]) == 2
     acquisition = acquire(seq)
     result = reconstruct(acquisition)
-    image = np.array(Image.open(io.BytesIO(base64.b64decode(result['image']))))
+    image = np.array(Image.open(io.BytesIO(base64.b64decode(result['frames'][0]))))
     assert image.shape == (64, 64)
     assert image[:5, :5].mean() < 0.4 * image[32, 32]
 
@@ -86,7 +96,7 @@ def test_radial(tmp_path: Path) -> None:
         )
         result = reconstruct(acquisition, script.name, script=str(script))
         assert result['shape'] == (4, 5)
-        assert len(result['frames']) == frames - 1
+        assert len(result['frames']) == frames
         torch.testing.assert_close(original, acquisition[0].data)
     script.write_text('')
     with pytest.raises(ValueError, match='Define reconstruct'):

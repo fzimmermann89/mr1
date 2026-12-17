@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const net = require("node:net");
-const { inspect, measure, find } = require("./analysis");
+const { inspect, find } = require("./analysis");
 const { connect, entry } = require("./bridge");
 
 const scan = {
@@ -40,15 +40,7 @@ const scan = {
     [1, 0, 0],
   ],
 };
-test("landmarks use absolute RF and ADC centers", () => {
-  const opts = {
-    first: 0,
-    last: 1,
-    from_event: "rf_center",
-    to_event: "adc_center",
-  };
-  assert.equal(measure(scan, opts).interval_ms, 2);
-  assert.throws(() => measure(scan, { ...opts, last: 0 }), /lacks/);
+test("event queries report source lines and block indices", () => {
   const query = (event) => find(scan, { event, start: 0, limit: 10 }).matches;
   assert.equal(query("RF")[0].source[0].line, 3);
   assert.equal(query("issue")[0].block, 1);

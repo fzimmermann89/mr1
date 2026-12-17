@@ -80,7 +80,15 @@ function activate(context) {
       throw Error("Play a sequence inside this workspace.");
     if (
       args.show !== false &&
-      ["focus", "probe", "simulate", "zoom", "seek", "measure"].includes(action)
+      [
+        "focus",
+        "probe",
+        "simulate",
+        "image",
+        "zoom",
+        "seek",
+        "measure",
+      ].includes(action)
     )
       current.panel.reveal(current.panel.viewColumn, true);
     return current.call(action, args);
@@ -277,14 +285,14 @@ function activate(context) {
       pending = undefined;
     }
     function call(action, args) {
-      if (["inspect", "find", "measure"].includes(action)) {
+      if (["inspect", "find"].includes(action)) {
         if (!scan || stale) throw Error("Play the updated sequence first.");
         if (action === "inspect")
           return analysis.inspect(scan, args.block ?? index, args.offset);
-        const result = analysis[action](scan, args);
-        if (action === "measure" && args.show) return call("markers", result);
-        return result;
+        return analysis.find(scan, args);
       }
+      if (action === "methods" || action === "simulate")
+        send({ kind: "saved", saved: presets.list(folder) });
       return new Promise((resolve, reject) => {
         if (pending) return reject(Error("Player busy."));
         const id = require("node:crypto").randomUUID();
@@ -570,7 +578,10 @@ function activate(context) {
         }
         if (m.kind === "refreshMethods")
           send({ kind: "saved", saved: presets.list(folder) });
-        if (["probe", "simulate"].includes(m.kind) && child?.stdin.writable) {
+        if (
+          ["probe", "simulate", "measure"].includes(m.kind) &&
+          child?.stdin.writable
+        ) {
           if (m.kind === "simulate") {
             try {
               m.script = presets.script(folder, m.method);

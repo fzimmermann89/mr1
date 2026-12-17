@@ -3,7 +3,7 @@
   "displayName": "MR1 Sequence Player",
   "description": "Play MR1 Python and Pulseq sequences, inspect magnetization, and reconstruct a phantom.",
   "publisher": "mr1",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/fzimmermann89/mr1.git",

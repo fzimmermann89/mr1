@@ -39,14 +39,6 @@ function find(scan, { event, label, start, limit }) {
   return { matches };
 }
 
-function measure(scan, { first, last, from_event, to_event }) {
-  const a = describe(scan, first)[from_event + "_ms"],
-    b = describe(scan, last)[to_event + "_ms"];
-  if (a == null || b == null)
-    throw Error("Selected block lacks the requested event.");
-  return { from_ms: a, to_ms: b, interval_ms: b - a };
-}
-
 // Keep summaries exact for the displayed samples, even when paging a long shape.
 function inspect(scan, index, offset) {
   const result = describe(scan, index),
@@ -88,4 +80,4 @@ function inspect(scan, index, offset) {
   };
 }
 
-module.exports = { find, inspect, measure };
+module.exports = { find, inspect };

@@ -25,7 +25,7 @@ from mr1.pdg.pulses import pulse_rotations
 from mr1.seq import Block, Sequence
 from mr1.seq.analysis import effective_system
 from mr1.seq.rf.profiles import PulseProfile
-from mr1.seq.timing import Timing
+from mr1.seq.timing import Landmark, Timing
 
 
 def load(path: Path) -> tuple[Sequence, list]:
@@ -328,24 +328,46 @@ def reconstruct(
     frames = output.abs().reshape(-1, *output.shape[-2:])
     if len(frames) > 64:
         raise ValueError('Preview up to 64 image frames.')
-    image = frames[0].cpu().detach().numpy()
+    images = frames.detach().cpu().numpy()
     signal = original.data.abs().reshape(-1, *original.data.shape[-2:])[0].cpu().detach().numpy()
     return {
         'method': method,
         'frame_labels': reco.parameters(method, options or {}).map_labels if method == 'quantitative' else [],
-        'frames': [png(frame.cpu().detach().numpy()) for frame in frames[1:]],
+        'options': options or {},
+        'frames': [png(frame) for frame in images],
+        'peaks': images.max(axis=(1, 2)).tolist(),
         'device': torch.cuda.get_device_name(device) if device.type == 'cuda' else 'CPU',
         'phantom': png(density.detach().numpy()),
         'kspace': png(np.log1p(1000 * signal / (signal.max() or 1))),
-        'image': png(image),
-        'shape': image.shape,
+        'shape': images.shape[-2:],
         'readouts': signal.shape,
     }
 
 
-def simulate(seq: Sequence, size: int = 64) -> dict:
-    """Run the default preview without opening a session."""
-    return reconstruct(acquire(seq, size))
+def measure(
+    timing: Timing,
+    *,
+    times_ms: list[float] | None = None,
+    first: int = 0,
+    last: int = 0,
+    from_event: Landmark = 'start',
+    to_event: Landmark = 'start',
+) -> dict:
+    """Integrate physical gradients between markers, independent of RF coherence changes."""
+    if times_ms is None:
+        times = torch.stack([timing.at(first, from_event), timing.at(last, to_event)])
+    else:
+        times = torch.tensor(times_ms, dtype=torch.float64) / 1000
+    start, end = (times * 1000).tolist()
+    area = timing.moments(times).diff(dim=0)[0]
+    moment = timing.moments(times, first=True).diff(dim=0)[0] - times[0] * area
+    return {
+        'from_ms': start,
+        'to_ms': end,
+        'interval_ms': end - start,
+        'm0_xyz_per_m': area.flip(0).tolist(),
+        'm1_xyz_ms_per_m': (moment.flip(0) * 1000).tolist(),
+    }
 
 
 def main(path: Path, output: TextIO) -> None:
@@ -360,12 +382,18 @@ def main(path: Path, output: TextIO) -> None:
         seq = seq.to('cpu')
         emit(kind='sequence', methods=reco.methods(), reco_hint=reco.registry()[1], **inspect(seq, sources))
         acquisition = None
+        timing = None
         for line in sys.stdin:
             request = json.loads(line)
             kind = request['kind']
             try:
                 if kind == 'probe':
                     emit(kind=kind, id=request.get('id'), trace=probe(seq, **request['settings']))
+                elif kind == 'measure':
+                    if timing is None:
+                        timing = seq.timing()
+                    result = measure(timing, **request['interval'])
+                    emit(kind=kind, id=request.get('id'), show=request.get('show'), result=result)
                 elif kind == 'simulate':
                     cached = acquisition is not None
                     if not cached:

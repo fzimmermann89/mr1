@@ -71,7 +71,10 @@ Landmark = Literal['start', 'end', 'rf_center', 'adc_center']
 def measure(
     first: int, last: int, from_event: Landmark = 'start', to_event: Landmark = 'start', show: bool = True
 ) -> dict:
-    """Measure signed Δt in ms and show markers. ADC center is the midpoint of first and last samples."""
+    """Measure signed Δt (ms), M0 (1/m) and M1 (ms/m) about the first marker, in xyz order.
+
+    Physical gradients only, without RF sign changes. ADC center is the midpoint of the readout.
+    """
     return request('measure', show=show, first=first, last=last, from_event=from_event, to_event=to_event)
 
 
@@ -123,15 +126,26 @@ def list_reconstructions() -> dict:
     return request('methods')
 
 
-@mcp.tool()
-def reconstruct(show: bool = True, method: str | None = None, options: dict | None = None) -> list:
-    """Reconstruct cached or newly simulated data. Omit method for current settings.
-
-    Saved .py methods execute trusted Python. Returns the first magnitude PNG.
-    """
-    result = request('simulate', show=show, method=method, options=options)
+def preview(result: dict) -> list:
+    """Pair a normalized image with its original magnitude scale."""
     image = Image(data=base64.b64decode(result.pop('image')), format='png')
     return [json.dumps(result), image]
+
+
+@mcp.tool()
+def reconstruct(show: bool = True, method: str | None = None, options: dict | None = None, frame: int = 0) -> list:
+    """Run a solver on shared k-space and return a zero-based frame. Omit method to use current settings.
+
+    See list_reconstructions for methods and options. Saved .py files execute trusted Python.
+    With show=False only the requested frame is returned. The player keeps its previous result.
+    """
+    return preview(request('simulate', show=show, method=method, options=options, frame=frame))
+
+
+@mcp.tool()
+def read_reconstruction(frame: int | None = None, show: bool = False) -> list:
+    """Read the player’s displayed result without rerunning. Set show=True to select the requested frame."""
+    return preview(request('image', frame=frame, show=show))
 
 
 if __name__ == '__main__':
