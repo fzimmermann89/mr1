@@ -15,6 +15,7 @@ Play a Python sequence or Pulseq file beside the editor. The Python process runs
 ## Debug a sequence
 
 - Drag through the waveforms. The gutter reads the cursor value. Wheel to zoom, Shift+wheel to pan, or drag the overview. Click a trajectory sample to seek.
+- Drag a divider to resize the plots or double-click to reset. With a divider focused, use the arrow keys or Home and End.
 - In the player use **Space** to play, **← / →** for blocks, **R / A** for the next RF or ADC and **Shift** to go backwards. **F** fits the sequence. In the source editor press **Ctrl+Alt+M** (macOS **Cmd+Option+M**), then Space or an arrow.
 - Click the block ruler or press **B** to stop on a block. Enabled, unconditional VS Code source breakpoints also stop playback on matching blocks. Click a source link to see the construction site. Mapping is best effort for copied or reused blocks.
 - On RF blocks, toggle **Before RF / After RF**. Click the spin position to change coordinates, off-resonance, T1 and T2. This is one stationary spin at equilibrium initially. MR1 applies the shaped rotation at the RF center. Free precession and relaxation act between centers. Readings are sampled at block boundaries, RF centers, ADC samples and a regular time grid. Hover over the vector for its sample time.

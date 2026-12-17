@@ -4,68 +4,62 @@
     <meta charset="utf-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; script-src $origin; style-src $origin; img-src data:;"
+      content="default-src 'none'; script-src $origin; style-src $origin; font-src $origin; img-src data:;"
     />
     <link rel="stylesheet" href="$css" />
     <title>Sequence player</title>
   </head>
   <body>
-    <div id="loading" role="status">
-      <div class="spinner"></div>
-      Building sequence…
-    </div>
+    <div id="loading" role="status" aria-busy="true">Building sequence…</div>
     <main hidden>
       <header>
-        <nav>
-          <button id="sequence" aria-pressed="true">Sequence</button
-          ><button id="images" aria-pressed="false">Reconstruction</button>
+        <nav role="tablist" aria-label="Sequence views">
+          <button
+            role="tab"
+            id="sequence"
+            aria-selected="true"
+            aria-controls="timeline"
+          >
+            Sequence
+          </button>
+          <button
+            role="tab"
+            id="images"
+            aria-selected="false"
+            tabindex="-1"
+            aria-controls="recon"
+          >
+            Reconstruction
+          </button>
         </nav>
-        <span id="summary"></span><button id="check"></button>
+        <span id="snapshot" hidden>Snapshot</span>
+        <span id="summary"></span>
+        <span id="passed">Checks passed</span>
+        <button id="check" title="Go to next issue" hidden></button>
       </header>
-      <div id="alert" hidden>
-        <span id="notice"></span><button id="rerun" hidden>Run again</button
-        ><button id="dismiss" aria-label="Dismiss">×</button>
+      <div id="alert" role="alert" hidden>
+        <span id="notice"></span><button id="rerun" hidden>Run again</button>
+        <button
+          id="dismiss"
+          class="icon"
+          title="Dismiss"
+          aria-label="Dismiss"
+        ></button>
       </div>
-      <section id="timeline">
-        <div class="bar">
+      <section id="timeline" role="tabpanel" aria-labelledby="sequence">
+        <div
+          class="bar"
+          id="transport"
+          role="group"
+          aria-label="Playback and zoom"
+        >
           <button
             id="play"
-            class="primary"
-            title="Play or pause (Space)"
-            aria-label="Play or pause"
-          >
-            ▶
-          </button>
-          <button
-            id="back"
-            title="Previous block (←)"
-            aria-label="Previous block"
-          >
-            ❮
-          </button>
-          <label
-            >Block
-            <input
-              type="number"
-              id="block"
-              min="0"
-              aria-label="Block index" /></label
-          ><span id="total"></span>
-          <button id="next" title="Next block (→)" aria-label="Next block">
-            ❯
-          </button>
-          <button id="rf" title="Next RF center (R) · Shift for previous">
-            RF ›</button
-          ><button id="adc" title="Next ADC readout (A) · Shift for previous">
-            ADC ›
-          </button>
-          <button
-            id="stop"
-            title="Toggle breakpoint at this block (B)"
-            aria-label="Toggle breakpoint"
-          >
-            ●
-          </button>
+            class="icon"
+            aria-label="Play"
+            title="Play (Space)"
+            aria-pressed="false"
+          ></button>
           <select
             id="speed"
             title="Playback speed. 1× crosses the visible time window in six seconds"
@@ -76,10 +70,59 @@
             <option value="2">2×</option>
             <option value="5">5×</option>
           </select>
-          <output id="time"></output>
-          <button id="out" title="Zoom out (−)">−</button
-          ><button id="in" title="Zoom in (+)">+</button
-          ><button id="fit" title="Show the full sequence (F)">Fit</button>
+          <span class="divider"></span>
+          <button
+            id="back"
+            class="icon"
+            title="Previous block (←)"
+            aria-label="Previous block"
+          ></button>
+          <label
+            >Block
+            <input type="number" id="block" min="0" aria-label="Block index"
+          /></label>
+          <span id="total"></span>
+          <button
+            id="next"
+            class="icon"
+            title="Next block (→)"
+            aria-label="Next block"
+          ></button>
+          <button
+            id="stop"
+            class="icon"
+            title="Toggle block breakpoint (B)"
+            aria-label="Toggle block breakpoint"
+          ></button>
+          <span class="divider"></span>
+          <button id="rf" title="Next RF center (R) · Shift for previous">
+            RF
+          </button>
+          <button id="adc" title="Next ADC readout (A) · Shift for previous">
+            ADC
+          </button>
+          <div id="zoom">
+            <output id="time" aria-live="off"></output>
+            <span class="divider"></span>
+            <button
+              id="out"
+              class="icon"
+              title="Zoom out (−)"
+              aria-label="Zoom out"
+            ></button>
+            <button
+              id="in"
+              class="icon"
+              title="Zoom in (+)"
+              aria-label="Zoom in"
+            ></button>
+            <button
+              id="fit"
+              class="icon"
+              title="Fit sequence (F)"
+              aria-label="Fit sequence"
+            ></button>
+          </div>
         </div>
         <canvas
           id="wave"
@@ -97,13 +140,29 @@
             title="Toggle just before and after the RF center"
             hidden
           ></button
-          ><span id="events"></span><span id="labels"></span
-          ><button id="source"></button
+          ><output id="duration"></output><span id="events"></span
+          ><span id="labels"></span><button id="source"></button
           ><button id="library" title="Open the block constructor">
-            Definition ↗
+            Definition
           </button>
         </div>
         <div class="panes">
+          <div
+            class="sash"
+            id="split"
+            role="separator"
+            aria-label="Waveform height"
+            aria-orientation="horizontal"
+            tabindex="0"
+          ></div>
+          <div
+            class="sash"
+            id="columns"
+            role="separator"
+            aria-label="Trajectory width"
+            aria-orientation="vertical"
+            tabindex="0"
+          ></div>
           <article>
             <div class="bar">
               <h2>Trajectory</h2>
@@ -116,7 +175,6 @@
             </div>
             <canvas
               id="trajectory"
-              tabindex="0"
               aria-label="Click a sample to seek"
             ></canvas>
           </article>
@@ -125,14 +183,18 @@
               <h2>Spin probe</h2>
               <button
                 id="edit"
+                aria-expanded="false"
+                aria-controls="settings"
                 title="Single spin · Set position, off-resonance and relaxation"
-              ></button>
+              >
+                <span id="position"></span>
+              </button>
             </div>
             <div id="spin">
               <canvas id="vector" aria-label="Magnetization vector"></canvas>
               <div id="values"></div>
             </div>
-            <form hidden>
+            <form id="settings" hidden>
               <label
                 >x · mm<input
                   name="x"
@@ -189,15 +251,26 @@
           </article>
         </div>
       </section>
-      <section id="recon" hidden>
+      <section id="recon" role="tabpanel" aria-labelledby="images" hidden>
         <div class="bar">
           <h2>MR2 direct reconstruction</h2>
-          <span>Voronoi DCF</span
-          ><button class="primary" id="simulate">
+          <span>Voronoi DCF</span>
+          <button
+            class="icon"
+            id="repeat"
+            title="Simulate again"
+            aria-label="Simulate again"
+            hidden
+          ></button>
+        </div>
+        <div id="welcome">
+          <div id="status" role="status">
+            64 × 64 phantom · Single 2D acquisition
+          </div>
+          <button class="primary" id="simulate">
             Simulate &amp; reconstruct
           </button>
         </div>
-        <div id="status">64 × 64 phantom · Single 2D acquisition</div>
         <div id="tiles" hidden>
           <figure>
             <figcaption id="shape"></figcaption>

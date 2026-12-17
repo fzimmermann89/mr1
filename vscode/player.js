@@ -63,7 +63,8 @@ function canvas(id) {
   const c = el.getContext("2d");
   c.setTransform(d, 0, 0, d, 0, 0);
   c.clearRect(0, 0, w, h);
-  c.font = "11px monospace";
+  c.lineWidth = 1;
+  c.font = "11px " + theme("vscode-editor-font-family");
   c.textBaseline = "middle";
   function line(x, y, x1, y1, color, width = 1) {
     c.beginPath();
@@ -110,8 +111,7 @@ function timeline() {
   c.beginPath();
   c.rect(gutter, 0, w - gutter, h);
   c.clip();
-  c.fillStyle = accent;
-  c.globalAlpha = 0.12;
+  c.fillStyle = theme("selection");
   c.fillRect(X(b.start), 0, b.duration * dx, h - 21);
   c.globalAlpha = 1;
   const rough = (span * 72) / (w - gutter),
@@ -130,12 +130,15 @@ function timeline() {
       x = X(b.start);
     line(x, 0, x, 19, grid);
     if (hasStop(i)) {
-      c.fillStyle = "#ef5350";
+      c.fillStyle = theme("breakpoint");
       c.beginPath();
       c.arc(x + 5, 9, 4, 0, 2 * Math.PI);
       c.fill();
     }
-    if (x >= labelEnd - 1e-6 && b.duration * dx > String(i).length * 7 + 8) {
+    if (
+      x >= labelEnd - 1e-6 &&
+      b.duration * dx > String(i).length * 7 + (hasStop(i) ? 22 : 8)
+    ) {
       text(
         i,
         x + (b.duration * dx) / 2,
@@ -153,7 +156,7 @@ function timeline() {
       color = colors[j];
     line(gutter, y, w, y, grid);
     c.strokeStyle = color;
-    c.lineWidth = 1.35;
+    c.lineWidth = Number(theme("stroke"));
     c.beginPath();
     for (let i = first; i <= last; i++) {
       const { start, waves, count, first: s } = blocks[i];
@@ -249,7 +252,7 @@ function timeline() {
     for (let i = 0; i < blocks.length; i++) {
       const b = blocks[i],
         x = b.start * ratio;
-      if (hasStop(i)) mini.line(x, 0, x, mini.h, "#ef5350", 2);
+      if (hasStop(i)) mini.line(x, 0, x, mini.h, theme("breakpoint"), 2);
       if (b.center != null) mini.line(x, 3, x, mini.h / 2, colors[0]);
       if (b.count) mini.line(x, mini.h / 2, x, mini.h - 3, colors[4]);
     }
@@ -367,8 +370,8 @@ function spin() {
   c.setLineDash([3, 3]);
   line(...base, ...end, theme("mz"));
   c.setLineDash([]);
-  line(cx, cy, ...end, theme("adc"), 2.5);
-  c.fillStyle = theme("adc");
+  line(cx, cy, ...end, theme("y"), 2.5);
+  c.fillStyle = theme("y");
   c.beginPath();
   c.arc(...end, 4, 0, Math.PI * 2);
   c.fill();
@@ -423,23 +426,29 @@ function select(t, i = blockAt(t), before = false) {
     selected = i;
     send("select", { index: i, reveal: !playing });
     $("block").value = i;
-    $("events").textContent =
-      ([
-        b.use || (b.center != null ? "RF" : ""),
-        ...Object.keys(b.waves).filter((k) => k !== "RF"),
-        b.count ? b.count + " ADC" : "",
-      ]
-        .filter(Boolean)
-        .join(" · ") || "Delay") +
-      " · " +
-      Number(b.duration.toFixed(5)) +
-      " ms";
+    $("duration").textContent = Number(b.duration.toFixed(5)) + " ms";
+    const events = $("events");
+    events.replaceChildren();
+    for (const key of lanes) {
+      if (
+        key === "ADC"
+          ? !b.count
+          : !b.waves[key] && !(key === "RF" && b.center != null)
+      )
+        continue;
+      const label = document.createElement("span");
+      label.textContent =
+        key === "ADC" ? b.count + " ADC" : key === "RF" ? b.use || key : key;
+      label.className = key;
+      events.append(label);
+    }
+    if (!events.childElementCount) events.textContent = "Delay";
     $("labels").textContent = b.labels.join(" ");
     $("source").hidden = !b.sites.length;
     $("library").hidden = b.sites.length < 2;
     if (b.sites.length)
       $("source").textContent =
-        b.sites[0][0].split(/[\\/]/).at(-1) + ":" + (b.sites[0][1] + 1) + " ↗";
+        b.sites[0][0].split(/[\\/]/).at(-1) + ":" + (b.sites[0][1] + 1);
     $("back").disabled = i === 0;
     $("next").disabled = i === blocks.length - 1;
   }
@@ -450,10 +459,16 @@ function select(t, i = blockAt(t), before = false) {
   $("time").textContent = time.toFixed(3) + " ms";
   draw();
 }
+function playbackButton() {
+  const title = playing ? "Pause" : "Play";
+  $("play").setAttribute("aria-label", title);
+  $("play").title = title + " (Space)";
+  $("play").setAttribute("aria-pressed", playing);
+}
 function pause() {
   playing = false;
   cancelAnimationFrame(frame);
-  $("play").textContent = "▶";
+  playbackButton();
 }
 function jump(i) {
   pause();
@@ -499,7 +514,7 @@ $("play").onclick = () => {
   playing = true;
   previous = performance.now();
   hover = null;
-  $("play").textContent = "Ⅱ";
+  playbackButton();
   frame = requestAnimationFrame(tick);
 };
 $("back").onclick = () => jump(selected - 1);
@@ -599,6 +614,28 @@ $("trajectory").onclick = (e) => {
   }
 };
 window.onkeydown = (e) => {
+  if (e.key === "Escape" && !form.hidden) {
+    edit(false);
+    $("edit").focus();
+    return;
+  }
+  if (
+    e.target.role === "tab" &&
+    ["ArrowRight", "ArrowLeft", "Home", "End"].includes(e.key)
+  ) {
+    e.preventDefault();
+    const recon =
+      e.key === "End" || (e.key !== "Home" && e.target.id === "sequence");
+    page(recon);
+    $(recon ? "images" : "sequence").focus();
+    return;
+  }
+  if (
+    e.defaultPrevented ||
+    (e.key === " " && e.target.matches("button:focus-visible"))
+  )
+    return;
+
   if (
     !blocks ||
     $("timeline").hidden ||
@@ -652,15 +689,24 @@ function page(recon) {
   pause();
   $("timeline").hidden = recon;
   $("recon").hidden = !recon;
-  $("sequence").setAttribute("aria-pressed", !recon);
-  $("images").setAttribute("aria-pressed", recon);
+  for (const tab of [$("sequence"), $("images")]) {
+    const active = (tab.id === "images") === recon;
+    tab.setAttribute("aria-selected", active);
+    tab.tabIndex = active ? 0 : -1;
+  }
   draw();
 }
 $("sequence").onclick = () => page(false);
 $("images").onclick = () => page(true);
-$("simulate").onclick = () => {
+let started;
+$("repeat").onclick = $("simulate").onclick = () => {
+  started = performance.now();
+  $("repeat").hidden = true;
+  $("welcome").hidden = false;
+  $("simulate").hidden = true;
   $("simulate").disabled = true;
-  $("status").hidden = false;
+  $("recon").setAttribute("aria-busy", "true");
+
   $("tiles").hidden = true;
   $("status").textContent = "Simulating the phantom and reconstructing…";
   send("simulate");
@@ -676,14 +722,18 @@ function edit(visible) {
     for (const [name, v] of Object.entries({ x, y, z, offset, t1, t2 }))
       form.elements[name].value = v;
   }
+  $("edit").setAttribute("aria-expanded", visible);
+  if (!visible && !form.hidden) $("edit").focus();
   form.hidden = !visible;
-  $("spin").hidden = visible;
-  if (!visible) spin();
+  if (visible) form.elements.x.focus();
+  else spin();
 }
-$("edit").onclick = () => edit(form.hidden);
+$("edit").onclick = () => {
+  if (!$("edit").hasAttribute("aria-disabled")) edit(form.hidden);
+};
 $("cancel").onclick = () => edit(false);
 function probe() {
-  $("edit").disabled = true;
+  $("edit").setAttribute("aria-disabled", "true");
   trace = null;
   $("values").textContent = "Computing…";
   if (!stale) message("");
@@ -735,11 +785,16 @@ window.onmessage = ({ data: m }) => {
     message("");
     $("rerun").hidden = true;
     $("library").disabled = $("source").disabled = false;
-    $("status").hidden = false;
+
     $("tiles").hidden = true;
+    $("welcome").hidden = false;
+    $("repeat").hidden = true;
+    $("simulate").hidden = false;
     $("status").textContent = "64 × 64 phantom · Single 2D acquisition";
     document.querySelector("main").hidden = true;
     $("loading").hidden = false;
+    $("loading").setAttribute("aria-busy", "true");
+    $("recon").removeAttribute("aria-busy");
     $("loading").textContent = "Building sequence…";
     send("ready");
     return;
@@ -749,7 +804,8 @@ window.onmessage = ({ data: m }) => {
       pause();
       stale = true;
       $("rerun").hidden = !!m.snapshot;
-      $("simulate").disabled = $("edit").disabled = true;
+      $("repeat").disabled = $("simulate").disabled = true;
+      $("edit").setAttribute("aria-disabled", "true");
       message(m.error);
       return;
     }
@@ -759,6 +815,7 @@ window.onmessage = ({ data: m }) => {
     log.className = "primary";
     log.textContent = "Show Python output";
     log.onclick = () => send("log");
+    $("loading").removeAttribute("aria-busy");
     $("loading").replaceChildren(m.error, log);
     return;
   }
@@ -769,6 +826,7 @@ window.onmessage = ({ data: m }) => {
     message("Source changed · Showing the previous run");
     $("source").disabled =
       $("library").disabled =
+      $("repeat").disabled =
       $("simulate").disabled =
         true;
   }
@@ -792,11 +850,13 @@ window.onmessage = ({ data: m }) => {
     $("total").textContent = "/ " + (blocks.length - 1);
     $("summary").textContent =
       data.duration.toFixed(2) + " ms · " + blocks.length + " blocks";
-    $("check").textContent = m.issues.length
-      ? m.issues.length + (m.issues.length === 1 ? " issue" : " issues")
-      : "Checks passed";
-    $("check").disabled = !m.issues.length;
-    $("check").classList.toggle("invalid", !!m.issues.length);
+    $("passed").title = "Checks passed · " + $("summary").textContent;
+    $("check").title = "Inspect issues · " + $("summary").textContent;
+    $("snapshot").hidden = !m.snapshot;
+    $("passed").hidden = !!m.issues.length;
+    $("check").hidden = !m.issues.length;
+    $("check").textContent =
+      m.issues.length + (m.issues.length === 1 ? " issue" : " issues");
     $("simulate").disabled = stale || !!m.issues.length || !m.adc.length;
     if ($("simulate").disabled)
       $("status").textContent = m.issues.length
@@ -828,9 +888,9 @@ window.onmessage = ({ data: m }) => {
     probe();
   }
   if (m.kind === "probe") {
-    $("edit").disabled = false;
-    $("edit").textContent =
-      settings.xyz.join(", ") + " mm · " + settings.offset + " Hz ⌄";
+    $("edit").removeAttribute("aria-disabled");
+    $("position").textContent =
+      settings.xyz.join(", ") + " mm · " + settings.offset + " Hz";
     if (m.error) {
       $("values").textContent = "Unavailable";
       message(m.error);
@@ -841,26 +901,121 @@ window.onmessage = ({ data: m }) => {
     }
   }
   if (m.kind === "simulate") {
+    $("recon").removeAttribute("aria-busy");
+    $("simulate").hidden = false;
     $("simulate").disabled = stale;
     if (m.error) {
       $("status").textContent = m.error;
       return;
     }
-    $("status").hidden = true;
+    $("welcome").hidden = true;
+    $("repeat").hidden = false;
+    $("repeat").disabled = stale;
     $("tiles").hidden = false;
     for (const name of ["image", "kspace", "phantom"])
       $(name).src = "data:image/png;base64," + m[name];
     $("shape").textContent =
-      "Magnitude · " + m.shape.join(" × ") + " · " + m.device;
+      "Magnitude · " +
+      m.shape.join(" × ") +
+      " · " +
+      m.device +
+      " · " +
+      ((performance.now() - started) / 1000).toFixed(1) +
+      " s";
   }
   if (m.kind === "seek") {
     page(false);
     jump(m.index);
   }
 };
-new ResizeObserver(draw).observe($("timeline"));
-new MutationObserver(draw).observe(document.body, {
+// Store ratios so the split survives editor resizing. Each sash is also
+// operable with the arrow keys, Home/End and a double click to reset.
+function sash(id, horizontal) {
+  const grip = $(id),
+    panes = grip.parentElement;
+  const first = horizontal ? $("wave") : panes.querySelector("article");
+  const second = horizontal ? panes : first.nextElementSibling;
+  const axis = horizontal ? "clientY" : "clientX";
+  const length = horizontal ? "offsetHeight" : "offsetWidth";
+  // Use measured sizes, including any minimum the grid has enforced.
+  function bounds() {
+    const total = first[length] + second[length];
+    if (!total || !grip.offsetWidth) return;
+    const min = horizontal
+      ? (100 * parseFloat(getComputedStyle(first).minHeight)) / total
+      : 35;
+    const max = horizontal
+      ? 100 - (100 * parseFloat(getComputedStyle(second).minHeight)) / total
+      : 60;
+    const value = (100 * first[length]) / total;
+    return { total, min, max, value };
+  }
+  const observer = new ResizeObserver(() => {
+    const size = bounds();
+    if (!size) return;
+    for (const [attr, key] of [
+      ["min", "min"],
+      ["max", "max"],
+      ["now", "value"],
+    ])
+      grip.setAttribute("aria-value" + attr, Math.round(size[key]));
+  });
+  observer.observe(first);
+  observer.observe(second);
+  function set(percent, size) {
+    const value = clamp(percent, size.min, size.max);
+    if (horizontal)
+      $("timeline").style.setProperty("--upper", value / (100 - value) + "fr");
+    else panes.style.setProperty("--share", value + "%");
+  }
+  grip.onpointerdown = (e) => {
+    e.preventDefault();
+    const start = e[axis],
+      size = bounds();
+    grip.setPointerCapture(e.pointerId);
+    grip.classList.add("moving");
+    grip.onpointermove = (event) =>
+      set(size.value + (100 * (event[axis] - start)) / size.total, size);
+  };
+  grip.onlostpointercapture = () => {
+    grip.onpointermove = null;
+    grip.classList.remove("moving");
+  };
+  grip.ondblclick = () =>
+    horizontal
+      ? $("timeline").style.removeProperty("--upper")
+      : panes.style.removeProperty("--share");
+  grip.onkeydown = (e) => {
+    const size = bounds();
+    const next = {
+      Home: size.min,
+      End: size.max,
+      [horizontal ? "ArrowDown" : "ArrowRight"]: size.value + 3,
+      [horizontal ? "ArrowUp" : "ArrowLeft"]: size.value - 3,
+    }[e.key];
+    if (next != null) {
+      e.preventDefault();
+      set(next, size);
+    }
+  };
+}
+sash("split", true);
+sash("columns", false);
+
+// Delegate sizing to the grid. Invalidate raster caches when a theme changes
+// even if VS Code keeps the same theme class (e.g. Dark+ to Dark Modern).
+const resize = new ResizeObserver(draw);
+for (const id of ["wave", "trajectory", "vector"]) resize.observe($(id));
+const themes = new MutationObserver(() => {
+  background = overviewKey = null;
+  draw();
+});
+themes.observe(document.documentElement, {
   attributes: true,
-  attributeFilter: ["class"],
+  attributeFilter: ["style"],
+});
+themes.observe(document.body, {
+  attributes: true,
+  attributeFilter: ["class", "data-vscode-theme-id"],
 });
 send("ready");

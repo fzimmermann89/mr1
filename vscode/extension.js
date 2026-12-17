@@ -277,7 +277,10 @@ function activate(context) {
       }
       if (data.kind === "sequence") {
         // The serialized snapshot has Pulseq row numbers, not script lines.
-        if (snapshot) for (const b of data.blocks) b.sites = [];
+        if (snapshot) {
+          data.snapshot = true;
+          for (const b of data.blocks) b.sites = [];
+        }
         blocks = data.blocks;
         sourceStops();
         if (
