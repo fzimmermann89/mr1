@@ -1,0 +1,1 @@
+The toolbar icons are from [Microsoft's Codicons](https://github.com/microsoft/vscode-codicons), © Microsoft Corporation, licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The font is a WOFF subset of `@vscode/codicons` 0.0.46-24 containing the glyphs used by the player.

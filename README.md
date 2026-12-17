@@ -65,6 +65,14 @@ and gradients an explicit `dwell`, then use `seq.snap(system)` to put it on the 
 For RF design, use `pp.rf.slr`, `pp.rf.small_tip` or `pp.rf.spsp`. Check the resulting rotation
 with `pp.rf.profile`. See the [pulse design examples](examples/README.md).
 
+## Inspect sequences in VS Code
+
+Play mr1 Python scripts or Pulseq `.seq` files in the [VS Code extension](vscode/README.md).
+Step through blocks, measure timing and gradient moments, inspect k-space and spin magnetization,
+or preview a phantom reconstruction. Coding assistants can control the same player via MCP.
+
+![Radial FLASH waveforms, k-space trajectory and spin probe beside Python code in VS Code](vscode/screenshots/player.png)
+
 ## Simulate tissue maps
 
 `PDGSignalModel` uses phase distribution graphs

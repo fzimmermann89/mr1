@@ -537,3 +537,25 @@ def test_min_duration_follows_the_events() -> None:
     assert float(block.duration) == pytest.approx(2e-3)  # at least the minimum
     assert float(block.replace(gx=long).duration) == pytest.approx(3e-3)  # grows with the events
     assert float(Sequence([block, block.replace(gx=long)]).duration) == pytest.approx(5e-3)
+
+
+def test_timing_landmarks() -> None:
+    """RF and ADC delays count, ADC dead time only affects the block end."""
+    delay = torch.tensor(1e-3, dtype=torch.float64, requires_grad=True)
+    seq = Sequence()
+    seq.add_block(RF(signal=[1.0, 1.0], delay=2e-6, center=1e-6, dwell=1e-6))
+    seq.add_block(make_delay(delay))
+    seq.add_block(ADC(num_samples=4, dwell=1e-6, delay=3e-6, dead_time=2e-6))
+    timing = seq.timing()
+    assert timing.rf_blocks == [0] and timing.adc_blocks == [2]
+    assert float(timing.at(0, 'rf_center').detach()) == pytest.approx(3e-6)
+    assert float(timing.at(2, 'end').detach()) == pytest.approx(float(seq.duration.detach()))
+    center = timing.at(2, 'adc_center')
+    torch.testing.assert_close(center, seq.adc_times().samples.mean())
+    delta = timing.interval(0, 2, 'rf_center', 'adc_center')
+    torch.testing.assert_close(delta, -timing.interval(2, 0, 'adc_center', 'rf_center'))
+    assert torch.autograd.grad(delta, delay)[0].item() == 1
+    with pytest.raises(ValueError, match='no rf_center'):
+        timing.at(1, 'rf_center')
+    with pytest.raises(IndexError):
+        timing.at(-1)

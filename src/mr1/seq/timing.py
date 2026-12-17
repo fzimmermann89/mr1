@@ -6,7 +6,7 @@ nonnegative block durations.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import torch
 
@@ -14,6 +14,8 @@ from mr1.seq.events import GRADIENT_SLOTS, ZYX, ArbitraryGradient, TrapezoidGrad
 
 if TYPE_CHECKING:
     from mr1.seq.sequence import Block, Sequence
+
+Landmark = Literal['start', 'end', 'rf_center', 'adc_center']
 
 _AXES = tuple(GRADIENT_SLOTS[c] for c in ZYX)
 
@@ -230,6 +232,32 @@ class Timing:
             _block_durations(blocks, ends, minimum, device) if blocks else torch.zeros(0, dtype=torch.float64)
         )
         self.start = torch.cumsum(self.duration, 0) - self.duration
+
+    def at(self, block: int, event: Landmark = 'start') -> torch.Tensor:
+        """Absolute time [s] of a landmark in a zero-based block.
+
+        The ADC center lies halfway between the first and last samples, even for an even
+        sample count. It need not coincide with a sample or the k-space origin.
+        """
+        if not 0 <= block < len(self.start):
+            raise IndexError(f'Block {block} out of range')
+        start = self.start[block]
+        b = self.blocks[block]
+        if event == 'start':
+            return start
+        if event == 'end':
+            return start + self.duration[block]
+        if event == 'rf_center' and b.rf is not None:
+            return start + b.rf.delay + b.rf.center
+        if event == 'adc_center' and b.adc is not None:
+            return start + b.adc.delay + b.adc.duration / 2
+        raise ValueError(f'Block {block} has no {event}')
+
+    def interval(
+        self, first: int, last: int, from_event: Landmark = 'start', to_event: Landmark = 'start'
+    ) -> torch.Tensor:
+        """Signed time [s] between two landmarks, e.g. ``interval(0, 5, 'rf_center', 'rf_center')``."""
+        return self.at(last, to_event) - self.at(first, from_event)
 
     def moments(self, query: torch.Tensor, first: bool = False) -> torch.Tensor:
         """Get the gradient moments up to ``query`` times in (z, y, x) order, with the block rotations applied.

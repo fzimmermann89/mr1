@@ -1,0 +1,143 @@
+{
+  "name": "mr1-player",
+  "displayName": "MR1 Sequence Player",
+  "description": "Play MR1 Python and Pulseq sequences, inspect magnetization, and reconstruct a phantom.",
+  "publisher": "mr1",
+  "version": "0.4.1",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/fzimmermann89/mr1.git",
+    "directory": "vscode"
+  },
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "license": "BSD-3-Clause",
+  "categories": [
+    "Visualization",
+    "Debuggers"
+  ],
+  "main": "./extension.js",
+  "extensionKind": [
+    "workspace"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": {
+      "supported": false
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "mr1.play",
+        "title": "Play Sequence",
+        "category": "MR1",
+        "icon": "$(play-circle)"
+      },
+      {
+        "command": "mr1.example",
+        "title": "Open Radial Example",
+        "category": "MR1"
+      },
+      {
+        "command": "mr1.nextBlock",
+        "title": "Step to Next Block",
+        "category": "MR1",
+        "enablement": "mr1.active"
+      },
+      {
+        "command": "mr1.previousBlock",
+        "title": "Step to Previous Block",
+        "category": "MR1",
+        "enablement": "mr1.active"
+      },
+      {
+        "command": "mr1.pause",
+        "title": "Play or Pause Timeline",
+        "category": "MR1",
+        "enablement": "mr1.active"
+      },
+      {
+        "command": "mr1.snapshot",
+        "title": "Inspect Paused Sequence",
+        "category": "MR1",
+        "icon": "$(debug-inspect)",
+        "enablement": "debugState == stopped"
+      },
+      {
+        "command": "mr1.connect",
+        "title": "Connect AI",
+        "category": "MR1"
+      },
+      {
+        "command": "mr1.disconnect",
+        "title": "Disconnect AI",
+        "category": "MR1"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "mr1.play",
+          "when": "editorLangId == python || resourceExtname == .seq",
+          "group": "navigation@2"
+        },
+        {
+          "command": "mr1.snapshot",
+          "when": "editorLangId == python && debugState == stopped",
+          "group": "navigation@1"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "mr1.play",
+        "key": "ctrl+alt+enter",
+        "mac": "cmd+alt+enter",
+        "when": "editorTextFocus && (editorLangId == python || resourceExtname == .seq)"
+      },
+      {
+        "command": "mr1.nextBlock",
+        "key": "ctrl+alt+m right",
+        "mac": "cmd+alt+m right",
+        "when": "mr1.sourceFocus && editorTextFocus"
+      },
+      {
+        "command": "mr1.previousBlock",
+        "key": "ctrl+alt+m left",
+        "mac": "cmd+alt+m left",
+        "when": "mr1.sourceFocus && editorTextFocus"
+      },
+      {
+        "command": "mr1.pause",
+        "key": "ctrl+alt+m space",
+        "mac": "cmd+alt+m space",
+        "when": "mr1.sourceFocus && editorTextFocus"
+      }
+    ],
+    "configuration": {
+      "title": "MR1",
+      "properties": {
+        "mr1.python": {
+          "type": "string",
+          "default": "",
+          "description": "Interpreter with MR1 installed. Defaults to the selected Python environment, then python3 on PATH (python on Windows).",
+          "scope": "machine-overridable"
+        },
+        "mr1.reconstruction": {
+          "type": "string",
+          "default": "direct_reconstruction",
+          "description": "Default method ID, e.g. sense, tv or a saved Python filename like my_recon.py."
+        },
+        "mr1.reconstructionFolder": {
+          "type": "string",
+          "default": ".mr1/reconstructions",
+          "description": "Folder of trusted Python reconstructions. Relative paths start at the workspace folder. Set an absolute path to share between projects."
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,326 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src $origin; style-src $origin; font-src $origin; img-src data:;"
+    />
+    <link rel="stylesheet" href="$css" />
+    <title>Sequence player</title>
+  </head>
+  <body>
+    <div id="loading" role="status" aria-busy="true">Building sequence…</div>
+    <main hidden>
+      <header>
+        <nav role="tablist" aria-label="Sequence views">
+          <button
+            role="tab"
+            id="sequence"
+            aria-selected="true"
+            aria-controls="timeline"
+          >
+            Sequence
+          </button>
+          <button
+            role="tab"
+            id="images"
+            aria-selected="false"
+            tabindex="-1"
+            aria-controls="recon"
+          >
+            Reconstruction
+          </button>
+        </nav>
+        <span id="snapshot" hidden>Snapshot</span>
+        <span id="summary"></span>
+        <span id="passed">Checks passed</span>
+        <button id="check" title="Go to next issue" hidden></button>
+      </header>
+      <div class="bar" id="annotation" hidden>
+        <strong id="anchor"></strong><span id="note" role="status"></span>
+        <button
+          class="icon"
+          id="unpin"
+          title="Dismiss note"
+          aria-label="Dismiss note"
+        ></button>
+      </div>
+      <div id="alert" role="alert" hidden>
+        <span id="notice"></span><button id="rerun" hidden>Run again</button>
+        <button
+          id="dismiss"
+          class="icon"
+          title="Dismiss"
+          aria-label="Dismiss"
+        ></button>
+      </div>
+      <section id="timeline" role="tabpanel" aria-labelledby="sequence">
+        <div>
+          <div
+            class="bar"
+            id="transport"
+            role="group"
+            aria-label="Playback and zoom"
+          >
+            <button
+              id="play"
+              class="icon"
+              aria-label="Play"
+              title="Play (Space)"
+              aria-pressed="false"
+            ></button>
+            <select
+              id="speed"
+              title="Playback speed. 1× crosses the visible time window in six seconds"
+              aria-label="Playback speed"
+            >
+              <option value="0.25">¼×</option>
+              <option value="1" selected>1×</option>
+              <option value="2">2×</option>
+              <option value="5">5×</option>
+            </select>
+            <span class="divider"></span>
+            <button
+              id="back"
+              class="icon"
+              title="Previous block (←)"
+              aria-label="Previous block"
+            ></button>
+            <label
+              >Block
+              <input type="number" id="block" min="0" aria-label="Block index"
+            /></label>
+            <span id="total"></span>
+            <button
+              id="next"
+              class="icon"
+              title="Next block (→)"
+              aria-label="Next block"
+            ></button>
+            <button
+              id="stop"
+              class="icon"
+              title="Toggle block breakpoint (B)"
+              aria-label="Toggle block breakpoint"
+            ></button>
+            <span class="divider"></span>
+            <button id="rf" title="Next RF center (R) · Shift for previous">
+              RF
+            </button>
+            <button id="adc" title="Next ADC readout (A) · Shift for previous">
+              ADC
+            </button>
+            <div id="zoom">
+              <output id="time" aria-live="off"></output>
+              <span class="divider"></span>
+              <button
+                class="icon"
+                id="ruler"
+                title="Measure from the playhead (M) or Shift-drag a range. Hold Alt to disable snapping."
+                aria-label="Measure time"
+                aria-pressed="false"
+              ></button>
+              <button
+                id="out"
+                class="icon"
+                title="Zoom out (−)"
+                aria-label="Zoom out"
+              ></button>
+              <button
+                id="in"
+                class="icon"
+                title="Zoom in (+)"
+                aria-label="Zoom in"
+              ></button>
+              <button
+                id="fit"
+                class="icon"
+                title="Fit sequence (F)"
+                aria-label="Fit sequence"
+              ></button>
+            </div>
+          </div>
+          <div id="measurement" class="bar" hidden>
+            <output id="a"></output><output id="b"></output>
+            <button id="delta" title="Zoom to interval"></button>
+            <span id="frequency"></span>
+            <output id="moments"></output>
+            <button
+              class="icon"
+              id="clear"
+              title="Clear measurement (Escape)"
+              aria-label="Clear measurement"
+            ></button>
+          </div>
+        </div>
+        <canvas
+          id="wave"
+          tabindex="0"
+          aria-label="RF, gradients, ADC and magnetization. Scrub or zoom with the wheel."
+        ></canvas>
+        <canvas
+          id="overview"
+          title="Drag to pan · Wheel on waveforms to zoom · Click the block ruler to break"
+          aria-label="Drag to navigate the entire sequence"
+        ></canvas>
+        <div class="bar" id="details">
+          <button
+            id="side"
+            title="Toggle just before and after the RF center"
+            hidden
+          ></button
+          ><output id="duration"></output><span id="events"></span
+          ><span id="labels"></span><button id="source"></button
+          ><button id="library" title="Open the block constructor">
+            Definition
+          </button>
+        </div>
+        <div class="panes">
+          <div
+            class="sash"
+            id="split"
+            role="separator"
+            aria-label="Waveform height"
+            aria-orientation="horizontal"
+            tabindex="0"
+          ></div>
+          <div
+            class="sash"
+            id="columns"
+            role="separator"
+            aria-label="Trajectory width"
+            aria-orientation="vertical"
+            tabindex="0"
+          ></div>
+          <article>
+            <div class="bar">
+              <h2>Trajectory</h2>
+              <span id="sample"></span>
+              <select id="plane" aria-label="Projection">
+                <option>kx–ky</option>
+                <option>kx–kz</option>
+                <option>ky–kz</option>
+              </select>
+            </div>
+            <canvas
+              id="trajectory"
+              aria-label="Click a sample to seek"
+            ></canvas>
+          </article>
+          <article>
+            <div class="bar">
+              <h2>Spin probe</h2>
+              <button
+                id="edit"
+                aria-expanded="false"
+                aria-controls="settings"
+                title="Single spin · Set position, off-resonance and relaxation"
+              >
+                <span id="position"></span>
+              </button>
+            </div>
+            <div id="spin">
+              <canvas id="vector" aria-label="Magnetization vector"></canvas>
+              <div id="values"></div>
+            </div>
+            <form id="settings" hidden>
+              <label
+                >x · mm<input
+                  name="x"
+                  type="number"
+                  step="any"
+                  value="0"
+                  required
+              /></label>
+              <label
+                >y · mm<input
+                  name="y"
+                  type="number"
+                  step="any"
+                  value="0"
+                  required
+              /></label>
+              <label
+                >z · mm<input
+                  name="z"
+                  type="number"
+                  step="any"
+                  value="0"
+                  required
+              /></label>
+              <label
+                >Δf · Hz<input
+                  name="offset"
+                  type="number"
+                  step="any"
+                  value="0"
+                  required
+              /></label>
+              <label
+                >T1 · ms<input
+                  name="t1"
+                  type="number"
+                  min="0.001"
+                  step="any"
+                  value="1000"
+                  required
+              /></label>
+              <label
+                >T2 · ms<input
+                  name="t2"
+                  type="number"
+                  min="0.001"
+                  step="any"
+                  value="80"
+                  required
+              /></label>
+              <button type="button" id="cancel">Cancel</button
+              ><button class="primary">Apply</button>
+            </form>
+          </article>
+        </div>
+      </section>
+      <section id="recon" role="tabpanel" aria-labelledby="images" hidden>
+        <div>
+          <fieldset id="solver">
+            <div class="bar">
+              <select id="method" aria-label="Reconstruction method"></select>
+              <button
+                id="editMethod"
+                title="Create or open a reconstruction in the Python editor"
+              >
+                Edit in Python
+              </button>
+              <select id="slice" aria-label="Image frame" hidden></select>
+              <button id="repeat" class="primary" hidden>Reconstruct</button>
+            </div>
+          </fieldset>
+        </div>
+        <div id="welcome">
+          <div id="status" role="status">
+            64 × 64 phantom · 2D · Single coil
+          </div>
+          <button class="primary" id="simulate">
+            Simulate &amp; reconstruct
+          </button>
+        </div>
+        <div id="tiles" hidden>
+          <figure>
+            <figcaption id="shape"></figcaption>
+            <img id="image" alt="Reconstructed magnitude" />
+          </figure>
+          <figure>
+            <figcaption>Phantom · M₀</figcaption>
+            <img id="phantom" alt="Spin density" />
+          </figure>
+          <figure>
+            <figcaption>Signal · log magnitude</figcaption>
+            <img id="kspace" alt="Acquired signal" />
+          </figure>
+        </div>
+      </section>
+    </main>
+    <script src="$js"></script>
+  </body>
+</html>

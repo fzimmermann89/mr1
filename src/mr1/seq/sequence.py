@@ -348,6 +348,14 @@ class Sequence(MutableSequence[Block]):
             for block in self.blocks
         ]
 
+    def timing(self) -> Timing:
+        """Get block starts, durations, event times and gradient moments. Recompute after editing the sequence.
+
+        Use ``timing.rf_blocks`` and ``timing.adc_blocks`` to locate events and `Timing.interval` to
+        measure times between their centers. All times are in seconds.
+        """
+        return Timing(self)
+
     def check_timing(self) -> list[Issue]:
         """Check rasters, dead times and ringdown times against `system`; no issues: the timing is valid.
 
