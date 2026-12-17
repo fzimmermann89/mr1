@@ -118,9 +118,18 @@ def probe(
 
 
 @mcp.tool()
-def reconstruct(show: bool = True) -> list:
-    """Simulate the loaded sequence and return a magnitude PNG. Show it in Reconstruction unless show=False."""
-    result = request('simulate', show=show)
+def list_reconstructions() -> dict:
+    """List available solver IDs and settings, including saved workspace Python reconstructions."""
+    return request('methods')
+
+
+@mcp.tool()
+def reconstruct(show: bool = True, method: str | None = None, options: dict | None = None) -> list:
+    """Reconstruct cached or newly simulated data. Omit method for current settings.
+
+    Saved .py methods execute trusted Python. Returns the first magnitude PNG.
+    """
+    result = request('simulate', show=show, method=method, options=options)
     image = Image(data=base64.b64decode(result.pop('image')), format='png')
     return [json.dumps(result), image]
 

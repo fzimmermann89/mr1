@@ -21,9 +21,26 @@ Play a Python sequence or Pulseq file beside the editor. The Python process runs
 - Click the block ruler or press **B** to stop on a block. Enabled, unconditional VS Code source breakpoints also stop playback on matching blocks. Click a source link to see the construction site. Mapping is best effort for copied or reused blocks.
 - On RF blocks, toggle **Before RF / After RF**. Click the spin position to change coordinates, off-resonance, T1 and T2. This is one stationary spin at equilibrium initially. MR1 applies the shaped rotation at the RF center. Free precession and relaxation act between centers. Readings are sampled at block boundaries, RF centers, ADC samples and a regular time grid. Hover over the vector for its sample time.
 - For a live Python value, pause the Python debugger with a breakpoint and run **MR1: Inspect Paused Sequence**. This explicitly writes a temporary Pulseq snapshot of `seq` or `sequence` in the selected frame. The debugger and extension must share a filesystem. Snapshots need to be Pulseq-serializable and have no source links.
-- **Reconstruction** simulates a 64 × 64 density phantom over the defined FOV on CUDA when available, otherwise CPU. T1 is 0.45 + density seconds and T2 is 0.04 + 0.07 × density seconds. MR2 applies direct reconstruction with Voronoi density compensation. The trajectory determines the output matrix. Reconstruction supports one 2D acquisition. The player accepts up to 50,000 blocks and 500,000 ADC samples per preview.
 
-Play again to apply edits. Block stops keep their numeric index, so check them after inserting blocks. Close the player to stop its Python process. The MR1 output channel includes script output and tracebacks.
+Play again to apply sequence edits. Block stops keep their numeric index, so check them after inserting blocks. Close the player to stop its Python process. The MR1 output channel includes script output and tracebacks.
+
+## Reconstruction
+
+Choose a method and click **Simulate & reconstruct**. Subsequent runs reuse the same k-space until you replay the sequence. **Edit in Python** saves a built-in method as a new file or opens your existing one. Edit it, save, then click **Reconstruct**.
+
+```python
+from mr1_player_reco import run
+
+
+def reconstruct(kdata):
+    return run(kdata, 'tv', regularization=0.005, iterations=12)
+```
+
+The player provides `run` and passes a fresh copy of MR2 KData. You can also write your own function returning MR2 IData or a torch tensor ending in (y, x). Only run trusted files. Save them in `.mr1/reconstructions/` or set `mr1.reconstructionFolder` to a shared directory. Set `mr1.reconstruction` to a solver ID or filename to choose a default.
+
+Direct and iterative SENSE work with MR2 alone. Install [MRui](https://github.com/fzimmermann89/mrui) in the selected interpreter for its full registry. GRAPPA needs Cartesian calibration lines. Low rank and quantitative mapping need multiple frames. SNRAware downloads weights on first use.
+
+Previews use a single-coil 64 × 64 phantom over the defined FOV on CUDA when available, otherwise CPU. T1 is 0.45 + density seconds and T2 is 0.04 + 0.07 × density seconds. The viewer displays up to 64 independently normalized 2D magnitude frames and the first frame of k-space. Limits are 50,000 blocks and 500,000 ADC samples.
 
 ## Share the player with Codex or Claude Code
 
@@ -37,6 +54,7 @@ Try asking *“Play radial.py, measure the first two RF centers, then show me th
 - `get_state`, `find_blocks` and `inspect_block` read the current view, events, source lines, gradients and ADC trajectory.
 - `focus` selects a view, block, ADC sample and trajectory plane with an optional note. `seek` and `zoom` navigate by time.
 - `measure`, `probe` and `reconstruct` display results by default. Pass `show=false` for background queries.
+- `list_reconstructions` lists solver IDs, options and saved files. Try `reconstruct(method="tv", options={"iterations": 12})` or `reconstruct(method="radial_tv.py")`.
 
 Block and sample indices start at zero. The player uses milliseconds. In Python, `seq.timing().interval(0, 5, 'rf_center', 'rf_center')` returns seconds. The ADC midpoint can differ from the k-space origin.
 

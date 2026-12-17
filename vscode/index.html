@@ -281,20 +281,24 @@
         </div>
       </section>
       <section id="recon" role="tabpanel" aria-labelledby="images" hidden>
-        <div class="bar">
-          <h2>MR2 direct reconstruction</h2>
-          <span>Voronoi DCF</span>
-          <button
-            class="icon"
-            id="repeat"
-            title="Simulate again"
-            aria-label="Simulate again"
-            hidden
-          ></button>
+        <div>
+          <fieldset id="solver">
+            <div class="bar">
+              <select id="method" aria-label="Reconstruction method"></select>
+              <button
+                id="editMethod"
+                title="Create or open a reconstruction in the Python editor"
+              >
+                Edit in Python
+              </button>
+              <select id="slice" aria-label="Image frame" hidden></select>
+              <button id="repeat" class="primary" hidden>Reconstruct</button>
+            </div>
+          </fieldset>
         </div>
         <div id="welcome">
           <div id="status" role="status">
-            64 × 64 phantom · Single 2D acquisition
+            64 × 64 phantom · 2D · Single coil
           </div>
           <button class="primary" id="simulate">
             Simulate &amp; reconstruct

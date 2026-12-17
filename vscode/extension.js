@@ -4,6 +4,7 @@ const bridge = require("./bridge");
 const vscode = require("vscode");
 const { spawn } = require("node:child_process");
 const { readFileSync, mkdtempSync, rmSync, existsSync } = require("node:fs");
+const presets = require("./presets");
 const path = require("node:path");
 const readline = require("node:readline");
 const { window, workspace, Uri } = vscode;
@@ -244,6 +245,13 @@ function activate(context) {
   // Listeners and worker belong to a single run, even when the panel is reused.
   function play(panel, doc, python, sameFile, snapshot) {
     const view = panel.webview;
+    const config = workspace.getConfiguration("mr1", doc?.uri);
+    const root =
+      (doc && workspace.getWorkspaceFolder(doc.uri)?.uri.fsPath) ??
+      workspace.workspaceFolders?.[0]?.uri.fsPath ??
+      (doc && path.dirname(doc.fileName));
+    const folder =
+      root && path.resolve(root, config.get("reconstructionFolder"));
     const column =
       window.visibleTextEditors.find((editor) => editor.document === doc)
         ?.viewColumn ?? vscode.ViewColumn.One;
@@ -400,6 +408,8 @@ function activate(context) {
           data.snapshot = true;
           for (const b of data.blocks) b.sites = [];
         }
+        data.saved = presets.list(folder);
+        data.defaultMethod = config.get("reconstruction");
         scan = data;
         blocks = data.blocks;
         sourceStops();
@@ -541,8 +551,36 @@ function activate(context) {
             });
           }
         }
-        if (["probe", "simulate"].includes(m.kind) && child?.stdin.writable)
+        if (m.kind === "editMethod") {
+          try {
+            const file = await presets.open(folder, m);
+            if (file) {
+              await window.showTextDocument(Uri.file(file), {
+                viewColumn: column,
+              });
+              send({
+                kind: "saved",
+                saved: presets.list(folder),
+                select: path.basename(file),
+              });
+            }
+          } catch (err) {
+            window.showErrorMessage(err.message);
+          }
+        }
+        if (m.kind === "refreshMethods")
+          send({ kind: "saved", saved: presets.list(folder) });
+        if (["probe", "simulate"].includes(m.kind) && child?.stdin.writable) {
+          if (m.kind === "simulate") {
+            try {
+              m.script = presets.script(folder, m.method);
+            } catch (err) {
+              send({ kind: m.kind, id: m.id, error: err.message });
+              return;
+            }
+          }
           child.stdin.write(JSON.stringify(m) + "\n");
+        }
       }),
     );
     // VS Code can skip reloading identical HTML. Reuse the live page so an

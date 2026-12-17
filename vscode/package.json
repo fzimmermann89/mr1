@@ -3,7 +3,7 @@
   "displayName": "MR1 Sequence Player",
   "description": "Play MR1 Python and Pulseq sequences, inspect magnetization, and reconstruct a phantom.",
   "publisher": "mr1",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/fzimmermann89/mr1.git",
@@ -126,6 +126,16 @@
           "default": "",
           "description": "Interpreter with MR1 installed. Defaults to the selected Python environment, then python3 on PATH (python on Windows).",
           "scope": "machine-overridable"
+        },
+        "mr1.reconstruction": {
+          "type": "string",
+          "default": "direct_reconstruction",
+          "description": "Default method ID, e.g. sense, tv or a saved Python filename like my_recon.py."
+        },
+        "mr1.reconstructionFolder": {
+          "type": "string",
+          "default": ".mr1/reconstructions",
+          "description": "Folder of trusted Python reconstructions. Relative paths start at the workspace folder. Set an absolute path to share between projects."
         }
       }
     }

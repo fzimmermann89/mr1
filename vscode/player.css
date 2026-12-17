@@ -98,7 +98,6 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) {
   content: "\ea6c";
   color: var(--vscode-editorWarning-foreground);
 }
-#repeat::before,
 #rerun::before {
   content: "\eb37";
 }
@@ -788,4 +787,22 @@ img {
 }
 #unpin::before {
   content: "\ea76";
+}
+#solver {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+#solver .bar {
+  flex-wrap: wrap;
+  padding-block: 5px;
+}
+#method {
+  max-width: min(230px, 100%);
+  min-width: 0;
+  flex: 0 1 auto;
+}
+#editMethod {
+  color: var(--vscode-textLink-foreground);
 }

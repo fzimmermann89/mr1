@@ -13,8 +13,10 @@ from typing import TextIO
 from unittest.mock import patch
 from weakref import WeakKeyDictionary
 
+import mr1_player_reco as reco
 import numpy as np
 import torch
+from mr2.data import KData
 
 import mr1
 from mr1.pdg.data import Voxels
@@ -282,10 +284,8 @@ def png(values: np.ndarray) -> str:
     return base64.b64encode(stream.getvalue()).decode()
 
 
-def simulate(seq: Sequence, size: int = 64) -> dict:
-    """Simulate a single-slice phantom and reconstruct with MR2's trajectory DCF."""
-    import mr2
-
+def acquire(seq: Sequence, size: int = 64) -> tuple[KData, torch.Tensor]:
+    """Simulate once per playback session so solver comparisons use identical k-space."""
     torch.set_num_threads(4)
     if 'FOV' not in seq.definitions:
         raise ValueError('Set the FOV definition in metres before simulating.')
@@ -304,19 +304,36 @@ def simulate(seq: Sequence, size: int = 64) -> dict:
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     m0 = density[None].to(device)
     data = mr1.PDGSignalModel(seq).to(device).kdata(m0, 0.45 + m0, 0.04 + 0.07 * m0)
-    if data.data.shape[:-2].numel() != 1:
-        raise ValueError('This preview supports one 2D acquisition.')
-    # Round only the Voronoi inputs in grid units. Floating point drift at
-    # repeated spoke centers otherwise gives each sample a full central cell.
-    grid = mr2.data.KTrajectory.from_tensor(data.traj.as_tensor().round(decimals=6))
-    dcf = mr2.data.DcfData.from_traj_voronoi(grid)
-    recon = mr2.algorithms.reconstruction.DirectReconstruction(data, csm=None, dcf=dcf).to(device)(data)
-    magnitude = recon.data.abs()
-    if magnitude.shape[:-2].numel() != 1:
-        raise ValueError('Expected a single reconstructed slice.')
-    image = magnitude.flatten(0, -3)[0].cpu().detach().numpy()
-    signal = data.data.abs().flatten(0, -3)[0].cpu().detach().numpy()
+    if data.header.recon_matrix.z != 1:
+        raise ValueError('This preview supports 2D acquisitions.')
+    return data, density
+
+
+def reconstruct(
+    acquisition: tuple[KData, torch.Tensor],
+    method: str = reco.DIRECT,
+    options: dict | None = None,
+    script: str | None = None,
+) -> dict:
+    """Run on a copy so a custom solver cannot modify the next solver's input."""
+    original, density = acquisition
+    data = original.clone()
+    device = data.data.device
+    if script:
+        output = reco.custom(Path(script), data)
+    else:
+        output = reco.run(data, method, **(options or {})).data
+    if output.ndim < 2 or not output.numel():
+        raise ValueError('Expected an image with at least two dimensions.')
+    frames = output.abs().reshape(-1, *output.shape[-2:])
+    if len(frames) > 64:
+        raise ValueError('Preview up to 64 image frames.')
+    image = frames[0].cpu().detach().numpy()
+    signal = original.data.abs().reshape(-1, *original.data.shape[-2:])[0].cpu().detach().numpy()
     return {
+        'method': method,
+        'frame_labels': reco.parameters(method, options or {}).map_labels if method == 'quantitative' else [],
+        'frames': [png(frame.cpu().detach().numpy()) for frame in frames[1:]],
         'device': torch.cuda.get_device_name(device) if device.type == 'cuda' else 'CPU',
         'phantom': png(density.detach().numpy()),
         'kspace': png(np.log1p(1000 * signal / (signal.max() or 1))),
@@ -324,6 +341,11 @@ def simulate(seq: Sequence, size: int = 64) -> dict:
         'shape': image.shape,
         'readouts': signal.shape,
     }
+
+
+def simulate(seq: Sequence, size: int = 64) -> dict:
+    """Run the default preview without opening a session."""
+    return reconstruct(acquire(seq, size))
 
 
 def main(path: Path, output: TextIO) -> None:
@@ -336,7 +358,8 @@ def main(path: Path, output: TextIO) -> None:
     seq, sources = load(path)
     with torch.no_grad():
         seq = seq.to('cpu')
-        emit(kind='sequence', **inspect(seq, sources))
+        emit(kind='sequence', methods=reco.methods(), reco_hint=reco.registry()[1], **inspect(seq, sources))
+        acquisition = None
         for line in sys.stdin:
             request = json.loads(line)
             kind = request['kind']
@@ -344,7 +367,13 @@ def main(path: Path, output: TextIO) -> None:
                 if kind == 'probe':
                     emit(kind=kind, id=request.get('id'), trace=probe(seq, **request['settings']))
                 elif kind == 'simulate':
-                    emit(kind=kind, id=request.get('id'), **simulate(seq))
+                    cached = acquisition is not None
+                    if not cached:
+                        acquisition = acquire(seq)
+                    result = reconstruct(
+                        acquisition, request.get('method', reco.DIRECT), request.get('options'), request.get('script')
+                    )
+                    emit(kind=kind, id=request.get('id'), cached=cached, **result)
             except Exception as error:
                 traceback.print_exc()
                 emit(kind=kind, id=request.get('id'), error=str(error))

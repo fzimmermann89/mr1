@@ -796,6 +796,7 @@ function page(recon) {
   if ($("timeline").hidden !== recon) annotate("", "");
   $("timeline").hidden = recon;
   $("recon").hidden = !recon;
+  if (recon) send("refreshMethods");
   for (const tab of [$("sequence"), $("images")]) {
     const active = (tab.id === "images") === recon;
     tab.setAttribute("aria-selected", active);
@@ -805,19 +806,68 @@ function page(recon) {
 }
 $("sequence").onclick = () => page(false);
 $("images").onclick = () => page(true);
-let started;
-$("repeat").onclick = $("simulate").onclick = () => simulate();
-function simulate(id) {
+// The solver registry describes only the parameters that apply to simulated data.
+const method = $("method");
+let options = {};
+let started,
+  images = [],
+  acquired = false;
+function catalog() {
+  const entries = { ...data.methods };
+  for (const name of data.saved)
+    entries[name] = { name, fields: {}, custom: true };
+  return entries;
+}
+function methods(preferred) {
+  const entries = catalog();
+  method.replaceChildren();
+  for (const [id, item] of Object.entries(entries))
+    method.add(new Option(item.name, id));
+  method.value = Object.hasOwn(entries, preferred)
+    ? preferred
+    : "direct_reconstruction";
+  configure(preferred === method.value ? options : {});
+}
+function configure(values = {}) {
+  options = values;
+  const entry = catalog()[method.value];
+  method.title = [entry.description, data.reco_hint].filter(Boolean).join(" ");
+  $("editMethod").title = entry.custom
+    ? "Open " + method.value + " · Save edits before reconstructing"
+    : "Save these settings as an editable Python file";
+  if (!$("simulate").hidden && !$("simulate").disabled)
+    $("status").textContent =
+      method.value === "snraware"
+        ? "MRui downloads model weights on first use."
+        : "64 × 64 phantom · 2D · Single coil";
+}
+method.onchange = () => configure();
+$("editMethod").onclick = () => {
+  const values = {};
+  for (const [key, field] of Object.entries(catalog()[method.value].fields))
+    values[key] = options[key] ?? field.default;
+  send("editMethod", { method: method.value, options: values });
+};
+$("slice").onchange = () =>
+  ($("image").src =
+    "data:image/png;base64," + images[$("slice").selectedIndex]);
+$("repeat").onclick = $("simulate").onclick = () => {
+  simulate(undefined, { method: method.value, options });
+};
+function simulate(id, config) {
   started = performance.now();
+  $("solver").disabled = true;
   $("repeat").hidden = true;
+  $("slice").hidden = true;
   $("welcome").hidden = false;
   $("simulate").hidden = true;
   $("simulate").disabled = true;
   $("recon").setAttribute("aria-busy", "true");
-
   $("tiles").hidden = true;
-  $("status").textContent = "Simulating the phantom and reconstructing…";
-  send("simulate", { id });
+  $("status").textContent = acquired
+    ? "Reconstructing cached k-space…"
+    : "Simulating the phantom and reconstructing…";
+  send("simulate", { id, ...config });
 }
 function edit(visible) {
   if (visible) {
@@ -879,6 +929,7 @@ function state() {
     markers: marks,
     plane: ["xy", "xz", "yz"][$("plane").selectedIndex],
     note: $("note").textContent,
+    reconstruction_method: method.value,
     reconstruction_ready: !$("tiles").hidden,
     view: $("timeline").hidden ? "reconstruction" : "sequence",
     stale,
@@ -939,6 +990,11 @@ let computation;
 function agent({ id, action, args }) {
   try {
     if (!blocks) throw Error("No sequence loaded.");
+    if (action === "methods")
+      return send("reply", {
+        id,
+        result: { methods: catalog(), hint: data.reco_hint },
+      });
     if (stale && action !== "state")
       throw Error("Source changed or worker stopped. Play again.");
     const { block, time: at, before, start, end, show } = args;
@@ -992,11 +1048,30 @@ function agent({ id, action, args }) {
           (!form.hidden || $("edit").hasAttribute("aria-disabled"))
         )
           throw Error("Spin probe is busy.");
+        let config;
+        if (action === "simulate") {
+          const name = args.method ?? method.value;
+          const entries = catalog();
+          if (!Object.hasOwn(entries, name))
+            throw Error("Unknown reconstruction. Use list_reconstructions.");
+          const defaults = name === method.value ? options : {};
+          config = { method: name, options: { ...defaults, ...args.options } };
+          if (
+            Object.keys(config.options).some(
+              (key) => !Object.hasOwn(entries[name].fields, key),
+            )
+          )
+            throw Error("Unknown solver parameter.");
+          if (show) {
+            method.value = name;
+            configure(config.options);
+          }
+        }
         computation = { id, show, time, beforeRF };
-        if (!show) send(action, { id, settings: args.settings });
+        if (!show) send(action, { id, settings: args.settings, ...config });
         else if (action === "simulate") {
           page(true);
-          simulate(id);
+          simulate(id, config);
         } else {
           page(false);
           settings = args.settings;
@@ -1012,6 +1087,15 @@ function agent({ id, action, args }) {
   }
 }
 window.onmessage = ({ data: m }) => {
+  if (m.kind === "saved" && blocks) {
+    if (m.select || JSON.stringify(data.saved) !== JSON.stringify(m.saved)) {
+      data.saved = m.saved;
+      methods(m.select ?? method.value);
+      if (m.select) configure();
+    }
+    return;
+  }
+  if (m.kind === "simulate" && !m.error) acquired = true;
   if (m.kind === "agent") return agent(m);
   if (m.id && m.id === computation?.id) {
     const job = computation;
@@ -1020,7 +1104,15 @@ window.onmessage = ({ data: m }) => {
       ? null
       : m.kind === "probe"
         ? spinResult(sampleAt(m.trace, job.time, job.beforeRF))
-        : { shape: m.shape, device: m.device, image: m.image };
+        : {
+            method: m.method,
+            cached: m.cached,
+            frames: 1 + m.frames.length,
+            frame_labels: m.frame_labels,
+            shape: m.shape,
+            device: m.device,
+            image: m.image,
+          };
     send("reply", { id: m.id, result, error: m.error });
     if (!job.show) return;
   }
@@ -1041,6 +1133,8 @@ window.onmessage = ({ data: m }) => {
     if (blocks) resume = { selected, left, span, time, beforeRF };
     if (!m.sameFile) resume = null;
     if (!m.sameFile) {
+      method.replaceChildren();
+      options = {};
       stops.clear();
       form.reset();
       settings = { xyz: [0, 0, 0], offset: 0, t1: 1000, t2: 80 };
@@ -1064,7 +1158,7 @@ window.onmessage = ({ data: m }) => {
     $("welcome").hidden = false;
     $("repeat").hidden = true;
     $("simulate").hidden = false;
-    $("status").textContent = "64 × 64 phantom · Single 2D acquisition";
+    $("status").textContent = "64 × 64 phantom · 2D · Single coil";
     document.querySelector("main").hidden = true;
     $("loading").hidden = false;
     $("loading").setAttribute("aria-busy", "true");
@@ -1107,6 +1201,12 @@ window.onmessage = ({ data: m }) => {
   }
   if (m.kind === "sequence") {
     data = m;
+    acquired = false;
+    images = [];
+    $("solver").disabled = false;
+    $("slice").hidden = true;
+    $("simulate").textContent = "Simulate & reconstruct";
+    methods(method.value || m.defaultMethod);
     blocks = m.blocks;
     background = null;
     overviewKey = null;
@@ -1178,6 +1278,10 @@ window.onmessage = ({ data: m }) => {
   }
   if (m.kind === "simulate") {
     $("recon").removeAttribute("aria-busy");
+    $("solver").disabled = false;
+    $("simulate").textContent = acquired
+      ? "Reconstruct"
+      : "Simulate & reconstruct";
     $("simulate").hidden = false;
     $("simulate").disabled = stale;
     if (m.error) {
@@ -1188,10 +1292,19 @@ window.onmessage = ({ data: m }) => {
     $("repeat").hidden = false;
     $("repeat").disabled = stale;
     $("tiles").hidden = false;
+    images = [m.image, ...m.frames];
+    $("slice").replaceChildren(
+      ...images.map(
+        (_, i) => new Option(m.frame_labels[i] || "Frame " + (i + 1), i),
+      ),
+    );
+    $("slice").hidden = images.length === 1;
+
     for (const name of ["image", "kspace", "phantom"])
       $(name).src = "data:image/png;base64," + m[name];
     $("shape").textContent =
-      "Magnitude · " +
+      (catalog()[m.method]?.name ?? m.method) +
+      " · " +
       m.shape.join(" × ") +
       " · " +
       m.device +

@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 import torch
 from PIL import Image
-from player import inspect, load, probe, simulate
+from player import acquire, inspect, load, probe, reconstruct
 
 import mr1.seq as pp
 
@@ -65,17 +65,45 @@ def test_timing() -> None:
 
 
 @torch.no_grad()
-def test_radial() -> None:
+def test_radial(tmp_path: Path) -> None:
     """Keep the bundled demo playable and verify repeated DC points share a cell."""
     seq, sources = load(Path(__file__).with_name('radial.py'))
     data = inspect(seq, sources)
     assert not data['issues']
     assert len(data['adc']) == len(data['points']) == 48 * 128
     assert len(sources[2]) == 2
-    result = simulate(seq)
+    acquisition = acquire(seq)
+    result = reconstruct(acquisition)
     image = np.array(Image.open(io.BytesIO(base64.b64decode(result['image']))))
     assert image.shape == (64, 64)
     assert image[:5, :5].mean() < 0.4 * image[32, 32]
+
+    original = acquisition[0].data.clone()
+    script = tmp_path / 'custom.py'
+    for frames in (2, 3):
+        script.write_text(
+            f'import torch\ndef reconstruct(kdata):\n    kdata.data.zero_()\n    return torch.ones({frames}, 4, 5)\n'
+        )
+        result = reconstruct(acquisition, script.name, script=str(script))
+        assert result['shape'] == (4, 5)
+        assert len(result['frames']) == frames - 1
+        torch.testing.assert_close(original, acquisition[0].data)
+    script.write_text('')
+    with pytest.raises(ValueError, match='Define reconstruct'):
+        reconstruct(acquisition, script.name, script=str(script))
+
+
+def test_mrui() -> None:
+    """Expose the installed MRui registry and run its TV solver on the same input."""
+    algorithms = pytest.importorskip('mrui.algorithms')
+    import mr1_player_reco as reco
+
+    assert set(reco.methods()) == {algorithm.id for algorithm in algorithms.ALGORITHMS}
+    seq, _ = load(Path(__file__).with_name('radial.py'))
+    acquisition = acquire(seq)
+    assert reconstruct(acquisition, 'tv', {'iterations': 2})['shape'] == (64, 64)
+    with pytest.raises(ValueError, match='at least two frames'):
+        reconstruct(acquisition, 'low_rank')
 
 
 def test_repeated_rf() -> None:
