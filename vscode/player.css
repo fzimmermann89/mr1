@@ -581,7 +581,7 @@ img {
     width: 39px;
   }
 }
-@media (max-width: 570px) {
+@media (max-width: 600px) {
   #total,
   #summary {
     display: none;
@@ -733,4 +733,59 @@ img {
   #settings button {
     height: 22px;
   }
+}
+#ruler::before {
+  content: "\ea96";
+}
+#clear::before {
+  content: "\ea76";
+}
+#ruler[aria-pressed="true"] {
+  background: var(--vscode-toolbar-activeBackground);
+  color: var(--accent);
+}
+#measurement {
+  font-size: 12px;
+  flex-wrap: wrap;
+  column-gap: 12px;
+  min-height: 28px;
+}
+#measurement output {
+  color: var(--muted);
+}
+#delta {
+  font-family: var(--vscode-editor-font-family);
+  color: var(--vscode-textLink-foreground);
+}
+#clear {
+  margin-left: auto;
+}
+@media (max-width: 570px) {
+  #frequency {
+    display: none;
+  }
+  #measurement {
+    font-size: 11px;
+    gap: 4px;
+  }
+}
+#annotation {
+  white-space: normal;
+  padding-block: 4px;
+  background: var(--vscode-editorWidget-background);
+  border-left: 2px solid var(--accent);
+}
+#anchor {
+  flex: none;
+  font-size: 12px;
+}
+#annotation #note {
+  overflow-wrap: anywhere;
+  color: var(--vscode-foreground);
+}
+#unpin {
+  margin-left: auto;
+}
+#unpin::before {
+  content: "\ea76";
 }

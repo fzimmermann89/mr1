@@ -37,6 +37,15 @@
         <span id="passed">Checks passed</span>
         <button id="check" title="Go to next issue" hidden></button>
       </header>
+      <div class="bar" id="annotation" hidden>
+        <strong id="anchor"></strong><span id="note" role="status"></span>
+        <button
+          class="icon"
+          id="unpin"
+          title="Dismiss note"
+          aria-label="Dismiss note"
+        ></button>
+      </div>
       <div id="alert" role="alert" hidden>
         <span id="notice"></span><button id="rerun" hidden>Run again</button>
         <button
@@ -47,80 +56,100 @@
         ></button>
       </div>
       <section id="timeline" role="tabpanel" aria-labelledby="sequence">
-        <div
-          class="bar"
-          id="transport"
-          role="group"
-          aria-label="Playback and zoom"
-        >
-          <button
-            id="play"
-            class="icon"
-            aria-label="Play"
-            title="Play (Space)"
-            aria-pressed="false"
-          ></button>
-          <select
-            id="speed"
-            title="Playback speed. 1× crosses the visible time window in six seconds"
-            aria-label="Playback speed"
+        <div>
+          <div
+            class="bar"
+            id="transport"
+            role="group"
+            aria-label="Playback and zoom"
           >
-            <option value="0.25">¼×</option>
-            <option value="1" selected>1×</option>
-            <option value="2">2×</option>
-            <option value="5">5×</option>
-          </select>
-          <span class="divider"></span>
-          <button
-            id="back"
-            class="icon"
-            title="Previous block (←)"
-            aria-label="Previous block"
-          ></button>
-          <label
-            >Block
-            <input type="number" id="block" min="0" aria-label="Block index"
-          /></label>
-          <span id="total"></span>
-          <button
-            id="next"
-            class="icon"
-            title="Next block (→)"
-            aria-label="Next block"
-          ></button>
-          <button
-            id="stop"
-            class="icon"
-            title="Toggle block breakpoint (B)"
-            aria-label="Toggle block breakpoint"
-          ></button>
-          <span class="divider"></span>
-          <button id="rf" title="Next RF center (R) · Shift for previous">
-            RF
-          </button>
-          <button id="adc" title="Next ADC readout (A) · Shift for previous">
-            ADC
-          </button>
-          <div id="zoom">
-            <output id="time" aria-live="off"></output>
+            <button
+              id="play"
+              class="icon"
+              aria-label="Play"
+              title="Play (Space)"
+              aria-pressed="false"
+            ></button>
+            <select
+              id="speed"
+              title="Playback speed. 1× crosses the visible time window in six seconds"
+              aria-label="Playback speed"
+            >
+              <option value="0.25">¼×</option>
+              <option value="1" selected>1×</option>
+              <option value="2">2×</option>
+              <option value="5">5×</option>
+            </select>
             <span class="divider"></span>
             <button
-              id="out"
+              id="back"
               class="icon"
-              title="Zoom out (−)"
-              aria-label="Zoom out"
+              title="Previous block (←)"
+              aria-label="Previous block"
+            ></button>
+            <label
+              >Block
+              <input type="number" id="block" min="0" aria-label="Block index"
+            /></label>
+            <span id="total"></span>
+            <button
+              id="next"
+              class="icon"
+              title="Next block (→)"
+              aria-label="Next block"
             ></button>
             <button
-              id="in"
+              id="stop"
               class="icon"
-              title="Zoom in (+)"
-              aria-label="Zoom in"
+              title="Toggle block breakpoint (B)"
+              aria-label="Toggle block breakpoint"
             ></button>
+            <span class="divider"></span>
+            <button id="rf" title="Next RF center (R) · Shift for previous">
+              RF
+            </button>
+            <button id="adc" title="Next ADC readout (A) · Shift for previous">
+              ADC
+            </button>
+            <div id="zoom">
+              <output id="time" aria-live="off"></output>
+              <span class="divider"></span>
+              <button
+                class="icon"
+                id="ruler"
+                title="Measure from the playhead (M) or Shift-drag a range. Hold Alt to disable snapping."
+                aria-label="Measure time"
+                aria-pressed="false"
+              ></button>
+              <button
+                id="out"
+                class="icon"
+                title="Zoom out (−)"
+                aria-label="Zoom out"
+              ></button>
+              <button
+                id="in"
+                class="icon"
+                title="Zoom in (+)"
+                aria-label="Zoom in"
+              ></button>
+              <button
+                id="fit"
+                class="icon"
+                title="Fit sequence (F)"
+                aria-label="Fit sequence"
+              ></button>
+            </div>
+          </div>
+          <div id="measurement" class="bar" hidden>
+            <output id="a"></output><output id="b"></output>
+            <button id="delta" title="Zoom to interval"></button>
+            <span id="frequency"></span>
             <button
-              id="fit"
               class="icon"
-              title="Fit sequence (F)"
-              aria-label="Fit sequence"
+              id="clear"
+              title="Clear measurement (Escape)"
+              aria-label="Clear measurement"
             ></button>
           </div>
         </div>

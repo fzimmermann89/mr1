@@ -3,7 +3,7 @@
   "displayName": "MR1 Sequence Player",
   "description": "Play MR1 Python and Pulseq sequences, inspect magnetization, and reconstruct a phantom.",
   "publisher": "mr1",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/fzimmermann89/mr1.git",
@@ -66,6 +66,16 @@
         "category": "MR1",
         "icon": "$(debug-inspect)",
         "enablement": "debugState == stopped"
+      },
+      {
+        "command": "mr1.connect",
+        "title": "Connect AI",
+        "category": "MR1"
+      },
+      {
+        "command": "mr1.disconnect",
+        "title": "Disconnect AI",
+        "category": "MR1"
       }
     ],
     "menus": {

@@ -93,6 +93,74 @@ function amplitude(wave, t) {
     [b, v] = wave[i];
   return u + ((v - u) * (t - a)) / (b - a);
 }
+// Keep markers in sequence time so they survive panning, zoom and playback.
+let marks = [],
+  dragging = -1;
+function snap(t, free = false) {
+  t = clamp(t, 0, data.duration);
+  const i = blockAt(t),
+    b = blocks[i];
+  const options = [
+    [b.start, "Start"],
+    [b.start + b.duration, "End"],
+  ];
+  if (b.center != null) options.push([b.start + b.center, "RF"]);
+  if (b.count)
+    options.push([
+      (data.adc[b.first] + data.adc[b.first + b.count - 1]) / 2,
+      "ADC",
+    ]);
+  let hit = { ms: t },
+    distance = (7 * span) / ($("wave").clientWidth - gutter);
+  if (!free)
+    for (const [ms, kind] of options) {
+      if (Math.abs(t - ms) <= distance) {
+        hit = { ms, landmark: kind + " · block " + i };
+        distance = Math.abs(t - ms);
+      }
+    }
+  return hit;
+}
+function mark(points) {
+  marks = points;
+  $("measurement").hidden = !points.length;
+  $("ruler").setAttribute("aria-pressed", !!points.length);
+  for (const [i, id] of ["a", "b"].entries()) {
+    const item = points[i];
+    $(id).textContent = item
+      ? id.toUpperCase() + " " + Number(item.ms.toFixed(6)) + " ms"
+      : "Set B with M or click";
+    $(id).title = item?.landmark ?? "";
+  }
+  const dt = points.length === 2 ? points[1].ms - points[0].ms : 0;
+  $("delta").hidden = points.length !== 2;
+  $("delta").disabled = !dt;
+  $("delta").textContent = "Δt " + Number(dt.toFixed(6)) + " ms";
+  $("frequency").textContent = dt
+    ? (1000 / Math.abs(dt)).toFixed(2) + " Hz"
+    : "";
+  timeline();
+}
+function fitMarks() {
+  const a = marks[0].ms,
+    b = marks[1].ms;
+  span = Math.min(
+    data.duration,
+    Math.max(data.duration / 100000, 1.3 * Math.abs(b - a)),
+  );
+  left = clamp((a + b - span) / 2, 0, data.duration - span);
+  draw();
+}
+$("delta").onclick = fitMarks;
+$("clear").onclick = () => {
+  dragging = -1;
+  mark([]);
+};
+$("ruler").onclick = () => {
+  pause();
+  const here = snap(time, true);
+  mark(marks.length === 1 ? [marks[0], here] : [here]);
+};
 function timeline() {
   if (!blocks) return;
   const plot = canvas("wave");
@@ -209,6 +277,19 @@ function timeline() {
     }
   }
   line(X(time), 21, X(time), h - 21, fg, 1.3);
+  if (marks.length === 2) {
+    c.globalAlpha = 0.1;
+    c.fillStyle = accent;
+    c.fillRect(X(marks[0].ms), 21, (marks[1].ms - marks[0].ms) * dx, h - 42);
+    c.globalAlpha = 1;
+  }
+  marks.forEach(({ ms }, i) => {
+    const x = X(ms);
+    line(x, 21, x, h - 21, accent, 1.5);
+    c.fillStyle = accent;
+    c.fillRect(x - 7, 3, 14, 16);
+    text(i ? "B" : "A", x, 11, theme("plot"), "center");
+  });
   if (hover != null) {
     c.setLineDash([3, 3]);
     line(X(hover), 21, X(hover), h - 21, fg);
@@ -267,6 +348,8 @@ function timeline() {
   mini.c.strokeStyle = accent;
   mini.c.strokeRect(left * ratio, 0.5, span * ratio, mini.h - 1);
   mini.line(time * ratio, 0, time * ratio, mini.h, fg, 2);
+  for (const point of marks)
+    mini.line(point.ms * ratio, 0, point.ms * ratio, mini.h, accent, 2);
 }
 
 function trajectory() {
@@ -325,17 +408,21 @@ function trajectory() {
     $("sample").textContent = i - block.first + 1 + " / " + block.count;
   } else $("sample").textContent = "";
 }
+function sampleAt(samples, at = time, before = beforeRF) {
+  // The trace stores two samples at each pulse center. Read the actual
+  // left limit, not the preceding uniform-grid sample.
+  let idx = Math.max(0, upper(samples, at + 1e-8, (p) => p[0]) - 1);
+  if (before && idx > 0 && samples[idx - 1][0] === samples[idx][0]) idx--;
+  return samples[idx];
+}
 function spin() {
   const plot = canvas("vector");
   if (!plot || !trace) return;
   const { c, w, h, line, text } = plot;
-  // The trace stores two samples at each pulse center. Read the actual
-  // left limit, not the preceding uniform-grid sample.
-  let idx = Math.max(0, upper(trace, time + 1e-8, (p) => p[0]) - 1);
-  if (beforeRF && idx > 0 && trace[idx - 1][0] === trace[idx][0]) idx--;
+  const sample = sampleAt(trace);
   $("spin").title =
-    "Sample at " + trace[idx][0].toFixed(5) + " ms · Center-referenced RF";
-  const [, x, y, z] = trace[idx],
+    "Sample at " + sample[0].toFixed(5) + " ms · Center-referenced RF";
+  const [, x, y, z] = sample,
     r = Math.max(1, Math.min(w, h) * 0.38),
     cx = w / 2,
     cy = h / 2;
@@ -576,15 +663,32 @@ for (const el of [$("wave"), $("overview")]) {
         data.duration - span,
       );
       draw();
+    } else if (dragging >= 0) {
+      marks[dragging] = snap(cursor(e), e.altKey);
+      mark(marks);
     } else select(clamp(cursor(e), 0, data.duration));
   }
   el.onpointerdown = (e) => {
     pause();
     hover = null;
     if (el === $("wave") && e.offsetX < gutter) return;
-    if (el === $("wave") && e.offsetY < 21) return toggle(blockAt(cursor(e)));
+    if (el === $("wave")) {
+      const t = cursor(e);
+      if (e.shiftKey) {
+        marks = [snap(t, e.altKey)];
+        dragging = 1;
+      } else if (marks.length === 1) dragging = 1;
+      else
+        dragging = marks.findIndex(
+          (p) => (Math.abs(p.ms - t) * (el.clientWidth - gutter)) / span < 6,
+        );
+      if (dragging < 0 && e.offsetY < 21) return toggle(blockAt(t));
+    }
     el.setPointerCapture(e.pointerId);
     scrub(e);
+  };
+  el.onlostpointercapture = () => {
+    dragging = -1;
   };
   el.onpointermove = (e) => {
     if (el.hasPointerCapture(e.pointerId)) scrub(e);
@@ -654,6 +758,8 @@ window.onkeydown = (e) => {
     r: "rf",
     b: "stop",
     f: "fit",
+    m: "ruler",
+    escape: "clear",
     "+": "in",
     "=": "in",
     "-": "out",
@@ -687,6 +793,7 @@ $("check").onclick = () => {
 };
 function page(recon) {
   pause();
+  if ($("timeline").hidden !== recon) annotate("", "");
   $("timeline").hidden = recon;
   $("recon").hidden = !recon;
   for (const tab of [$("sequence"), $("images")]) {
@@ -699,7 +806,8 @@ function page(recon) {
 $("sequence").onclick = () => page(false);
 $("images").onclick = () => page(true);
 let started;
-$("repeat").onclick = $("simulate").onclick = () => {
+$("repeat").onclick = $("simulate").onclick = () => simulate();
+function simulate(id) {
   started = performance.now();
   $("repeat").hidden = true;
   $("welcome").hidden = false;
@@ -709,8 +817,8 @@ $("repeat").onclick = $("simulate").onclick = () => {
 
   $("tiles").hidden = true;
   $("status").textContent = "Simulating the phantom and reconstructing…";
-  send("simulate");
-};
+  send("simulate", { id });
+}
 function edit(visible) {
   if (visible) {
     const {
@@ -732,13 +840,13 @@ $("edit").onclick = () => {
   if (!$("edit").hasAttribute("aria-disabled")) edit(form.hidden);
 };
 $("cancel").onclick = () => edit(false);
-function probe() {
+function probe(id) {
   $("edit").setAttribute("aria-disabled", "true");
   trace = null;
   $("values").textContent = "Computing…";
   if (!stale) message("");
   draw();
-  send("probe", { settings });
+  send("probe", { settings, id });
 }
 form.onsubmit = (e) => {
   e.preventDefault();
@@ -752,7 +860,170 @@ form.onsubmit = (e) => {
   edit(false);
   probe();
 };
+// The displayed playhead is authoritative, including manual scrubs and RF side.
+function state() {
+  const b = blocks[selected];
+  const sample = b.count
+    ? clamp(upper(data.adc, time) - 1 - b.first, 0, b.count - 1)
+    : null;
+  return {
+    adc_sample: sample,
+    k_xyz_per_m:
+      sample == null ? null : (data.points[b.first + sample] ?? null),
+    labels: b.labels,
+    source: b.sites.map(([file, line]) => ({ file, line: line + 1 })),
+    block: selected,
+    time_ms: time,
+    before_rf: beforeRF,
+    range_ms: [left, left + span],
+    markers: marks,
+    plane: ["xy", "xz", "yz"][$("plane").selectedIndex],
+    note: $("note").textContent,
+    reconstruction_ready: !$("tiles").hidden,
+    view: $("timeline").hidden ? "reconstruction" : "sequence",
+    stale,
+    snapshot: !!data.snapshot,
+    duration_ms: data.duration,
+    blocks: blocks.length,
+    adc_samples: data.adc.length,
+    issues: data.issues.slice(0, 20),
+    issue_count: data.issues.length,
+    system: data.system,
+    settings,
+    spin: trace ? spinResult(sampleAt(trace)) : null,
+  };
+}
+function spinResult([sample_ms, mx, my, mz]) {
+  return { sample_ms, mx, my, mz };
+}
+function annotate(anchor, note) {
+  $("annotation").hidden = !note;
+  $("anchor").textContent = anchor;
+  $("note").textContent = note;
+}
+$("unpin").onclick = () => annotate("", "");
+function focusView({ view, block, sample, context, plane, note }) {
+  if (
+    sample != null &&
+    (!Number.isInteger(sample) ||
+      sample < 0 ||
+      !(sample < blocks[block]?.count))
+  )
+    throw Error("Choose an ADC block and a sample within its readout.");
+  const recon = view === "reconstruction";
+  hover = null;
+  page(recon);
+  annotate(
+    recon ? "Reconstruction" : block == null ? "Sequence" : "Block " + block,
+    note,
+  );
+  if (recon) return;
+  if (plane) $("plane").selectedIndex = ["xy", "xz", "yz"].indexOf(plane);
+  if (block != null) {
+    const previous = selected;
+    const first = blocks[Math.max(0, block - context)];
+    const last = blocks[Math.min(blocks.length - 1, block + context)];
+    const width = Math.max(
+      data.duration / 100000,
+      last.start + last.duration - first.start,
+    );
+    span = Math.min(data.duration, width * 1.1);
+    left = clamp(first.start - width * 0.05, 0, data.duration - span);
+    if (sample != null) select(data.adc[blocks[block].first + sample], block);
+    else jump(block);
+    if (previous === block) send("select", { index: block, reveal: true });
+  }
+  draw();
+}
+let computation;
+function agent({ id, action, args }) {
+  try {
+    if (!blocks) throw Error("No sequence loaded.");
+    if (stale && action !== "state")
+      throw Error("Source changed or worker stopped. Play again.");
+    const { block, time: at, before, start, end, show } = args;
+    if (block != null && (!Number.isInteger(block) || !blocks[block]))
+      throw Error("Block out of range.");
+    switch (action) {
+      case "state":
+        break;
+      case "focus":
+        focusView(args);
+        break;
+      case "seek":
+        if (
+          (block == null) === (at == null) ||
+          (at != null && !(at >= 0 && at <= data.duration))
+        )
+          throw Error("Choose one block or time in the sequence.");
+        if (before && blocks[block]?.center == null)
+          throw Error("Choose an RF block for before_rf.");
+        page(false);
+        if (block == null) select(at);
+        else if (before)
+          select(blocks[block].start + blocks[block].center, block, true);
+        else jump(block);
+        break;
+      case "markers":
+        page(false);
+        mark([snap(args.from_ms, true), snap(args.to_ms, true)]);
+        if (args.interval_ms) fitMarks();
+        return send("reply", { id, result: args });
+      case "zoom":
+        if (!(
+          start >= 0 &&
+          end - start >= data.duration / 100000 &&
+          end <= data.duration + 1e-8
+        ))
+          throw Error("Invalid zoom range.");
+        page(false);
+        left = start;
+        span = end - start;
+        draw();
+        break;
+      case "probe":
+      case "simulate":
+        if (computation)
+          throw Error("The previous computation is still running.");
+        if (action === "simulate" && $("simulate").disabled)
+          throw Error($("status").textContent);
+        if (
+          action === "probe" &&
+          (!form.hidden || $("edit").hasAttribute("aria-disabled"))
+        )
+          throw Error("Spin probe is busy.");
+        computation = { id, show, time, beforeRF };
+        if (!show) send(action, { id, settings: args.settings });
+        else if (action === "simulate") {
+          page(true);
+          simulate(id);
+        } else {
+          page(false);
+          settings = args.settings;
+          probe(id);
+        }
+        return;
+      default:
+        throw Error("Unknown player tool.");
+    }
+    send("reply", { id, result: state() });
+  } catch (err) {
+    send("reply", { id, error: err.message });
+  }
+}
 window.onmessage = ({ data: m }) => {
+  if (m.kind === "agent") return agent(m);
+  if (m.id && m.id === computation?.id) {
+    const job = computation;
+    computation = null;
+    const result = m.error
+      ? null
+      : m.kind === "probe"
+        ? spinResult(sampleAt(m.trace, job.time, job.beforeRF))
+        : { shape: m.shape, device: m.device, image: m.image };
+    send("reply", { id: m.id, result, error: m.error });
+    if (!job.show) return;
+  }
   if (m.kind === "action" && blocks) {
     if ($("timeline").hidden) page(false);
     $(m.action).click();
@@ -764,6 +1035,9 @@ window.onmessage = ({ data: m }) => {
   }
   if (m.kind === "restart") {
     pause();
+    computation = null;
+    $("clear").click();
+    annotate("", "");
     if (blocks) resume = { selected, left, span, time, beforeRF };
     if (!m.sameFile) resume = null;
     if (!m.sameFile) {
@@ -820,6 +1094,7 @@ window.onmessage = ({ data: m }) => {
     return;
   }
   if (m.kind === "stale") {
+    annotate("", "");
     stale = true;
     $("rerun").hidden = false;
     pause();
@@ -885,7 +1160,7 @@ window.onmessage = ({ data: m }) => {
       else jump(resume.selected);
     } else jump(read >= 0 ? read : Math.max(0, start));
     edit(false);
-    probe();
+    probe("loaded");
   }
   if (m.kind === "probe") {
     $("edit").removeAttribute("aria-disabled");
@@ -899,6 +1174,7 @@ window.onmessage = ({ data: m }) => {
       hasNegativeMz = trace.some((p) => p[3] < -1e-5);
       draw();
     }
+    if (m.id === "loaded") send("reply", { id: m.id, result: state() });
   }
   if (m.kind === "simulate") {
     $("recon").removeAttribute("aria-busy");

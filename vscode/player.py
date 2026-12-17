@@ -115,7 +115,8 @@ def inspect(seq: Sequence, sources: list) -> dict:
     # before building dense arrays rather than silently dropping samples.
     if len(seq) > 50000 or sum(b.adc.num_samples for b in seq if b.adc) > 500000:
         raise ValueError('Preview up to 50,000 blocks and 500,000 samples. Select a shorter run.')
-    gamma = effective_system(seq).gamma
+    system = effective_system(seq)
+    gamma = system.gamma
     issues = [{'block': e.block, 'message': str(e)} for e in seq.check(interpreter=None)]
     blocks = []
     # Spoiled repetitions commonly share thousands of RF magnitude samples.
@@ -179,6 +180,15 @@ def inspect(seq: Sequence, sources: list) -> dict:
         except (ValueError, RuntimeError) as error:
             issues.append({'block': -1, 'message': str(error)})
     return {
+        'system': {
+            'defaults': seq.system is None,
+            'max_grad_mT_m': 1000 * system.max_grad / abs(gamma) if np.isfinite(system.max_grad) else None,
+            'max_slew_T_m_s': system.max_slew / abs(gamma) if np.isfinite(system.max_slew) else None,
+            'grad_raster_s': system.grad_raster_time,
+            'rf_raster_s': system.rf_raster_time,
+            'adc_raster_s': system.adc_raster_time,
+            'block_raster_s': system.block_duration_raster,
+        },
         'shapes': shapes,
         'blocks': blocks,
         'duration': start,
@@ -332,12 +342,12 @@ def main(path: Path, output: TextIO) -> None:
             kind = request['kind']
             try:
                 if kind == 'probe':
-                    emit(kind=kind, trace=probe(seq, **request['settings']))
+                    emit(kind=kind, id=request.get('id'), trace=probe(seq, **request['settings']))
                 elif kind == 'simulate':
-                    emit(kind=kind, **simulate(seq))
+                    emit(kind=kind, id=request.get('id'), **simulate(seq))
             except Exception as error:
                 traceback.print_exc()
-                emit(kind=kind, error=str(error))
+                emit(kind=kind, id=request.get('id'), error=str(error))
 
 
 if __name__ == '__main__':

@@ -1,4 +1,6 @@
 // One editor companion and one Python process per playback session.
+const analysis = require("./analysis");
+const bridge = require("./bridge");
 const vscode = require("vscode");
 const { spawn } = require("node:child_process");
 const { readFileSync, mkdtempSync, rmSync, existsSync } = require("node:fs");
@@ -45,11 +47,90 @@ function activate(context) {
   });
   let current,
     request = 0;
+  let connection;
+  const setup = window.createOutputChannel("MR1 AI");
+
+  function disconnect() {
+    connection?.then((service) => service.dispose());
+    connection = undefined;
+    setup.clear();
+    setup.appendLine("Disconnected.");
+  }
+  async function agent(action, args) {
+    if (!workspace.isTrusted) throw Error("Trust the workspace first.");
+    if (action === "play") {
+      const roots = workspace.workspaceFolders.map(
+        (folder) => folder.uri.fsPath,
+      );
+      const doc = await workspace.openTextDocument(
+        Uri.file(bridge.entry(args.file, roots)),
+      );
+      if (doc.isDirty) throw Error("Save the script before playing.");
+      await window.showTextDocument(doc, {
+        viewColumn: vscode.ViewColumn.One,
+        preserveFocus: false,
+      });
+      const run = await open(doc);
+      if (!run) throw Error("Another sequence opened.");
+      return run.call("play", {});
+    }
+    if (!current) throw Error("Play a sequence first.");
+    if (!current.snapshot && !workspace.getWorkspaceFolder(current.doc.uri))
+      throw Error("Play a sequence inside this workspace.");
+    if (
+      args.show !== false &&
+      ["focus", "probe", "simulate", "zoom", "seek", "measure"].includes(action)
+    )
+      current.panel.reveal(current.panel.viewColumn, true);
+    return current.call(action, args);
+  }
+  async function connect() {
+    if (
+      !context.storageUri ||
+      !workspace.workspaceFolders?.length ||
+      !workspace.isTrusted
+    )
+      return window.showErrorMessage("Open a trusted workspace folder first.");
+    if (!connection) {
+      connection = bridge.connect(context.storageUri.fsPath, agent);
+      try {
+        await connection;
+      } catch (err) {
+        connection = undefined;
+        throw err;
+      }
+    }
+    const active = await connection;
+    if (!active) return;
+    const script = JSON.stringify(active.script);
+    setup.clear();
+    setup.appendLine(
+      "Connected for this window. Agents can execute workspace Python files. Use MR1: Disconnect AI to stop.",
+    );
+    setup.appendLine(
+      "Configure once on this host, then restart the agent. Keep these machine-specific paths local.",
+    );
+    setup.appendLine("Codex · add to this project’s .codex/config.toml");
+    setup.appendLine(
+      '[mcp_servers.mr1]\ncommand = "uv"\nargs = ["run", "--script", ' +
+        script +
+        "]\n",
+    );
+    setup.appendLine("Claude Code · run in the workspace folder");
+    setup.appendLine(
+      "claude mcp add --transport stdio mr1 -- uv run --script " + script,
+    );
+    setup.show();
+  }
   const command = (name, action) =>
     vscode.commands.registerCommand("mr1." + name, () =>
       current?.send({ kind: "action", action }),
     );
   context.subscriptions.push(
+    vscode.commands.registerCommand("mr1.connect", connect),
+    vscode.commands.registerCommand("mr1.disconnect", disconnect),
+    { dispose: () => connection?.then((service) => service.dispose()) },
+    setup,
     command("nextBlock", "next"),
     command("previousBlock", "back"),
     command("pause", "play"),
@@ -157,6 +238,7 @@ function activate(context) {
       snapshot,
     );
     vscode.commands.executeCommand("setContext", "mr1.active", true);
+    return current;
   }
 
   // Listeners and worker belong to a single run, even when the panel is reused.
@@ -166,11 +248,46 @@ function activate(context) {
       window.visibleTextEditors.find((editor) => editor.document === doc)
         ?.viewColumn ?? vscode.ViewColumn.One;
     let child,
+      scan,
       blocks = [],
       index = 0,
       stale = false,
       error = "";
     const send = (message) => view.postMessage(message);
+    // Only one agent call can be in flight. Replies belong to this playback
+    // session, so closing the panel or rerunning cannot return another scan.
+    let pending;
+    function finish({ error, result }) {
+      if (!pending) return;
+      clearTimeout(pending.timer);
+      if (error) pending.reject(Error(error));
+      else
+        pending.resolve({
+          file: snapshot ? "Paused snapshot" : doc.fileName,
+          ...result,
+        });
+      pending = undefined;
+    }
+    function call(action, args) {
+      if (["inspect", "find", "measure"].includes(action)) {
+        if (!scan || stale) throw Error("Play the updated sequence first.");
+        if (action === "inspect")
+          return analysis.inspect(scan, args.block ?? index, args.offset);
+        const result = analysis[action](scan, args);
+        if (action === "measure" && args.show) return call("markers", result);
+        return result;
+      }
+      return new Promise((resolve, reject) => {
+        if (pending) return reject(Error("Player busy."));
+        const id = require("node:crypto").randomUUID();
+        const timer = setTimeout(
+          () => finish({ error: "Player timed out." }),
+          170000,
+        );
+        pending = { id, resolve, reject, timer, action };
+        if (action !== "play") send({ kind: "agent", id, action, args });
+      });
+    }
     const subscriptions = [];
     const sourceFocus = () =>
       vscode.commands.executeCommand(
@@ -189,6 +306,7 @@ function activate(context) {
       send({ kind: "stale" });
     }
     function dispose() {
+      finish({ error: "Playback session ended." });
       child?.kill();
       if (snapshot) rmSync(snapshot.dir, { recursive: true, force: true });
       for (const sub of subscriptions) sub.dispose();
@@ -255,6 +373,7 @@ function activate(context) {
       }
       if (data.kind === "failure") {
         error = data.error;
+        finish({ error });
         if (!snapshot && !stale && data.line != null) {
           const range = doc.lineAt(
             Math.min(data.line, doc.lineCount - 1),
@@ -281,6 +400,7 @@ function activate(context) {
           data.snapshot = true;
           for (const b of data.blocks) b.sites = [];
         }
+        scan = data;
         blocks = data.blocks;
         sourceStops();
         if (
@@ -340,6 +460,7 @@ function activate(context) {
         },
       });
       child.on("close", () => {
+        finish({ error: error.trim().split("\n").at(-1) || "Python stopped." });
         if (current?.dispose === dispose)
           send({
             kind: "error",
@@ -381,6 +502,13 @@ function activate(context) {
         },
       ),
       view.onDidReceiveMessage(async (m) => {
+        if (
+          m.kind === "reply" &&
+          pending &&
+          (m.id === pending.id ||
+            (m.id === "loaded" && pending.action === "play"))
+        )
+          finish(m);
         if (m.kind === "ready" && !child) start();
         if (m.kind === "rerun" && !snapshot) {
           const helper = workspace.textDocuments.find(
@@ -421,7 +549,7 @@ function activate(context) {
     // edit keeps its zoom, probe and block stops.
     if (view.html) send({ kind: "restart", sameFile });
     else view.html = html(view);
-    return { panel, doc, dispose, send, snapshot };
+    return { panel, doc, dispose, send, snapshot, call };
   }
 }
 module.exports = { activate };

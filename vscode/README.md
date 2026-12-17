@@ -15,6 +15,7 @@ Play a Python sequence or Pulseq file beside the editor. The Python process runs
 ## Debug a sequence
 
 - Drag through the waveforms. The gutter reads the cursor value. Wheel to zoom, Shift+wheel to pan, or drag the overview. Click a trajectory sample to seek.
+- **Shift-drag** a time interval or press **M** at each endpoint. Drag either marker to adjust it. Snapping targets block edges, RF centers and ADC midpoints. Hold **Alt** while dragging for free placement. Click **Δt** to zoom, **Esc** to clear.
 - Drag a divider to resize the plots or double-click to reset. With a divider focused, use the arrow keys or Home and End.
 - In the player use **Space** to play, **← / →** for blocks, **R / A** for the next RF or ADC and **Shift** to go backwards. **F** fits the sequence. In the source editor press **Ctrl+Alt+M** (macOS **Cmd+Option+M**), then Space or an arrow.
 - Click the block ruler or press **B** to stop on a block. Enabled, unconditional VS Code source breakpoints also stop playback on matching blocks. Click a source link to see the construction site. Mapping is best effort for copied or reused blocks.
@@ -24,6 +25,21 @@ Play a Python sequence or Pulseq file beside the editor. The Python process runs
 
 Play again to apply edits. Block stops keep their numeric index, so check them after inserting blocks. Close the player to stop its Python process. The MR1 output channel includes script output and tracebacks.
 
+## Share the player with Codex or Claude Code
+
+Run **MR1: Connect AI** in a trusted folder. Follow the **MR1 AI** output to configure your client once on the same host. The adapter uses `uv` and installs the MCP SDK separately from the sequence interpreter. Reconnect after reopening the window. **MR1: Disconnect AI** stops new requests.
+
+**Only connect a trusted agent.** It can run saved Python files in the workspace with your permissions. This is a local connection with a per-session secret. Keep the generated paths local. No project configuration is changed automatically.
+
+Try asking *“Play radial.py, measure the first two RF centers, then show me the fifth readout and explain what I should check.”*
+
+- `play` runs a saved workspace file. All other tools share the loaded sequence, including paused snapshots.
+- `get_state`, `find_blocks` and `inspect_block` read the current view, events, source lines, gradients and ADC trajectory.
+- `focus` selects a view, block, ADC sample and trajectory plane with an optional note. `seek` and `zoom` navigate by time.
+- `measure`, `probe` and `reconstruct` display results by default. Pass `show=false` for background queries.
+
+Block and sample indices start at zero. The player uses milliseconds. In Python, `seq.timing().interval(0, 5, 'rf_center', 'rf_center')` returns seconds. The ADC midpoint can differ from the k-space origin.
+
 ## Development
 
-Run `python -m pytest vscode/` from the repository root. Package from this directory with `npx @vscode/vsce package --no-dependencies`. The extension uses plain JavaScript with no build step.
+Run `python -m pytest vscode/` and `node --test vscode/test_agent.js` from the repository root. Package from this directory with `npx @vscode/vsce package --no-dependencies`. The extension uses plain JavaScript with no build step.
