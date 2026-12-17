@@ -489,7 +489,7 @@ class RFTimes:
 def rf_times(seq: Sequence) -> RFTimes:
     """Get the centers and carrier of the excitation and refocusing pulses, see `RFTimes`."""
     timing = Timing(seq)
-    start, device = timing.start, timing.device
+    device = timing.device
     rf_entries = [(i, b.rf) for i, b in enumerate(seq.blocks) if b.rf is not None]
     rfs = [rf for _, rf in rf_entries]
     integral = rf_integrals(rfs).detach() if rfs else torch.zeros(0)
@@ -498,7 +498,7 @@ def rf_times(seq: Sequence) -> RFTimes:
         kind = pulse_role(rf.use, to_float(2 * math.pi * integral[p].abs()))
         if kind in groups:
             frequency, phase = rf.carrier(seq.larmor_frequency)
-            groups[kind].append((start[index] + rf.delay + rf.center, frequency, phase))
+            groups[kind].append((timing.at(index, 'rf_center'), frequency, phase))
 
     def stack(entries: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]) -> tuple[torch.Tensor, torch.Tensor]:
         if not entries:
