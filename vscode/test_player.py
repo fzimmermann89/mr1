@@ -43,7 +43,7 @@ def test_spin() -> None:
     seq.add_block(pp.make_block_pulse(math.pi / 2, duration=1e-3, use='excitation'))
     seq.add_block(pp.make_trapezoid('x', area=25, duration=1e-3))
     seq.add_block(pp.make_adc(10, dwell=1e-5))
-    trace = np.array(probe(seq, [10, 0, 0], 0, 1000, 80))
+    trace = np.array(probe(seq, seq.timing(), [10, 0, 0], 0, 1000, 80))
     center = float(seq[0].rf.delay + seq[0].rf.center) * 1000
     before, after = trace[np.isclose(trace[:, 0], center, atol=1e-9, rtol=0)]
     np.testing.assert_allclose(before[1:], [0, 0, 1], atol=1e-6)
@@ -125,7 +125,7 @@ def test_repeated_rf() -> None:
         seq.add_block(rf)
     data = inspect(seq, [[], []])
     assert len(data['shapes']) == 1
-    trace = probe(seq, [0, 0, 0], 0, 1e9, 1e9)
+    trace = probe(seq, seq.timing(), [0, 0, 0], 0, 1e9, 1e9)
     # The second pulse rotates about y, so the first +y magnetization remains.
     np.testing.assert_allclose(trace[-1][1:], [0, 1, 0], atol=1e-6)
 
@@ -144,7 +144,7 @@ def test_delay_only() -> None:
     """A sequence with no excitation remains at equilibrium."""
     seq = pp.Sequence()
     seq.add_block(pp.make_delay(0.01))
-    trace = probe(seq, [0, 0, 0], 42, 1000, 80)
+    trace = probe(seq, seq.timing(), [0, 0, 0], 42, 1000, 80)
     assert trace[-1] == [10, 0, 0, 1]
 
 

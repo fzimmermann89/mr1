@@ -1062,6 +1062,11 @@ function agent({ id, action, args }) {
         else jump(block);
         break;
       case "measure": {
+        if (
+          $("recon").hasAttribute("aria-busy") ||
+          $("edit").hasAttribute("aria-disabled")
+        )
+          throw Error("Player busy. Try again shortly.");
         const { show, ...interval } = args;
         send("measure", { id, show, interval });
         return;
@@ -1116,10 +1121,6 @@ function agent({ id, action, args }) {
             )
           )
             throw Error("Unknown solver parameter.");
-          if (show) {
-            method.value = name;
-            configure(config.options);
-          }
         }
         computation = { id, show, time, beforeRF, frame: args.frame };
         if (!show) send(action, { id, settings: args.settings, ...config });
@@ -1361,6 +1362,9 @@ window.onmessage = ({ data: m }) => {
     $("repeat").hidden = false;
     $("repeat").disabled = stale;
     $("tiles").hidden = false;
+    // A rejected agent request must not change the next manual run.
+    method.value = m.method;
+    configure(m.options);
     resultImage = m;
     $("slice").replaceChildren(
       ...m.frames.map(

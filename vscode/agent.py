@@ -139,6 +139,8 @@ def reconstruct(show: bool = True, method: str | None = None, options: dict | No
     See list_reconstructions for methods and options. Saved .py files execute trusted Python.
     With show=False only the requested frame is returned. The player keeps its previous result.
     """
+    if frame < 0:
+        raise ValueError('Frame numbers start at zero.')
     return preview(request('simulate', show=show, method=method, options=options, frame=frame))
 
 

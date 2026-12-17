@@ -224,7 +224,7 @@ def rotations(seq: Sequence, pos: torch.Tensor, offset: float) -> list[PulseProf
 
 
 @torch.no_grad()
-def probe(seq: Sequence, xyz: list[float], offset: float, t1: float, t2: float) -> list:
+def probe(seq: Sequence, timing: Timing, xyz: list[float], offset: float, t1: float, t2: float) -> list:
     """Single stationary spin in Pulseq convention. Report both sides of each RF center.
 
     MR1 references the shaped rotation to the center. Between centers free
@@ -233,7 +233,6 @@ def probe(seq: Sequence, xyz: list[float], offset: float, t1: float, t2: float) 
     if t1 <= 0 or t2 <= 0:
         raise ValueError('Relaxation times must be positive.')
     pos = torch.tensor(xyz[::-1], dtype=torch.float64) / 1000
-    timing = Timing(seq)
     pulses = rotations(seq, pos, offset) if timing.rfs else []
     centers = np.array(
         [
@@ -358,9 +357,13 @@ def measure(
         times = torch.stack([timing.at(first, from_event), timing.at(last, to_event)])
     else:
         times = torch.tensor(times_ms, dtype=torch.float64) / 1000
+    if not torch.isfinite(times).all():
+        raise ValueError('Choose finite marker times.')
     start, end = (times * 1000).tolist()
     area = timing.moments(times).diff(dim=0)[0]
     moment = timing.moments(times, first=True).diff(dim=0)[0] - times[0] * area
+    if not torch.isfinite(area).all() or not torch.isfinite(moment).all():
+        raise ValueError('Check the sequence for non-finite gradients before measuring moments.')
     return {
         'from_ms': start,
         'to_ms': end,
@@ -387,11 +390,11 @@ def main(path: Path, output: TextIO) -> None:
             request = json.loads(line)
             kind = request['kind']
             try:
+                if kind in ('probe', 'measure') and timing is None:
+                    timing = seq.timing()
                 if kind == 'probe':
-                    emit(kind=kind, id=request.get('id'), trace=probe(seq, **request['settings']))
+                    emit(kind=kind, id=request.get('id'), trace=probe(seq, timing, **request['settings']))
                 elif kind == 'measure':
-                    if timing is None:
-                        timing = seq.timing()
                     result = measure(timing, **request['interval'])
                     emit(kind=kind, id=request.get('id'), show=request.get('show'), result=result)
                 elif kind == 'simulate':
