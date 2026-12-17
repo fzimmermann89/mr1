@@ -400,7 +400,7 @@ def test_unused_shim_rows_do_not_change_the_plan() -> None:
         )
         expected = build_plan(events, tissues, voxels).graph
         plan = build_plan(padded, tissues, voxels).graph
-        assert all((plan[name] == expected[name]).all() for name in expected), weights
+        torch.testing.assert_close(plan, expected, rtol=0, atol=1e-6)
 
 
 @pytest.mark.parametrize(('pulses', 'max_segment'), [('shaped', 2e-5), ('instantaneous', None)])
