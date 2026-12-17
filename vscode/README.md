@@ -6,7 +6,7 @@ Play a Python sequence or Pulseq file beside the editor. The Python process runs
 
 ## Try it
 
-1. Install the VSIX in VS Code. For development, open this folder in VS Code and press F5.
+1. Download the `mr1-player` artifact from a [Build VS Code extension](https://github.com/fzimmermann89/mr1/actions/workflows/vscode.yml) run, unzip it and run **Extensions: Install from VSIX…** in VS Code. For development, open this folder in VS Code and press F5.
 2. Select a Python environment with this checkout of MR1 installed. Alternatively set `mr1.python` to the interpreter path.
 3. Run **MR1: Open Radial Example**, save the script as a Python file and press **Ctrl+Alt+Enter** (macOS **Cmd+Option+Enter**). The circled play icon runs the same command.
 
@@ -61,4 +61,4 @@ Block and sample indices start at zero. The player uses milliseconds. In Python,
 
 ## Development
 
-Run `python -m pytest vscode/` and `node --test vscode/test_agent.js` from the repository root. Package from this directory with `npx @vscode/vsce package --no-dependencies`. The extension uses plain JavaScript with no build step.
+Run `python -m pytest vscode/` and `node --test vscode/test_agent.js` from the repository root. Package from this directory with `npx --yes @vscode/vsce@4.1.1 package --no-dependencies`. The extension uses plain JavaScript with no build step.
