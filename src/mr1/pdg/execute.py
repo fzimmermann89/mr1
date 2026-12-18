@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -16,7 +17,7 @@ from mr1.pdg.loop import Loop
 from mr1.pdg.lowering import EventSequence, event_boundaries, pulse_times
 from mr1.pdg.pulses import PulseModel, rf_coefficients
 
-__all__ = ['PulseModel', 'Relaxation', 'VoxelMotion', 'execute', 'relaxation', 'trajectories']
+__all__ = ['PulseModel', 'Relaxation', 'StateTrace', 'VoxelMotion', 'execute', 'relaxation', 'trajectories']
 
 
 def within_repetitions(plan: ExecutionPlan, values: torch.Tensor) -> torch.Tensor:
@@ -272,6 +273,20 @@ def motion_phase(
     return cycles[plan.last_event], cycles[plan.adc_event]
 
 
+@dataclass(frozen=True)
+class StateTrace:
+    """Executed PDG coefficients immediately after RF centers, in engine convention.
+
+    Rows follow `ExecutionPlan.layer_starts`, including the initial layer. ``kt`` gives
+    (kz, ky, kx) in cycles/m and τ in seconds. Complex ``values`` have shape
+    (states, voxels). The engine stores longitudinal coefficients as Mz / 2.
+    These are pathway coefficients before spatial and receiver phase at readout.
+    """
+
+    kt: torch.Tensor
+    values: torch.Tensor
+
+
 def execute(
     plan: ExecutionPlan,
     seq: EventSequence,
@@ -279,6 +294,8 @@ def execute(
     initial_mag: torch.Tensor | None = None,
     voxel_motion: VoxelMotion | None = None,
     pulses: PulseModel = 'shaped',
+    *,
+    observe: Callable[[StateTrace], None] | None = None,
 ) -> torch.Tensor:
     """Simulate a sequence on voxels with the states of an execution plan.
 
@@ -301,6 +318,9 @@ def execute(
         during the pulse, see `mr1.pdg.pulses.pulse_rotations`.
     pulses
         ``'shaped'``: finite pulses from ``seq.pulses``. ``'instantaneous'``: rotations by ``seq.angle``.
+    observe
+        Optional callback receiving a detached `StateTrace` once per execution. Use
+        a small voxel set for inspection as this allocates a complex copy of all states.
 
     Returns
     -------
@@ -312,7 +332,7 @@ def execute(
         raise ValueError('The event layout of the sequence differs from that of the plan: build a new plan')
     dtype, complex_dtype = voxels.dtype, voxels.complex_dtype
 
-    _, exponents, duration, pairs = trajectories(plan, seq, voxels)
+    kt, exponents, duration, pairs = trajectories(plan, seq, voxels)
     path, motion, over_repetition = None, None, None
     if voxel_motion is not None:
         if pulses == 'shaped':
@@ -365,7 +385,7 @@ def execute(
         initial = torch.zeros_like(initial)
         adc_times = event_boundaries(seq)[plan.adc_event + 1]
         sample_limits = torch.searchsorted(adc_times.detach(), voxels.residence.detach())
-    measured_re, measured_im, *_ = Loop.apply(
+    measured_re, measured_im, real, imag = Loop.apply(
         plan,
         initial.real.contiguous(),
         initial.imag.contiguous(),
@@ -377,6 +397,8 @@ def execute(
         relax.exchange,
         relax.index,
     )
+    if observe is not None:
+        observe(StateTrace(kt.detach(), torch.complex(real.detach(), imag.detach())))
     if relax.exchange is not None:  # the readout decays with the R2 that includes the exchange
         voxels = dataclasses.replace(voxels, r2=relax.rates[-1])
     signal = readout.measure(plan, pairs, voxels, measured_re, measured_im, motion, sample_limits)

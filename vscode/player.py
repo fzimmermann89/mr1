@@ -1,4 +1,4 @@
-"""Run one trusted sequence and serve interactive requests over JSON lines."""
+"""Run a trusted sequence and serve edits and interactive requests over JSON lines."""
 
 import base64
 import contextlib
@@ -8,6 +8,7 @@ import os
 import runpy
 import sys
 import traceback
+from itertools import chain
 from pathlib import Path
 from typing import TextIO
 from unittest.mock import patch
@@ -16,15 +17,13 @@ from weakref import WeakKeyDictionary
 import mr1_player_reco as reco
 import numpy as np
 import torch
-from mr2.data import KData
+from mr1_player_states import StateProbe
+from mr2.data import KData, KTrajectory
 
 import mr1
-from mr1.pdg.data import Voxels
-from mr1.pdg.lowering import lower
-from mr1.pdg.pulses import pulse_rotations
+from mr1.model import spin_trace
 from mr1.seq import Block, Sequence
 from mr1.seq.analysis import effective_system
-from mr1.seq.rf.profiles import PulseProfile
 from mr1.seq.timing import Landmark, Timing
 
 
@@ -60,11 +59,9 @@ def load(path: Path) -> tuple[Sequence, list]:
             frame = frame.f_back
         sources[block] = sites
 
-    # Scope the hook to construction in this disposable process. The user's
-    # script, imports, and __main__ guard run unchanged.
     with (
         patch.object(Block, '__init__', trace),
-        patch.object(sys, 'path', [str(path.parent), *sys.path]),
+        reco.script_imports(path.parent),
         patch.object(sys, 'argv', [str(path)]),
     ):
         scope = runpy.run_path(str(path), run_name='__main__')
@@ -93,8 +90,15 @@ def gradients(block: Block) -> dict[str, tuple[np.ndarray, np.ndarray]]:
         if t[-1] < duration and v[-1] != 0:
             t, v = np.r_[t, t[-1]], np.r_[v, 0]
         corners[axis] = t, v
-    # Keep coincident knots. Multiple values at the same time encode steps.
-    times = np.sort(np.concatenate([t for t, _ in corners.values()]))
+    # Share a time grid across axes, keeping both sides of any step.
+    grids = iter(corners.values())
+    times, _ = next(grids)
+    for t, _ in grids:
+        if np.array_equal(times, t):
+            continue
+        grid = np.union1d(times, t)
+        counts = [np.searchsorted(x, grid, side='right') - np.searchsorted(x, grid) for x in (times, t)]
+        times = np.repeat(grid, np.maximum(*counts))
     axes = ('gx', 'gy', 'gz')
     logical = np.zeros((3, len(times)))
     for i, axis in enumerate(axes):
@@ -146,6 +150,13 @@ def inspect(seq: Sequence, sources: list) -> dict:
             if not np.isfinite(info['center']):
                 del info['center']
             info['use'] = rf.use
+            phase = float(rf.carrier(seq.larmor_frequency)[1])
+            if np.isfinite(phase):
+                info['rf_phase_deg'] = round(float(np.degrees(phase)) % 360, 5)
+        if block.adc is not None:
+            phase = float(block.adc.offsets(seq.larmor_frequency)[1])
+            if np.isfinite(phase):
+                info['adc_phase_deg'] = round(float(np.degrees(phase)) % 360, 5)
         for name, (t, values) in gradients(block).items():
             if np.isfinite(values).all() and np.isfinite(t).all():
                 waves[name.capitalize()] = np.column_stack((t * 1000, values * (1000 / gamma))).round(7).tolist()
@@ -183,6 +194,7 @@ def inspect(seq: Sequence, sources: list) -> dict:
             issues.append({'block': -1, 'message': str(error)})
     return {
         'system': {
+            'gamma_hz_t': gamma,
             'defaults': seq.system is None,
             'max_grad_mT_m': 1000 * system.max_grad / abs(gamma) if np.isfinite(system.max_grad) else None,
             'max_slew_T_m_s': system.max_slew / abs(gamma) if np.isfinite(system.max_slew) else None,
@@ -200,76 +212,20 @@ def inspect(seq: Sequence, sources: list) -> dict:
     }
 
 
-def rotations(seq: Sequence, pos: torch.Tensor, offset: float) -> list[PulseProfile]:
-    """Evaluate all shaped pulses together so MR1 reuses repeated shapes."""
-    one = torch.ones(1, dtype=pos.dtype)
-    zero = torch.zeros_like(one)
-    field = one.to(torch.complex128)
-    spin = Voxels(
-        m0=one,
-        r1=zero,
-        r2=zero,
-        r2dash=zero,
-        d=zero,
-        b0=offset * one,
-        b1=field,
-        pos=pos[None],
-        coil=field[None],
-        nyquist=torch.full_like(pos, torch.inf),
-        voxel_shape='point',
-    )
-    a, b = pulse_rotations(lower(seq), spin)
-    # Back to Pulseq sign convention, as in mr1.seq.rf.profile.
-    return [PulseProfile(u.conj(), v.conj()) for u, v in zip(a[:, 0], b[:, 0], strict=True)]
-
-
-@torch.no_grad()
 def probe(seq: Sequence, timing: Timing, xyz: list[float], offset: float, t1: float, t2: float) -> list:
-    """Single stationary spin in Pulseq convention. Report both sides of each RF center.
-
-    MR1 references the shaped rotation to the center. Between centers free
-    precession depends on the difference of the *played* gradient moments.
-    """
-    if t1 <= 0 or t2 <= 0:
-        raise ValueError('Relaxation times must be positive.')
-    pos = torch.tensor(xyz[::-1], dtype=torch.float64) / 1000
-    pulses = rotations(seq, pos, offset) if timing.rfs else []
-    centers = np.array(
-        [
-            float(start + b.rf.delay + b.rf.center)
-            for start, b in zip(timing.start, seq, strict=True)
-            if b.rf is not None
-        ]
-    )
-    if not np.isfinite(centers).all() or np.any(np.diff(centers) < 0):
-        raise ValueError('Check RF center times before inspecting spins.')
-    end = float(timing.duration.sum())
-    # Sample regularly for scrubbing, and exactly at ADC and block boundaries.
-    times = np.unique(
-        np.concatenate(
-            (
-                np.linspace(0, end, 10001),
-                timing.start.detach().numpy(),
-                seq.adc_times().samples.detach().numpy(),
-                centers,
-            )
+    """Sample the display grid plus every ADC sample, block boundary and RF center."""
+    times = torch.cat(
+        (
+            torch.linspace(0, float(timing.duration.sum()), 10001, dtype=torch.float64),
+            timing.start,
+            seq.adc_times().samples,
         )
     )
-    cycles = (timing.moments(torch.from_numpy(times)) @ pos).detach().numpy() + offset * times
-    result = []
-    xy, z = 0j, 1.0
-    first = 0
-    for pulse, last in zip([*pulses, None], [*np.searchsorted(times, centers), len(times) - 1], strict=True):
-        section = slice(first, last + 1)
-        dt = (times[section] - times[first]) * 1000
-        transverse = xy * np.exp(2j * np.pi * (cycles[section] - cycles[first]) - dt / t2)
-        longitudinal = 1 + (z - 1) * np.exp(-dt / t1)
-        result.append(np.column_stack((times[section] * 1000, transverse.real, transverse.imag, longitudinal)))
-        if pulse is not None:
-            mxy, mz = pulse.apply(torch.as_tensor(transverse[-1]), torch.as_tensor(longitudinal[-1]))
-            xy, z = complex(mxy), float(mz)
-        first = last
-    return np.concatenate(result).round(9).tolist()
+    trace = spin_trace(
+        seq, times, position=tuple(v / 1000 for v in xyz), offset=offset, t1=t1 / 1000, t2=t2 / 1000, timing=timing
+    )
+    trace[:, 0] *= 1000
+    return trace.numpy().round(9).tolist()
 
 
 def png(values: np.ndarray) -> str:
@@ -283,29 +239,38 @@ def png(values: np.ndarray) -> str:
     return base64.b64encode(stream.getvalue()).decode()
 
 
-def acquire(seq: Sequence, size: int = 64) -> tuple[KData, torch.Tensor]:
-    """Simulate once per playback session so solver comparisons use identical k-space."""
-    torch.set_num_threads(4)
-    if 'FOV' not in seq.definitions:
+SIMULATIONS = {
+    'geometric': 'Geometric',
+    'uniform': 'Uniform disc',
+    'resolution': 'Line pairs',
+    'diffusion': 'Diffusion',
+    'flow': 'Through-plane flow',
+    'motion': 'Translation',
+    'fields': 'B₀ and B₁',
+    'brainweb': 'BrainWeb (local)',
+}
+
+
+def acquire(seq: Sequence, simulation: str = 'geometric', script: Path | None = None) -> tuple[KData, torch.Tensor]:
+    """Run one editable acquisition and retain the reference map for display."""
+    if seq.fov is None:
         raise ValueError('Set the FOV definition in metres before simulating.')
-    axis = torch.linspace(-1, 1, size)
-    y, x = torch.meshgrid(axis, axis, indexing='ij')
-    radius = (x / 0.78) ** 2 + (y / 0.92) ** 2
-    density = (radius < 1).float() * 0.95
-    density[radius < 0.87] = 0.62
-    for cx, cy, r, value in [
-        (-0.29, -0.23, 0.2, 0.24),
-        (0.29, -0.23, 0.2, 1.0),
-        (0, 0.29, 0.26, 0.42),
-        (0.18, 0.54, 0.07, 0.87),
-    ]:
-        density[(x - cx) ** 2 + (y - cy) ** 2 < r * r] = value
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    m0 = density[None].to(device)
-    data = mr1.PDGSignalModel(seq).to(device).kdata(m0, 0.45 + m0, 0.04 + 0.07 * m0)
+    if script is None:
+        if simulation not in SIMULATIONS:
+            raise ValueError('Unknown simulation.')
+        script = Path(__file__).with_name('simulations') / f'{simulation}.py'
+    result = reco.call_script(script, 'simulate', seq.clone())
+    if not isinstance(result, tuple) or len(result) != 2:
+        raise TypeError('Return (kdata, reference) from simulate(seq).')
+    data, density = result
+    if not isinstance(data, KData) or not isinstance(density, torch.Tensor) or density.ndim != 2:
+        raise ValueError('Return MR2 KData and a 2D reference tensor.')
+    density = density.detach().cpu().abs()
     if data.header.recon_matrix.z != 1:
         raise ValueError('This preview supports 2D acquisitions.')
-    return data, density
+    # Repeated radial centers must coincide for Voronoi density compensation.
+    trajectory = KTrajectory.from_tensor(data.traj.as_tensor().round(decimals=6))
+    return KData(data.header, data.data, trajectory), density
 
 
 def reconstruct(
@@ -321,17 +286,21 @@ def reconstruct(
     if script:
         output = reco.custom(Path(script), data)
     else:
-        output = reco.run(data, method, **(options or {})).data
+        output = reco.run(data, method, **(options or {}))
+        if not isinstance(output, torch.Tensor):
+            output = output.data
     if output.ndim < 2 or not output.numel():
         raise ValueError('Expected an image with at least two dimensions.')
+    if method == 'quantitative' and output.numel() != 3 * output.shape[-2] * output.shape[-1]:
+        raise ValueError('Select one slice and one series before fitting quantitative maps.')
     frames = output.abs().reshape(-1, *output.shape[-2:])
     if len(frames) > 64:
         raise ValueError('Preview up to 64 image frames.')
     images = frames.detach().cpu().numpy()
-    signal = original.data.abs().reshape(-1, *original.data.shape[-2:])[0].cpu().detach().numpy()
+    signal = original.data.norm(dim=-4).reshape(-1, *original.data.shape[-2:])[0].cpu().detach().numpy()
     return {
         'method': method,
-        'frame_labels': reco.parameters(method, options or {}).map_labels if method == 'quantitative' else [],
+        'frame_labels': reco.labels(options or {}) if method == 'quantitative' else [],
         'options': options or {},
         'frames': [png(frame) for frame in images],
         'peaks': images.max(axis=(1, 2)).tolist(),
@@ -373,60 +342,116 @@ def measure(
     }
 
 
-def main(path: Path, output: TextIO) -> None:
-    """Keep the original sequence alive for probes and recon without rerunning user code."""
+def main(path: Path, output: TextIO, root: Path) -> None:
+    """Keep heavy imports warm while rebuilding the sequence and its derived data on each play."""
 
     def emit(**message):
         print(json.dumps(message, allow_nan=False, separators=(',', ':')), file=output, flush=True)
 
     torch.set_num_threads(4)
-    seq, sources = load(path)
-    with torch.no_grad():
-        seq = seq.to('cpu')
-        emit(kind='sequence', methods=reco.methods(), reco_hint=reco.registry()[1], **inspect(seq, sources))
-        acquisition = None
-        timing = None
-        for line in sys.stdin:
-            request = json.loads(line)
-            kind = request['kind']
+    baseline = set(sys.modules)
+    dtype = torch.get_default_dtype()
+    for request in chain(({'kind': 'reload'},), map(json.loads, sys.stdin)):
+        kind = request['kind']
+        if kind == 'reload':
+            seq = timing = acquisition = cache_key = state_probe = None
             try:
+                # Forget project helpers, including submodules imported by a failed build.
+                for name in reco.local_modules(root, baseline):
+                    del sys.modules[name]
+                os.chdir(path.parent)
+                torch.set_default_dtype(dtype)
+                seq, sources = load(path)
+                with torch.no_grad():
+                    seq = seq.to('cpu')
+                    emit(
+                        kind='sequence',
+                        methods=reco.methods(),
+                        simulations=SIMULATIONS,
+                        imports=list(reco.local_modules(root, baseline).values()),
+                        **inspect(seq, sources),
+                    )
+            except Exception as error:
+                seq = None
+                traceback.print_exc()
+                line = next(
+                    (f.lineno for f in reversed(traceback.extract_tb(error.__traceback__)) if f.filename == str(path)),
+                    None,
+                )
+                if isinstance(error, SyntaxError) and error.filename == str(path):
+                    line = error.lineno
+                emit(
+                    kind='failure',
+                    imports=list(reco.local_modules(root, baseline).values())
+                    + [
+                        f.filename
+                        for f in traceback.extract_tb(error.__traceback__)
+                        if Path(f.filename).is_relative_to(root)
+                    ]
+                    + ([error.filename] if isinstance(error, SyntaxError) and error.filename else []),
+                    line=line - 1 if line else None,
+                    error=f'{type(error).__name__}: {error}',
+                    detail='\n'.join(traceback.format_exc().splitlines()[-20:]),
+                )
+            continue
+
+        stage = None
+        with torch.no_grad():
+            try:
+                if seq is None:
+                    raise ValueError('Play a sequence first.')
                 if kind in ('probe', 'measure') and timing is None:
                     timing = seq.timing()
                 if kind == 'probe':
                     emit(kind=kind, id=request.get('id'), trace=probe(seq, timing, **request['settings']))
+                elif kind == 'states':
+                    settings = request['settings']
+                    if state_probe is None or settings != state_probe[0]:
+                        state_probe = settings, StateProbe(seq, **settings)
+                    emit(
+                        kind=kind,
+                        id=request.get('id'),
+                        version=request.get('version'),
+                        result=state_probe[1].layer(request['layer']),
+                    )
                 elif kind == 'measure':
                     result = measure(timing, **request['interval'])
                     emit(kind=kind, id=request.get('id'), show=request.get('show'), result=result)
                 elif kind == 'simulate':
-                    cached = acquisition is not None
+                    stage = 'simulation'
+                    simulation = request.get('simulation', 'geometric')
+                    script = Path(request['simulationScript']) if request.get('simulationScript') else None
+                    key = (
+                        simulation,
+                        script,
+                        tuple((p.name, p.stat().st_mtime_ns) for p in sorted(script.parent.glob('*.py')))
+                        if script
+                        else (),
+                    )
+                    cached = key == cache_key
                     if not cached:
-                        acquisition = acquire(seq)
+                        acquisition = acquire(seq, simulation, script)
+                        cache_key = key
+                    stage = 'reconstruction'
                     result = reconstruct(
                         acquisition, request.get('method', reco.DIRECT), request.get('options'), request.get('script')
                     )
-                    emit(kind=kind, id=request.get('id'), cached=cached, **result)
+                    emit(kind=kind, id=request.get('id'), cached=cached, simulation=simulation, **result)
             except Exception as error:
                 traceback.print_exc()
-                emit(kind=kind, id=request.get('id'), error=str(error))
+                emit(
+                    kind=kind,
+                    id=request.get('id'),
+                    version=request.get('version'),
+                    error=str(error),
+                    stage=stage,
+                    acquired=cache_key[0] if cache_key else None,
+                )
 
 
 if __name__ == '__main__':
+    # Do not let bundled examples such as radial.py shadow the user's imports.
+    sys.path = [p for p in sys.path if Path(p) != Path(__file__).parent]
     with contextlib.redirect_stdout(sys.stderr):
         entry = Path(sys.argv[1]).absolute()
-        try:
-            main(entry, sys.__stdout__)
-        except Exception as error:
-            traceback.print_exc()
-            line = next(
-                (f.lineno for f in reversed(traceback.extract_tb(error.__traceback__)) if f.filename == str(entry)),
-                None,
-            )
-            if isinstance(error, SyntaxError) and error.filename == str(entry):
-                line = error.lineno
-            failure = {
-                'kind': 'failure',
-                'line': line - 1 if line else None,
-                'error': f'{type(error).__name__}: {error}',
-            }
-            print(json.dumps(failure), file=sys.__stdout__, flush=True)
-            sys.exit(1)
+        main(entry, sys.__stdout__, Path(sys.argv[2]) if len(sys.argv) > 2 else entry.parent)

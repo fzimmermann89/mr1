@@ -1,4 +1,4 @@
-// Only enumerate filenames. Custom Python runs on an explicit reconstruction.
+// Only enumerate filenames. Never execute Python while listing simulations or reconstructions.
 const fs = require("node:fs");
 const path = require("node:path");
 const { window, workspace } = require("vscode");
@@ -24,51 +24,52 @@ function list(folder) {
 function script(folder, name) {
   if (!name.endsWith(".py")) return;
   if (!list(folder).includes(name))
-    throw Error("Saved reconstruction missing. Refresh the list.");
+    throw Error("Saved script missing. Choose another file.");
   const file = path.join(folder, name);
   if (
     workspace.textDocuments.some(
-      (doc) => doc.uri.fsPath === file && doc.isDirty,
+      (doc) => doc.isDirty && path.relative(doc.uri.fsPath, file) === "",
     )
   )
     throw Error("Save " + name + " before running it.");
   return file;
 }
-async function open(folder, { method, options }) {
-  if (!folder) throw Error("Open a workspace folder to store reconstructions.");
+async function open(folder, { method, options, simulation }) {
+  const kind = simulation ? "simulation" : "reconstruction";
+  if (simulation) method = simulation;
+  if (!folder) throw Error("Open a workspace folder to store Python scripts.");
   if (method.endsWith(".py")) {
-    if (!list(folder).includes(method))
-      throw Error("Reconstruction not found.");
+    if (!list(folder).includes(method)) throw Error("Script not found.");
     return path.join(folder, method);
   }
+  const target = (s) => path.join(folder, s.endsWith(".py") ? s : s + ".py");
+  let suggestion = method + ".py";
+  for (let n = 2; fs.existsSync(target(suggestion)); n++)
+    suggestion = method + "_" + n + ".py";
   const name = await window.showInputBox({
-    title: "Save reconstruction as Python",
+    title: `Save ${kind} as Python`,
     prompt: folder,
-    value: method + ".py",
-    validateInput: (s) =>
-      /^[a-zA-Z0-9][a-zA-Z0-9_-]*(\.py)?$/.test(s)
-        ? null
-        : "Use letters, numbers, underscores or hyphens.",
+    value: suggestion,
+    validateInput: (s) => {
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*(\.py)?$/.test(s))
+        return "Use letters, numbers, underscores or hyphens.";
+      return fs.existsSync(target(s)) ? "Choose an unused filename." : null;
+    },
   });
   if (!name) return;
-  const file = path.join(folder, name.endsWith(".py") ? name : name + ".py");
-  const settings = Object.entries(options).map(([key, value]) => {
-    if (!/^[a-zA-Z_]\w*$/.test(key)) throw Error("Invalid parameter name.");
-    return "        " + key + "=" + JSON.stringify(value) + ",";
-  });
-  const source = `from mr1_player_reco import run
-
-
-def reconstruct(kdata):
-    """Return MR2 IData or a tensor ending in (y, x)."""
-    return run(
-        kdata,
-        ${JSON.stringify(method)},
-${settings.join("\n")}
-    )
-`;
+  const file = target(name);
+  const builtins = path.join(__dirname, kind + "s");
+  const source =
+    !simulation && method === "direct_reconstruction" && options.dcf === "pipe"
+      ? "pipe"
+      : method;
+  if (!list(builtins).includes(source + ".py")) throw Error("Unknown script.");
   await fs.promises.mkdir(folder, { recursive: true });
-  await fs.promises.writeFile(file, source, { flag: "wx" });
+  await fs.promises.copyFile(
+    path.join(builtins, source + ".py"),
+    file,
+    fs.constants.COPYFILE_EXCL,
+  );
   return file;
 }
 module.exports = { open, list, script };

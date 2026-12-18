@@ -35,7 +35,7 @@
         "command": "mr1.play",
         "title": "Play Sequence",
         "category": "MR1",
-        "icon": "$(play-circle)"
+        "icon": "$(pulse)"
       },
       {
         "command": "mr1.example",
@@ -66,6 +66,11 @@
         "category": "MR1",
         "icon": "$(debug-inspect)",
         "enablement": "debugState == stopped"
+      },
+      {
+        "command": "mr1.downloadBrainweb",
+        "title": "Download BrainWeb Subject",
+        "category": "MR1"
       },
       {
         "command": "mr1.connect",
@@ -121,6 +126,12 @@
     "configuration": {
       "title": "MR1",
       "properties": {
+        "mr1.replayOnSave": {
+          "type": "boolean",
+          "default": false,
+          "scope": "machine",
+          "description": "Replay the active sequence when you save it or an imported helper. This executes Python, including the displayed reconstruction."
+        },
         "mr1.python": {
           "type": "string",
           "default": "",
@@ -131,6 +142,11 @@
           "type": "string",
           "default": "direct_reconstruction",
           "description": "Default method ID, e.g. sense, tv or a saved Python filename like my_recon.py."
+        },
+        "mr1.simulationFolder": {
+          "type": "string",
+          "default": ".mr1/simulations",
+          "description": "Folder of editable Python simulations, relative to the workspace or absolute."
         },
         "mr1.reconstructionFolder": {
           "type": "string",

@@ -2,12 +2,26 @@
 const analysis = require("./analysis");
 const bridge = require("./bridge");
 const vscode = require("vscode");
-const { spawn } = require("node:child_process");
-const { readFileSync, mkdtempSync, rmSync, existsSync } = require("node:fs");
+const { promisify } = require("node:util");
+const { spawn, execFile } = require("node:child_process");
+const {
+  readFileSync,
+  mkdtempSync,
+  rmSync,
+  existsSync,
+  statSync,
+} = require("node:fs");
 const presets = require("./presets");
 const path = require("node:path");
 const readline = require("node:readline");
 const { window, workspace, Uri } = vscode;
+
+function samePath(a, b) {
+  return (
+    a === b ||
+    (process.platform === "win32" && a.toLowerCase() === b.toLowerCase())
+  );
+}
 
 async function interpreter(uri) {
   const configured = workspace.getConfiguration("mr1", uri).get("python");
@@ -24,7 +38,17 @@ async function interpreter(uri) {
   } catch (err) {
     console.warn("MR1 could not resolve the selected environment", err);
   }
-  return process.platform === "win32" ? "python" : "python3";
+  const windows = process.platform === "win32";
+  const root = uri && workspace.getWorkspaceFolder(uri);
+  if (root) {
+    const local = path.join(
+      root.uri.fsPath,
+      ".venv",
+      windows ? "Scripts/python.exe" : "bin/python",
+    );
+    if (existsSync(local)) return local;
+  }
+  return windows ? "python" : "python3";
 }
 
 function html(view) {
@@ -50,6 +74,37 @@ function activate(context) {
     request = 0;
   let connection;
   const setup = window.createOutputChannel("MR1 AI");
+
+  // Run separately so a slow or unavailable data server never blocks Play.
+  let brainwebDownload;
+  function downloadBrainweb(python) {
+    brainwebDownload ??= window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: "Preparing one BrainWeb subject…",
+      },
+      async () => {
+        try {
+          const script = path.join(__dirname, "simulations", "brainweb.py");
+          await promisify(execFile)(python, [script], {
+            windowsHide: true,
+          });
+          window.showInformationMessage(
+            "BrainWeb is ready. Select it in Reconstruction.",
+          );
+        } catch (error) {
+          log.appendLine(error.message);
+          log.show(true);
+          window.showErrorMessage(
+            "BrainWeb download failed. See MR1 output for details.",
+          );
+        } finally {
+          brainwebDownload = undefined;
+        }
+      },
+    );
+    return brainwebDownload;
+  }
 
   function disconnect() {
     connection?.then((service) => service.dispose());
@@ -82,6 +137,7 @@ function activate(context) {
       args.show !== false &&
       [
         "focus",
+        "states",
         "probe",
         "simulate",
         "image",
@@ -100,42 +156,90 @@ function activate(context) {
       !workspace.isTrusted
     )
       return window.showErrorMessage("Open a trusted workspace folder first.");
-    if (!connection) {
-      connection = bridge.connect(context.storageUri.fsPath, agent);
-      try {
-        await connection;
-      } catch (err) {
-        connection = undefined;
-        throw err;
+    const root = workspace.workspaceFolders[0].uri;
+    try {
+      const python = await interpreter(root);
+      const { command, args } = await window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: "Checking MR1 MCP…",
+        },
+        () => bridge.launcher(python),
+      );
+      connection ??= bridge
+        .connect(context.storageUri.fsPath, agent)
+        .catch((err) => {
+          connection = undefined;
+          throw err;
+        });
+      const service = await connection;
+      const { codex, claude } = bridge.instructions(command, [
+        ...args,
+        service.script,
+      ]);
+      setup.clear();
+      setup.appendLine("Codex · .codex/config.toml in this trusted project");
+      setup.appendLine(codex);
+      setup.appendLine("Claude Code · run in the workspace folder");
+      setup.appendLine(claude);
+      setup.appendLine(
+        "\nRestart the client after setup. Keep these machine-specific paths local.",
+      );
+      const choice = await window.showInformationMessage(
+        "MR1 MCP is listening. Connected agents can run workspace scripts. Use MR1: Disconnect AI to stop.",
+        "Set up Codex",
+        "Copy Claude command",
+        "Show instructions",
+      );
+      if (choice === "Show instructions") setup.show();
+      if (choice === "Copy Claude command")
+        await vscode.env.clipboard.writeText(claude);
+      if (choice !== "Set up Codex") return;
+
+      const dir = Uri.joinPath(root, ".codex");
+      const file = Uri.joinPath(dir, "config.toml");
+      await workspace.fs.createDirectory(dir);
+      if (!existsSync(file.fsPath)) {
+        const create = new vscode.WorkspaceEdit();
+        create.createFile(file, { ignoreIfExists: true });
+        if (!(await workspace.applyEdit(create)))
+          throw Error("Could not create .codex/config.toml.");
       }
+      const doc = await workspace.openTextDocument(file);
+      if (doc.getText().replaceAll("\r\n", "\n").includes(codex.trim()))
+        return window.showInformationMessage(
+          "MR1 is already configured for this project.",
+        );
+      if (doc.isDirty || /mcp_servers\s*\.\s*["']?mr1\b/.test(doc.getText())) {
+        await window.showTextDocument(doc);
+        setup.show(true);
+        return window.showWarningMessage(
+          "Check the existing Codex configuration against the MR1 AI output.",
+        );
+      }
+      const edit = new vscode.WorkspaceEdit();
+      edit.insert(file, doc.lineAt(doc.lineCount - 1).range.end, "\n" + codex);
+      if (!(await workspace.applyEdit(edit)) || !(await doc.save()))
+        throw Error("Could not save .codex/config.toml.");
+      window.showInformationMessage(
+        "Restart Codex in this trusted project to load MR1. Keep .codex/config.toml local.",
+      );
+    } catch (error) {
+      window.showErrorMessage(error.message);
     }
-    const active = await connection;
-    if (!active) return;
-    const script = JSON.stringify(active.script);
-    setup.clear();
-    setup.appendLine(
-      "Connected for this window. Agents can execute workspace Python files. Use MR1: Disconnect AI to stop.",
-    );
-    setup.appendLine(
-      "Configure once on this host, then restart the agent. Keep these machine-specific paths local.",
-    );
-    setup.appendLine("Codex · add to this project’s .codex/config.toml");
-    setup.appendLine(
-      '[mcp_servers.mr1]\ncommand = "uv"\nargs = ["run", "--script", ' +
-        script +
-        "]\n",
-    );
-    setup.appendLine("Claude Code · run in the workspace folder");
-    setup.appendLine(
-      "claude mcp add --transport stdio mr1 -- uv run --script " + script,
-    );
-    setup.show();
   }
   const command = (name, action) =>
     vscode.commands.registerCommand("mr1." + name, () =>
       current?.send({ kind: "action", action }),
     );
   context.subscriptions.push(
+    vscode.commands.registerCommand("mr1.downloadBrainweb", async () => {
+      const uri =
+        current?.doc?.uri ??
+        window.activeTextEditor?.document.uri ??
+        workspace.workspaceFolders?.[0]?.uri;
+      return downloadBrainweb(await interpreter(uri));
+    }),
     vscode.commands.registerCommand("mr1.connect", connect),
     vscode.commands.registerCommand("mr1.disconnect", disconnect),
     { dispose: () => connection?.then((service) => service.dispose()) },
@@ -154,7 +258,11 @@ function activate(context) {
       );
     }),
     vscode.commands.registerCommand("mr1.play", async () => {
-      const doc = window.activeTextEditor?.document;
+      const doc =
+        window.activeTextEditor?.document ??
+        (current?.panel.active && !current.snapshot
+          ? await workspace.openTextDocument(current.doc.uri)
+          : undefined);
       if (
         !doc ||
         (![".py", ".seq"].includes(path.extname(doc.fileName).toLowerCase()) &&
@@ -172,8 +280,11 @@ function activate(context) {
           return;
         return vscode.commands.executeCommand("mr1.play");
       }
-      if (doc.uri.scheme !== "file" || (doc.isDirty && !(await doc.save())))
-        return;
+      if (doc.uri.scheme !== "file")
+        return window.showInformationMessage(
+          "Open the working file to play this sequence.",
+        );
+      if (doc.isDirty && !(await doc.save())) return;
       await open(doc);
     }),
     vscode.commands.registerCommand("mr1.snapshot", async () => {
@@ -196,7 +307,7 @@ function activate(context) {
         const result = await frame.session.customRequest("evaluate", {
           frameId: frame.frameId,
           context: "repl",
-          expression: `__import__('mr1.seq',fromlist=['Sequence']).Sequence.write(seq if 'seq' in locals() or 'seq' in globals() else sequence, ${JSON.stringify(file)})`,
+          expression: `(seq if isinstance(locals().get('seq', globals().get('seq')), __import__('mr1.seq',fromlist=['Sequence']).Sequence) else sequence).write(${JSON.stringify(file)})`,
         });
         if (!existsSync(file))
           throw new Error(
@@ -222,6 +333,12 @@ function activate(context) {
       return;
     }
     const previous = current;
+    const sameFile =
+      !!previous &&
+      !snapshot &&
+      !previous.snapshot &&
+      samePath(previous.doc.fileName, doc.fileName);
+    if (sameFile && previous?.reload(python)) return previous;
     const panel =
       previous?.panel ??
       window.createWebviewPanel(
@@ -239,31 +356,34 @@ function activate(context) {
       ? "MR1 · Paused snapshot"
       : "MR1 · " + path.basename(doc.fileName);
     panel.reveal(panel.viewColumn, true);
-    current = play(
-      panel,
-      doc,
-      python,
-      previous?.doc === doc && !snapshot && !previous.snapshot,
-      snapshot,
-    );
+    current = play(panel, doc, python, sameFile, snapshot);
     vscode.commands.executeCommand("setContext", "mr1.active", true);
     return current;
   }
 
-  // Listeners and worker belong to a single run, even when the panel is reused.
+  // Reuse the interpreter only for an idle player on the same document.
   function play(panel, doc, python, sameFile, snapshot) {
     const view = panel.webview;
-    const config = workspace.getConfiguration("mr1", doc?.uri);
+    const config = () => workspace.getConfiguration("mr1", doc?.uri);
     const root =
       (doc && workspace.getWorkspaceFolder(doc.uri)?.uri.fsPath) ??
       workspace.workspaceFolders?.[0]?.uri.fsPath ??
       (doc && path.dirname(doc.fileName));
-    const folder =
-      root && path.resolve(root, config.get("reconstructionFolder"));
+    const folder = () =>
+      root && path.resolve(root, config().get("reconstructionFolder"));
+    const simulationFolder = () =>
+      root && path.resolve(root, config().get("simulationFolder"));
+    const scripts = () => ({
+      saved: presets.list(folder()),
+      savedSimulations: presets.list(simulationFolder()),
+    });
+    const refresh = (extra = {}) =>
+      send({ kind: "saved", ...scripts(), ...extra });
     const column =
       window.visibleTextEditors.find((editor) => editor.document === doc)
         ?.viewColumn ?? vscode.ViewColumn.One;
     let child,
+      outstanding = 1,
       scan,
       blocks = [],
       index = 0,
@@ -283,16 +403,19 @@ function activate(context) {
           ...result,
         });
       pending = undefined;
+      if (queued) scheduleReplay();
     }
     function call(action, args) {
+      // An agent may edit files outside VS Code immediately before asking about them.
+      if (scan && !stale && [...sources.keys()].some(changedOnDisk))
+        markStale();
       if (["inspect", "find"].includes(action)) {
         if (!scan || stale) throw Error("Play the updated sequence first.");
         if (action === "inspect")
           return analysis.inspect(scan, args.block ?? index, args.offset);
         return analysis.find(scan, args);
       }
-      if (action === "methods" || action === "simulate")
-        send({ kind: "saved", saved: presets.list(folder) });
+      if (["methods", "simulate", "simulations"].includes(action)) refresh();
       return new Promise((resolve, reject) => {
         if (pending) return reject(Error("Player busy."));
         const id = require("node:crypto").randomUUID();
@@ -305,23 +428,74 @@ function activate(context) {
       });
     }
     const subscriptions = [];
+    const isEntry = (document) =>
+      !!document &&
+      !!doc &&
+      document.uri.scheme === "file" &&
+      samePath(document.fileName, doc.fileName);
     const sourceFocus = () =>
       vscode.commands.executeCommand(
         "setContext",
         "mr1.sourceFocus",
-        !snapshot && window.activeTextEditor?.document === doc,
+        !snapshot && isEntry(window.activeTextEditor?.document),
       );
     sourceFocus();
+    const sources = new Map();
+    const modified = (file) =>
+      statSync(file, { throwIfNoEntry: false })?.mtimeMs;
+    const changedOnDisk = (file) =>
+      sources.has(file) && sources.get(file) !== modified(file);
     const isSource = (document) =>
-      document === doc ||
-      blocks.some((b) => b.sites.some(([file]) => file === document.fileName));
+      isEntry(document) ||
+      sources.has(document.fileName) ||
+      blocks.some((b) =>
+        b.sites.some(([file]) => samePath(file, document.fileName)),
+      );
     function markStale() {
       stale = true;
       problems.clear();
       highlight();
       send({ kind: "stale" });
     }
+    // Coalesce Save All and wait for an in-flight probe or simulation to finish.
+    let queued = false,
+      timer;
+    function scheduleReplay() {
+      clearTimeout(timer);
+      timer = setTimeout(async () => {
+        if (!queued || outstanding || pending || !stale || current?.doc !== doc)
+          return;
+        if (workspace.textDocuments.some((d) => d.isDirty && isSource(d)))
+          return;
+        const selected = await interpreter(doc.uri);
+        if (queued && !pending && current?.reload === reload)
+          reload(selected, false);
+      }, 200);
+    }
+    function reload(interpreter, reveal = true) {
+      if (interpreter !== python || outstanding || !child?.stdin.writable)
+        return false;
+      queued = false;
+      finish({ error: "Playback session ended." });
+      for (const file of sources.keys()) sources.set(file, modified(file));
+      scan = undefined;
+      blocks = [];
+      index = 0;
+      stale = false;
+      error = "";
+      problems.clear();
+      highlight();
+      log.clear();
+      log.appendLine(python + " · " + doc.fileName);
+      if (reveal) panel.reveal(panel.viewColumn, true);
+      send({ kind: "restart", sameFile: true });
+      outstanding++;
+      child.stdin.write('{"kind":"reload"}\n');
+      return true;
+    }
     function dispose() {
+      queued = false;
+      clearTimeout(timer);
       finish({ error: "Playback session ended." });
       child?.kill();
       if (snapshot) rmSync(snapshot.dir, { recursive: true, force: true });
@@ -347,7 +521,8 @@ function activate(context) {
         if (
           blocks[i].sites.some(([file, line]) =>
             lines.some(
-              (loc) => loc.uri.fsPath === file && loc.range.start.line === line,
+              (loc) =>
+                samePath(loc.uri.fsPath, file) && loc.range.start.line === line,
             ),
           )
         )
@@ -357,8 +532,8 @@ function activate(context) {
     }
     function highlight(reveal = false) {
       for (const editor of window.visibleTextEditors) {
-        const site = blocks[index]?.sites.find(
-          ([file]) => file === editor.document.fileName,
+        const site = blocks[index]?.sites.find(([file]) =>
+          samePath(file, editor.document.fileName),
         );
         if (reveal === true && site && !stale)
           editor.revealRange(
@@ -387,9 +562,17 @@ function activate(context) {
         log.appendLine(line);
         return;
       }
+      if (!data?.kind) return;
+      outstanding--;
+      if (queued && !outstanding) scheduleReplay();
       if (data.kind === "failure") {
+        for (const file of data.imports)
+          sources.set(Uri.file(file).fsPath, modified(file));
         error = data.error;
-        finish({ error });
+        const location =
+          data.line == null ? "" : `${doc.fileName}:${data.line + 1}\n`;
+        finish({ error: location + (data.detail || error) });
+        send({ kind: "error", error, snapshot: !!snapshot });
         if (!snapshot && !stale && data.line != null) {
           const range = doc.lineAt(
             Math.min(data.line, doc.lineCount - 1),
@@ -416,8 +599,17 @@ function activate(context) {
           data.snapshot = true;
           for (const b of data.blocks) b.sites = [];
         }
-        data.saved = presets.list(folder);
-        data.defaultMethod = config.get("reconstruction");
+        data.agentPlay = pending?.action === "play";
+        sources.clear();
+        if (!snapshot) {
+          for (const file of [doc.fileName, ...data.imports]) {
+            const name = Uri.file(file).fsPath;
+            sources.set(name, modified(name));
+          }
+        }
+        delete data.imports;
+        Object.assign(data, scripts());
+        data.defaultMethod = config().get("reconstruction");
         scan = data;
         blocks = data.blocks;
         sourceStops();
@@ -430,8 +622,8 @@ function activate(context) {
           problems.set(
             doc.uri,
             data.issues.map((issue) => {
-              const site = blocks[issue.block]?.sites.find(
-                ([file]) => file === doc.fileName,
+              const site = blocks[issue.block]?.sites.find(([file]) =>
+                samePath(file, doc.fileName),
               );
               return new vscode.Diagnostic(
                 doc.lineAt(Math.min(site?.[1] ?? 0, doc.lineCount - 1)).range,
@@ -452,6 +644,7 @@ function activate(context) {
           "-u",
           path.join(__dirname, "player.py"),
           snapshot?.file ?? doc.fileName,
+          snapshot?.dir ?? root,
         ],
         {
           cwd: snapshot?.dir ?? path.dirname(doc.fileName),
@@ -463,10 +656,16 @@ function activate(context) {
         error = (error + text).slice(-2000);
         log.append(text);
       });
+      function stopped(message) {
+        stale = true;
+        finish({ error: message });
+        if (current?.dispose === dispose)
+          send({ kind: "error", error: message, snapshot: !!snapshot });
+      }
       child.on("error", (err) => {
-        error = err.message;
-        log.appendLine(error);
-        if (current?.dispose === dispose) send({ kind: "error", error });
+        log.appendLine(err.message);
+        child.off("close", onClose);
+        stopped(err.message);
       });
       child.stdin.on("error", (err) => log.appendLine(err.message));
       const lines = readline.createInterface({ input: child.stdout });
@@ -477,17 +676,38 @@ function activate(context) {
           lines.close();
         },
       });
-      child.on("close", () => {
-        finish({ error: error.trim().split("\n").at(-1) || "Python stopped." });
-        if (current?.dispose === dispose)
-          send({
-            kind: "error",
-            snapshot: !!snapshot,
-            error:
-              error.trim().split("\n").at(-1) ||
-              "Python stopped. Run again to restart.",
-          });
-      });
+      function onClose() {
+        stopped(error.trim().split("\n").at(-1) || "Python stopped.");
+      }
+      child.on("close", onClose);
+    }
+    if (!snapshot) {
+      const watcher = workspace.createFileSystemWatcher("**/*.{py,seq}");
+      const check = (uri) => {
+        if (!stale && changedOnDisk(uri.fsPath)) markStale();
+        const dir = path.dirname(uri.fsPath);
+        if (dir === folder() || dir === simulationFolder())
+          refresh({ simulationChanged: dir === simulationFolder() });
+      };
+      watcher.onDidChange(check);
+      watcher.onDidCreate(check);
+      watcher.onDidDelete(check);
+      subscriptions.push(
+        watcher,
+        workspace.onDidOpenTextDocument((document) => {
+          if (isEntry(document)) doc = document;
+        }),
+        workspace.onDidSaveTextDocument((document) => {
+          if (
+            stale &&
+            isSource(document) &&
+            workspace.getConfiguration("mr1", doc.uri).get("replayOnSave")
+          ) {
+            queued = true;
+            scheduleReplay();
+          }
+        }),
+      );
     }
     subscriptions.push(
       panel.onDidDispose(() => {
@@ -509,7 +729,7 @@ function activate(context) {
           const matches = (b) =>
             b.sites.some(
               ([file, line]) =>
-                file === textEditor.document.fileName &&
+                samePath(file, textEditor.document.fileName) &&
                 line === selections[0].active.line,
             );
           if (blocks[index] && !matches(blocks[index])) {
@@ -530,7 +750,7 @@ function activate(context) {
         if (m.kind === "ready" && !child) start();
         if (m.kind === "rerun" && !snapshot) {
           const helper = workspace.textDocuments.find(
-            (d) => d !== doc && d.isDirty && isSource(d),
+            (d) => !isEntry(d) && d.isDirty && isSource(d),
           );
           if (helper) {
             window.showInformationMessage(
@@ -559,37 +779,51 @@ function activate(context) {
             });
           }
         }
+        if (m.kind === "cancelSimulation" && child) {
+          error = "Simulation cancelled. Play again to restart Python.";
+          child.kill();
+        }
         if (m.kind === "editMethod") {
           try {
-            const file = await presets.open(folder, m);
+            const file = await presets.open(
+              m.simulation ? simulationFolder() : folder(),
+              m,
+            );
             if (file) {
               await window.showTextDocument(Uri.file(file), {
                 viewColumn: column,
               });
-              send({
-                kind: "saved",
-                saved: presets.list(folder),
-                select: path.basename(file),
+              refresh({
+                [m.simulation ? "selectSimulation" : "select"]:
+                  path.basename(file),
               });
             }
           } catch (err) {
+            refresh();
             window.showErrorMessage(err.message);
           }
         }
-        if (m.kind === "refreshMethods")
-          send({ kind: "saved", saved: presets.list(folder) });
+        if (m.kind === "refreshMethods") refresh();
         if (
-          ["probe", "simulate", "measure"].includes(m.kind) &&
+          ["states", "probe", "simulate", "measure"].includes(m.kind) &&
           child?.stdin.writable
         ) {
           if (m.kind === "simulate") {
+            let stage = "simulation";
             try {
-              m.script = presets.script(folder, m.method);
+              m.simulationScript = presets.script(
+                simulationFolder(),
+                m.simulation,
+              );
+              stage = "reconstruction";
+              m.script = presets.script(folder(), m.method);
             } catch (err) {
-              send({ kind: m.kind, id: m.id, error: err.message });
+              refresh();
+              send({ kind: m.kind, id: m.id, stage, error: err.message });
               return;
             }
           }
+          outstanding++;
           child.stdin.write(JSON.stringify(m) + "\n");
         }
       }),
@@ -598,7 +832,17 @@ function activate(context) {
     // edit keeps its zoom, probe and block stops.
     if (view.html) send({ kind: "restart", sameFile });
     else view.html = html(view);
-    return { panel, doc, dispose, send, snapshot, call };
+    return {
+      panel,
+      get doc() {
+        return doc;
+      },
+      dispose,
+      send,
+      snapshot,
+      call,
+      reload,
+    };
   }
 }
 module.exports = { activate };

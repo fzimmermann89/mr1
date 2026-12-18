@@ -1,143 +1,138 @@
-"""Reconstruct in-memory MR1 acquisitions, optionally using MRui's image algorithms."""
+"""Run the same MR2 functions that Edit in Python copies into the workspace."""
 
+import importlib
+import inspect
 import math
+import os
 import runpy
+import sys
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from functools import cache
 from pathlib import Path
-from typing import Any
+from unittest.mock import patch
 
 import torch
 from mr2.data import IData, KData
 
 DIRECT = 'direct_reconstruction'
+BUILTINS = Path(__file__).with_name('reconstructions')
+
+
+def local_modules(root: Path, baseline: set[str]) -> dict[str, str]:
+    """Find project imports without touching installed libraries in a local virtualenv."""
+    result = {}
+    for name in sys.modules.keys() - baseline:
+        file = getattr(sys.modules.get(name), '__file__', None)
+        if file and Path(file).is_relative_to(root) and 'site-packages' not in Path(file).parts:
+            result[name] = file
+    return result
+
+
+@contextmanager
+def script_imports(directory: Path) -> Iterator[None]:
+    """Use current sibling files, including same-size edits within one second."""
+    importlib.invalidate_caches()
+    with (
+        patch.object(sys, 'path', [str(directory), *sys.path]),
+        patch.object(sys, 'dont_write_bytecode', True),
+        patch.object(sys, 'pycache_prefix', os.devnull),
+    ):
+        yield
 
 
 @cache
-def registry() -> tuple[dict, str]:
-    """Keep the basic player working without MRui or its web dependencies."""
-    try:
-        from mrui.algorithms import ALGORITHMS
-    except ImportError as error:
-        return {}, f'Install MRui in the selected Python environment for more methods ({error}).'
-    return {item.id: item for item in ALGORITHMS}, ''
+def builtin(name: str) -> Callable:
+    """Load only bundled solver functions, once per worker."""
+    return runpy.run_path(str(BUILTINS / f'{name}.py'))['reconstruct']
 
 
 @cache
 def methods() -> dict:
-    """Expose algorithm-specific fields. The simulation already provides trajectory and coil data."""
-    algorithms, _ = registry()
-    if not algorithms:
-        weights = {
-            'dcf': {'title': 'Density compensation', 'enum': ['voronoi', 'pipe'], 'default': 'voronoi'},
-            'dcf_iterations': {'title': 'Pipe–Menon iterations', 'type': 'integer', 'minimum': 1, 'default': 10},
-        }
-        return {
-            DIRECT: {'name': 'Direct reconstruction', 'fields': weights},
-            'sense': {
-                'name': 'Iterative SENSE',
-                'fields': {
-                    **weights,
-                    'iterations': {'title': 'Iterations', 'type': 'integer', 'minimum': 1, 'default': 10},
-                    'regularization': {'title': 'Regularization (λ)', 'type': 'number', 'minimum': 0, 'default': 0.01},
-                },
-            },
-        }
-    from mrui.reconstruction.base import AlgorithmParamsBase
-
-    common = AlgorithmParamsBase.model_fields
+    """Describe solver parameters directly from the functions copied by Edit in Python."""
+    names = {
+        DIRECT: 'Direct reconstruction',
+        'sense': 'Iterative SENSE',
+        'tv': 'TV',
+        'tgv': 'TGV',
+        'wavelet': 'Wavelet',
+        'grappa': 'GRAPPA',
+        'low_rank': 'Low rank',
+        'snraware': 'SNRAware',
+        'quantitative': 'Quantitative mapping',
+    }
+    enums = {
+        'dcf': ['voronoi', 'pipe'],
+        'mode': ['global', 'local'],
+        'signal_model': ['t2', 't2star', 'inversion', 'saturation', 'molli'],
+        'matching': ['magnitude', 'complex'],
+    }
+    types = {float: 'number', int: 'integer', str: 'string'}
     result = {}
-    for key, algorithm in algorithms.items():
-        fields = algorithm.params_model.model_json_schema()['properties']
-        if key == 'quantitative':
-            from mrui.algorithms.signals import SIGNAL_MODELS
-
-            models = {model().model: model.label for model in SIGNAL_MODELS}
-            fields['signal_model'] = {'title': 'Signal model', 'enum': list(models), 'labels': models, 'default': 't2'}
-            fields['reconstruction']['labels'] = {k: a.name for k, a in algorithms.items()}
-        result[key] = {
-            'name': algorithm.name,
-            'description': algorithm.description,
-            'fields': {k: v for k, v in fields.items() if k not in common and k != 'algorithm'},
-        }
+    for key, name in names.items():
+        fields = {}
+        # Direct uses two independent examples to keep the default script minimal.
+        if key == DIRECT:
+            fields['dcf'] = {'enum': enums['dcf'], 'default': 'voronoi'}
+        fn = builtin('pipe' if key == DIRECT else key)
+        for k, param in inspect.signature(fn).parameters.items():
+            if param.kind == inspect.Parameter.KEYWORD_ONLY:
+                field = {'enum': enums[k]} if k in enums else {'type': types[type(param.default)]}
+                fields[k] = {**field, 'default': param.default}
+        result[key] = {'name': name, 'fields': fields}
     return result
 
 
-def parameters(method: str, options: dict) -> Any:
-    """Translate compact signal choices to MRui's default fitting grids."""
-    algorithms, _ = registry()
-    if method == 'quantitative':
-        options = dict(options)
-        if isinstance(model := options.get('signal_model', 't2'), str):
-            options['signal_model'] = {'model': model}
-    return algorithms[method].params_model(csm_algorithm='none', **options)
+def labels(options: dict) -> list[str]:
+    """Label the three maps returned by the quantitative example."""
+    parameter = {'t2': 'T2', 't2star': 'T2*'}.get(options.get('signal_model', 't2'), 'T1')
+    return [parameter + ' (ms)', 'Amplitude', 'Relative residual']
 
 
-def run(kdata: KData, method: str = DIRECT, **options: object) -> IData:
-    """Run a built-in solver. Saved player scripts can wrap it or use MR2 directly."""
-    from mr2.data import DcfData, KTrajectory
-
-    algorithms, _ = registry()
-    if method not in methods():
-        raise ValueError(f'Unknown reconstruction: {method}. Check the selected environment.')
-    unknown = options.keys() - methods()[method]['fields'].keys()
-    if unknown:
-        raise ValueError(f'Unknown settings for {method}: {sorted(unknown)}')
-    if options.get('dcf', 'voronoi') not in ('voronoi', 'pipe'):
-        raise ValueError('Choose voronoi or pipe.')
-    if method == 'grappa' and not torch.allclose(
-        kdata.traj.as_tensor(), kdata.traj.as_tensor().round(), atol=1e-4, rtol=0
-    ):
-        raise ValueError('GRAPPA needs Cartesian sampling with central calibration lines.')
-    if method in ('low_rank', 'quantitative') and kdata.data.shape[:-4].numel() < 2:
-        raise ValueError('This method requires at least two frames, echoes or contrasts.')
-    grid = kdata.traj
-    # Round drift at repeated spoke centers before computing Voronoi cells.
-    if options.get('dcf', 'voronoi') == 'voronoi' and (
-        'dcf' in methods()[method]['fields'] or method == 'quantitative'
-    ):
-        grid = KTrajectory.from_tensor(kdata.traj.as_tensor().round(decimals=6))
-        if algorithms:
-            kdata = KData(kdata.header, kdata.data, grid)
-    if algorithms:
-        solver = algorithms[method]
-        params = parameters(method, options)
-        return solver.run(kdata, params)
-
-    from mr2.algorithms.reconstruction import DirectReconstruction, RegularizedIterativeSENSEReconstruction
-
-    for key in ('iterations', 'dcf_iterations'):
-        value = options.get(key, 10)
-        if type(value) is not int or value < 1:
-            raise ValueError(f'{key} must be a positive integer.')
-    weight = options.get('regularization', 0.01)
-    if not isinstance(weight, (float, int)) or not math.isfinite(weight) or weight < 0:
-        raise ValueError('Regularization must be finite and nonnegative.')
-    if options.get('dcf', 'voronoi') == 'pipe':
-        dcf = DcfData.from_traj_pipe(kdata.traj, kdata.header.encoding_matrix, options.get('dcf_iterations', 10))
-    else:
-        dcf = DcfData.from_traj_voronoi(grid)
+def run(kdata: KData, method: str = DIRECT, **options: object) -> IData | torch.Tensor:
+    """Resolve only bundled methods. Older saved files can still import run."""
+    if method not in (catalog := methods()):
+        raise ValueError(f'Unknown reconstruction: {method}')
+    fields = catalog[method]['fields']
+    for key, value in options.items():
+        if key not in fields:
+            raise ValueError(f'Unknown setting: {key}')
+        field = fields[key]
+        if 'enum' in field and value not in field['enum']:
+            raise ValueError(f'Choose {key} from {field["enum"]}.')
+        if field.get('type') in ('number', 'integer'):
+            minimum = 0 if key in ('series_dim', 'stride', 'regularization', 'second_order_ratio') else 1
+            if key == 'noise_percent':
+                minimum = 0.001
+            if not math.isfinite(value) or value < minimum or (field['type'] == 'integer' and type(value) is not int):
+                raise ValueError(f'Invalid {key}.')
     if method == DIRECT:
-        solver = DirectReconstruction(kdata, csm=None, dcf=dcf)
-    else:
-        solver = RegularizedIterativeSENSEReconstruction(
-            kdata,
-            csm=None,
-            dcf=dcf,
-            n_iterations=options.get('iterations', 10),
-            regularization_weight=kdata.data.real.new_tensor(weight),
-        )
-    return solver.to(kdata.data.device)(kdata)
+        if options.pop('dcf', 'voronoi') == 'pipe':
+            method = 'pipe'
+        else:
+            options.pop('dcf_iterations', None)
+    return builtin(method)(kdata, **options)
+
+
+def call_script(path: Path, entry: str, argument: object) -> object:
+    """Keep local imports scoped to a single execution of an editable file."""
+    baseline = set(sys.modules)
+    try:
+        with script_imports(path.parent), torch.enable_grad():
+            function = runpy.run_path(str(path)).get(entry)
+            if not callable(function):
+                raise ValueError(f'Define {entry} in {path.name}.')
+            return function(argument)
+    finally:
+        for name in local_modules(path.parent, baseline):
+            del sys.modules[name]
 
 
 def custom(path: Path, kdata: KData) -> torch.Tensor:
-    """Reload the saved file on every run. Do not execute user code during discovery."""
-    function = runpy.run_path(str(path)).get('reconstruct')
-    if not callable(function):
-        raise ValueError(f'Define reconstruct(kdata) in {path.name}.')
-    result = function(kdata)
+    """Run a saved reconstruction on a private copy of the input."""
+    result = call_script(path, 'reconstruct', kdata)
     if isinstance(result, torch.Tensor):
         return result
-
     if isinstance(result, IData):
         return result.data
     raise TypeError('Return an MR2 IData or a torch.Tensor from reconstruct(kdata).')

@@ -13,9 +13,11 @@ function describe(scan, index) {
   if (b.center != null) {
     result.rf_center_ms = b.start + b.center;
     result.rf_use = b.use;
+    result.rf_phase_deg = b.rf_phase_deg;
   }
   if (b.count) {
     result.adc_samples = b.count;
+    result.adc_phase_deg = b.adc_phase_deg;
     result.adc_center_ms =
       (scan.adc[b.first] + scan.adc[b.first + b.count - 1]) / 2;
   }
