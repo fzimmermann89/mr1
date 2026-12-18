@@ -2,6 +2,7 @@
 
 import base64
 import io
+import json
 import math
 from pathlib import Path
 
@@ -9,7 +10,7 @@ import numpy as np
 import pytest
 import torch
 from PIL import Image
-from player import acquire, inspect, load, measure, probe, reconstruct
+from player import acquire, inspect, load, main, measure, probe, reconstruct
 
 import mr1.seq as pp
 
@@ -35,6 +36,33 @@ if __name__ == '__main__':
     seq, sites = load(export)
     rows = export.read_text(encoding='utf-8').splitlines()
     assert [int(rows[site[0][1]].split()[0]) for site in sites] == [1, 2]
+
+
+def test_replay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed edit and a same-size helper change both work in one interpreter."""
+    monkeypatch.chdir(tmp_path)
+    entry = tmp_path / 'scan.py'
+    helper = tmp_path / 'replay_settings.py'
+    helper.write_text('delay = 0.001')
+    entry.write_text(
+        'import mr1.seq as pp\nfrom replay_settings import delay\nseq = pp.Sequence([pp.Block(min_duration=delay)])'
+    )
+
+    def edits():
+        helper.write_text('delay = ?')
+        yield '{"kind":"reload"}'
+        helper.write_text('delay = 0.002')
+        yield '{"kind":"reload"}'
+
+    monkeypatch.setattr('sys.stdin', edits())
+    output = io.StringIO()
+    main(entry, output, tmp_path)
+    first, failure, fixed = map(json.loads, output.getvalue().splitlines())
+    assert str(helper) in first['imports']
+    assert 'replay_settings.py' in failure['detail']
+    assert first['duration'] == pytest.approx(1)
+    assert failure['kind'] == 'failure'
+    assert fixed['duration'] == pytest.approx(2)
 
 
 def test_spin() -> None:
@@ -88,6 +116,10 @@ def test_radial(tmp_path: Path) -> None:
     assert image.shape == (64, 64)
     assert image[:5, :5].mean() < 0.4 * image[32, 32]
 
+    assert reconstruct(acquisition, 'tv', {'iterations': 2})['shape'] == (64, 64)
+    with pytest.raises(ValueError, match='at least two frames'):
+        reconstruct(acquisition, 'low_rank')
+
     original = acquisition[0].data.clone()
     script = tmp_path / 'custom.py'
     for frames in (2, 3):
@@ -98,22 +130,19 @@ def test_radial(tmp_path: Path) -> None:
         assert result['shape'] == (4, 5)
         assert len(result['frames']) == frames
         torch.testing.assert_close(original, acquisition[0].data)
+    script.write_text(
+        'from _scale import factor\n'
+        'def reconstruct(kdata):\n'
+        '    x = kdata.data.real.new_ones((4, 4), requires_grad=True)\n'
+        '    (factor * x).sum().backward()\n'
+        '    return x.grad\n'
+    )
+    for factor in (2, 3):
+        (tmp_path / '_scale.py').write_text(f'factor = {factor}')
+        assert reconstruct(acquisition, script.name, script=str(script))['peaks'] == [factor]
     script.write_text('')
     with pytest.raises(ValueError, match='Define reconstruct'):
         reconstruct(acquisition, script.name, script=str(script))
-
-
-def test_mrui() -> None:
-    """Expose the installed MRui registry and run its TV solver on the same input."""
-    algorithms = pytest.importorskip('mrui.algorithms')
-    import mr1_player_reco as reco
-
-    assert set(reco.methods()) == {algorithm.id for algorithm in algorithms.ALGORITHMS}
-    seq, _ = load(Path(__file__).with_name('radial.py'))
-    acquisition = acquire(seq)
-    assert reconstruct(acquisition, 'tv', {'iterations': 2})['shape'] == (64, 64)
-    with pytest.raises(ValueError, match='at least two frames'):
-        reconstruct(acquisition, 'low_rank')
 
 
 def test_repeated_rf() -> None:
@@ -181,5 +210,22 @@ def test_rotated_support() -> None:
         pp.make_rotation(phi=0.0),
     )
     wave = inspect(seq, [[]])['blocks'][0]['waves']['Gx']
+    assert [t for t, _ in wave] == [0, 1, 1, 1.5, 2]
     assert [v > 0 for t, v in wave if t == 1] == [True, False]
     assert all(v == 0 for t, v in wave if t > 1)
+
+
+def test_state_inspector(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first 18° pulse rotates equilibrium into a measured transverse state."""
+    settings = {'xyz': [0, 0, 0], 'offset': 0, 't1': 1000, 't2': 80}
+    request = {'kind': 'states', 'layer': 1, 'version': 3, 'settings': settings}
+    monkeypatch.setattr('sys.stdin', io.StringIO(json.dumps(request)))
+    monkeypatch.chdir(Path(__file__).parent)
+    stream = io.StringIO()
+    main(Path(__file__).with_name('radial.py'), stream, Path(__file__).parent)
+    reply = json.loads(stream.getvalue().splitlines()[-1])
+    assert reply['version'] == 3
+    z, f = reply['result']['states']
+    assert z['magnitude'] == pytest.approx(math.cos(math.radians(18)))
+    assert f['magnitude'] == pytest.approx(math.sin(math.radians(18)))
+    assert f['measured'] and f['parents'][0]['id'] == 0

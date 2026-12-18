@@ -33,6 +33,8 @@ let overviewKey;
 let sourceStops = new Set(),
   resume,
   hover,
+  hoverY,
+  rulerHover,
   frame;
 const hasStop = (i) => stops.has(i) || sourceStops.has(i);
 let settings = { xyz: [0, 0, 0], offset: 0, t1: 1000, t2: 80 };
@@ -155,6 +157,7 @@ function mark(points, result) {
   timeline();
 }
 function fitMarks() {
+  hover = null;
   const a = marks[0].ms,
     b = marks[1].ms;
   span = Math.min(
@@ -174,8 +177,59 @@ $("ruler").onclick = () => {
   const here = snap(time, true);
   mark(marks.length === 1 ? [marks[0], here] : [here]);
 };
+// The cursor inspects a lane without moving the playhead or the spin probe.
+function laneDetails(index, at, lane) {
+  const b = blocks[index],
+    dt = at - b.start;
+  const lines = ["Block " + index + " · +" + dt.toFixed(3) + " ms"];
+  const key = lanes[lane],
+    wave = b.waves[key];
+  if (lane === 5 && trace) {
+    const [t, x, y, z] = sampleAt(trace, at, false);
+    lines.push(
+      "Mz " + z.toFixed(3) + " · |Mxy| " + Math.hypot(x, y).toFixed(3),
+      "Probe at " + t.toFixed(3) + " ms",
+    );
+  } else if (key === "ADC" && b.count) {
+    const i = upper(data.adc, at) - 1;
+    if (i >= b.first && at <= data.adc[b.first + b.count - 1]) {
+      lines.push("ADC index " + (i - b.first) + " of " + b.count);
+      if (b.adc_phase_deg != null)
+        lines.push("Receiver offset " + b.adc_phase_deg.toFixed(2) + "°");
+      if (data.points[i])
+        lines.push(
+          "k (" + data.points[i].map((v) => +v.toFixed(2)).join(", ") + ") /m",
+        );
+    }
+  } else if (wave) {
+    const value = amplitude(wave, dt);
+    if (key === "RF") {
+      lines.push(
+        "RF " + value.toFixed(1) + " Hz" + (b.use ? " · " + b.use : ""),
+      );
+      if (b.rf_phase_deg != null)
+        lines.push("Carrier " + b.rf_phase_deg.toFixed(2) + "°");
+      if (b.center != null)
+        lines.push("Center " + (b.start + b.center).toFixed(3) + " ms");
+    } else {
+      const i = upper(wave, dt, (p) => p[0]);
+      const slope =
+        i && i < wave.length
+          ? (wave[i][1] - wave[i - 1][1]) / (wave[i][0] - wave[i - 1][0])
+          : 0;
+      lines.push(
+        key + " " + value.toFixed(3) + " mT/m",
+        "Slew " + slope.toFixed(2) + " T/m/s",
+      );
+    }
+  }
+  if (lines.length === 1)
+    lines.push("Duration " + b.duration.toFixed(3) + " ms");
+  return lines;
+}
 function timeline() {
   if (!blocks) return;
+  $("fit").disabled = span >= data.duration - 1e-9;
   const plot = canvas("wave");
   if (!plot || plot.w <= gutter) return;
   const { c, w, h, line, text } = plot,
@@ -210,15 +264,18 @@ function timeline() {
     const b = blocks[i],
       x = X(b.start);
     line(x, 0, x, 19, grid);
-    if (hasStop(i)) {
+    const marker = hasStop(i) || i === rulerHover;
+    if (marker) {
+      c.globalAlpha = hasStop(i) ? 1 : 0.45;
       c.fillStyle = theme("breakpoint");
       c.beginPath();
       c.arc(x + 5, 9, 4, 0, 2 * Math.PI);
       c.fill();
+      c.globalAlpha = 1;
     }
     if (
       x >= labelEnd - 1e-6 &&
-      b.duration * dx > String(i).length * 7 + (hasStop(i) ? 22 : 8)
+      b.duration * dx > String(i).length * 7 + (marker ? 22 : 8)
     ) {
       text(
         i,
@@ -303,7 +360,7 @@ function timeline() {
     c.fillRect(x - 7, 3, 14, 16);
     text(i ? "B" : "A", x, 11, theme("plot"), "center");
   });
-  if (hover != null) {
+  if (hover != null && hover >= left && hover <= left + span) {
     c.setLineDash([3, 3]);
     line(X(hover), 21, X(hover), h - 21, fg);
     c.setLineDash([]);
@@ -316,7 +373,7 @@ function timeline() {
   line(gutter, 0, gutter, h - 21, grid);
   text("Block", 9, 11);
   text("ms", 9, h - 10);
-  const at = hover ?? time,
+  const at = time,
     active = blocks[blockAt(at)];
   const sample = upper(data.adc, at) - active.first;
   for (let j = 0; j < 5; j++) {
@@ -328,7 +385,7 @@ function timeline() {
         ? sample > 0 &&
           sample <= active.count &&
           at <= data.adc[active.first + active.count - 1]
-          ? "#" + sample
+          ? "i = " + (sample - 1)
           : "—"
         : value.toFixed(j === 0 ? 0 : 2) + (j === 0 ? " Hz" : " mT/m"),
       9,
@@ -337,6 +394,30 @@ function timeline() {
   }
   text("Mz", 9, 22 + 5.5 * height - 7, theme("mz"));
   text("|Mxy|", 9, 22 + 5.5 * height + 7, theme("spin"));
+  if (hover != null && hover >= left && hover <= left + span) {
+    const lines = laneDetails(
+      blockAt(hover),
+      hover,
+      Math.floor((hoverY - 22) / height),
+    );
+    const width = Math.min(
+      w,
+      Math.ceil(Math.max(...lines.map((s) => c.measureText(s).width))) + 16,
+    );
+    const size = 10 + 16 * lines.length;
+    const x =
+      X(hover) + width + 14 < w
+        ? X(hover) + 14
+        : Math.max(0, X(hover) - width - 14);
+    const y = clamp(hoverY - size - 10, 0, h - size);
+    c.fillStyle = theme("vscode-editorHoverWidget-background") || theme("plot");
+    c.fillRect(x, y, width, size);
+    c.lineWidth = 1;
+    c.strokeStyle = theme("vscode-editorHoverWidget-border") || grid;
+    c.strokeRect(x, y, width, size);
+    for (const [i, s] of lines.entries())
+      text(s, x + 8, y + 13 + 16 * i, i ? theme("vscode-foreground") : fg);
+  }
   const mini = canvas("overview");
   if (!mini) return;
   const ratio = mini.w / data.duration;
@@ -354,15 +435,21 @@ function timeline() {
     overview.height = mini.c.canvas.height;
     overview.getContext("2d").drawImage(mini.c.canvas, 0, 0);
   } else mini.c.drawImage(overview, 0, 0, mini.w, mini.h);
+  const [x0, x1] = overviewEdges(mini.w);
   mini.c.fillStyle = accent;
   mini.c.globalAlpha = 0.25;
-  mini.c.fillRect(left * ratio, 0, span * ratio, mini.h);
+  mini.c.fillRect(x0, 0, x1 - x0, mini.h);
   mini.c.globalAlpha = 1;
   mini.c.strokeStyle = accent;
-  mini.c.strokeRect(left * ratio, 0.5, span * ratio, mini.h - 1);
+  mini.c.strokeRect(x0, 0.5, x1 - x0, mini.h - 1);
   mini.line(time * ratio, 0, time * ratio, mini.h, fg, 2);
   for (const point of marks)
     mini.line(point.ms * ratio, 0, point.ms * ratio, mini.h, accent, 2);
+  for (const edge of [x0, x1]) {
+    const x = clamp(edge, 2, mini.w - 2);
+    mini.line(x, 1, x, mini.h - 1, accent, 4);
+    mini.line(x, 7, x, mini.h - 7, theme("plot"));
+  }
 }
 
 function trajectory() {
@@ -418,15 +505,54 @@ function trajectory() {
     c.beginPath();
     c.arc(x, y, 4, 0, Math.PI * 2);
     c.fill();
-    $("sample").textContent = i - block.first + 1 + " / " + block.count;
+    $("sample").textContent = "i = " + (i - block.first);
+    $("sample").title = "Zero-based index · " + block.count + " samples";
   } else $("sample").textContent = "";
 }
-function sampleAt(samples, at = time, before = beforeRF) {
+function sampleAt(samples, at = time, before = beforeRF, tissue = settings) {
   // The trace stores two samples at each pulse center. Read the actual
   // left limit, not the preceding uniform-grid sample.
   let idx = Math.max(0, upper(samples, at + 1e-8, (p) => p[0]) - 1);
   if (before && idx > 0 && samples[idx - 1][0] === samples[idx][0]) idx--;
-  return samples[idx];
+  const [t, x, y, z] = samples[idx],
+    dt = at - t;
+  if (dt <= 1e-8) return samples[idx];
+  // Every block boundary and RF center is in the trace. Between samples
+  // integrate the local linear ramps; interpolating Mxy would alias fast spins.
+  const b = blocks[blockAt(at)];
+  let cycles = (dt * tissue.offset) / 1000;
+  for (const [j, key] of ["Gx", "Gy", "Gz"].entries()) {
+    const wave = b.waves[key];
+    if (!wave || !tissue.xyz[j]) continue;
+    let area = 0;
+    for (
+      let i = Math.max(
+        1,
+        upper(wave, t - b.start, (p) => p[0]),
+      );
+      i < wave.length;
+      i++
+    ) {
+      const [a, u] = wave[i - 1],
+        [end, v] = wave[i];
+      if (a >= at - b.start) break;
+      const lo = Math.max(t - b.start, a),
+        hi = Math.min(at - b.start, end);
+      if (hi > lo)
+        area += (hi - lo) * (u + ((v - u) * ((lo + hi) / 2 - a)) / (end - a));
+    }
+    cycles += area * data.system.gamma_hz_t * tissue.xyz[j] * 1e-9;
+  }
+  const phi = 2 * Math.PI * cycles,
+    c = Math.cos(phi),
+    s = Math.sin(phi),
+    r = Math.exp(-dt / tissue.t2);
+  return [
+    at,
+    r * (x * c - y * s),
+    r * (x * s + y * c),
+    1 + (z - 1) * Math.exp(-dt / tissue.t1),
+  ];
 }
 function spin() {
   const plot = canvas("vector");
@@ -497,14 +623,109 @@ function spin() {
     }),
   );
 }
+// A layer is the last RF snapshot, not an interpolation at the cursor.
+const inspector = $("inspector");
+let rfBlocks = [],
+  stateLayer,
+  stateTimer,
+  stateVersion = 0;
+function layerAt(t, before = false) {
+  return upper(
+    rfBlocks,
+    t + (before ? -1 : 1) * 1e-8,
+    (i) => blocks[i].start + blocks[i].center,
+  );
+}
+function inspectorMode(mode) {
+  inspector.value = mode;
+  $("spin").hidden = mode === "states";
+  $("states").hidden = mode !== "states";
+  draw();
+}
+inspector.onchange = () => inspectorMode(inspector.value);
+
+function updateStates() {
+  const layer = layerAt(time, beforeRF);
+  if (stateLayer === layer || stale || !trace) return;
+  stateLayer = layer;
+  const version = ++stateVersion;
+  clearTimeout(stateTimer);
+  $("states").textContent = "Loading RF layer " + layer + "…";
+  stateTimer = setTimeout(
+    () => send("states", { layer, settings, version }),
+    60,
+  );
+}
+function renderStates(result) {
+  const { layer, states, pruning } = result;
+  const pane = $("states");
+  const heading = document.createElement("div");
+  heading.textContent =
+    (layer ? "After RF · block " + rfBlocks[layer - 1] : "Equilibrium") +
+    "  ·  " +
+    states.length +
+    " retained  ·  " +
+    states.filter((s) => s.measured).length +
+    " measured";
+  heading.title =
+    "Reference voxel · 64 × 64 × 1 · state cap " +
+    pruning.max_state_count +
+    " · minimum emitted fraction " +
+    pruning.min_emitted_signal;
+  pane.replaceChildren(heading);
+  for (const row of states) {
+    const details = document.createElement("details"),
+      summary = document.createElement("summary");
+    if (row.measured) summary.className = "ADC";
+    summary.title = row.measured
+      ? "Measured transverse state"
+      : "Retained state";
+    const bar = document.createElement("meter");
+    bar.value = Math.min(1, row.magnitude);
+    summary.append(
+      row.kind + row.id,
+      bar,
+      row.magnitude.toFixed(4) + "   " + row.phase_deg.toFixed(1) + "°",
+    );
+    const info = document.createElement("div");
+    info.textContent =
+      "k (" +
+      row.k_xyz_per_m.map((x) => +x.toFixed(2)).join(", ") +
+      ") /m · τ " +
+      +row.tau_ms.toFixed(3) +
+      " ms";
+    if (row.parents.length) info.append(document.createElement("br"), "From ");
+    for (const edge of row.parents) {
+      const button = document.createElement("button");
+      button.textContent = edge.id + " " + edge.relation;
+      button.title = "Inspect parent state in the preceding layer";
+      button.onclick = () => {
+        parentId = edge.id;
+        const i = rfBlocks[layer - 1];
+        select(blocks[i].start + blocks[i].center, i, true);
+      };
+      info.append(button);
+    }
+    details.append(summary, info);
+    pane.append(details);
+    if (row.id === parentId) {
+      details.open = true;
+      details.scrollIntoView({ block: "nearest" });
+    }
+  }
+  parentId = null;
+}
+let parentId;
 function draw() {
   if (!blocks || selected < 0 || $("timeline").hidden) return;
   colors = ["rf", "x", "y", "z", "adc"].map(theme);
   timeline();
   trajectory();
-  spin();
+  if (inspector.value === "states") updateStates();
+  else spin();
 }
 function select(t, i = blockAt(t), before = false) {
+  hover = rulerHover = null;
   beforeRF = before;
   $("side").hidden = blocks[i].center == null;
   $("side").textContent = before ? "Before RF" : "After RF";
@@ -552,7 +773,11 @@ function select(t, i = blockAt(t), before = false) {
     $("back").disabled = i === 0;
     $("next").disabled = i === blocks.length - 1;
   }
-  $("stop").setAttribute("aria-pressed", hasStop(i));
+  $("stopLabel").textContent = sourceStops.has(i)
+    ? "Python breakpoint"
+    : hasStop(i)
+      ? "Remove breakpoint"
+      : "Add breakpoint";
   $("stop").title = sourceStops.has(i)
     ? "Python breakpoint · edit in the gutter"
     : "Toggle block breakpoint (B)";
@@ -619,7 +844,11 @@ $("play").onclick = () => {
 };
 $("back").onclick = () => jump(selected - 1);
 $("next").onclick = () => jump(selected + 1);
-$("block").onchange = (e) => jump(Math.round(Number(e.target.value)));
+$("block").onchange = (e) => {
+  const value = e.target.valueAsNumber;
+  if (Number.isFinite(value)) jump(Math.round(value));
+  e.target.value = selected;
+};
 $("rf").onclick = (e) => advance((b) => b.center != null, e.shiftKey ? -1 : 1);
 $("adc").onclick = (e) => advance((b) => b.count, e.shiftKey ? -1 : 1);
 function toggle(i) {
@@ -630,6 +859,11 @@ function toggle(i) {
   else stops.add(i);
   select(time, selected, beforeRF);
 }
+$("actions").onclick = (e) => {
+  if (e.target.closest("button") && $("actions").matches(":popover-open"))
+    $("actions").hidePopover();
+};
+$("speed").onchange = () => $("actions").hidePopover();
 $("stop").onclick = () => toggle(selected);
 $("side").onclick = () => {
   pause();
@@ -641,6 +875,7 @@ $("source").onclick = () => send("source", { site: 0 });
 $("library").onclick = () => send("source", { site: 1 });
 $("plane").onchange = trajectory;
 function zoom(factor, anchor = time) {
+  hover = null;
   const next = clamp(span * factor, data.duration / 100000, data.duration);
   left = clamp(
     anchor - ((anchor - left) * next) / span,
@@ -667,53 +902,103 @@ $("wave").onwheel = (e) => {
     draw();
   } else zoom(e.deltaY > 0 ? 1.3 : 1 / 1.3, cursor(e));
 };
-for (const el of [$("wave"), $("overview")]) {
-  function scrub(e) {
-    if (el === $("overview")) {
-      left = clamp(
-        (e.offsetX / el.clientWidth) * data.duration - span / 2,
-        0,
-        data.duration - span,
-      );
-      draw();
-    } else if (dragging >= 0) {
-      marks[dragging] = snap(cursor(e), e.altKey);
-      mark(marks);
-    } else select(clamp(cursor(e), 0, data.duration));
-  }
-  el.onpointerdown = (e) => {
-    pause();
-    hover = null;
-    if (el === $("wave") && e.offsetX < gutter) return;
-    if (el === $("wave")) {
-      const t = cursor(e);
-      if (e.shiftKey) {
-        marks = [snap(t, e.altKey)];
-        dragging = 1;
-      } else if (marks.length === 1) dragging = 1;
-      else
-        dragging = marks.findIndex(
-          (p) => (Math.abs(p.ms - t) * (el.clientWidth - gutter)) / span < 6,
-        );
-      if (dragging < 0 && e.offsetY < 21) return toggle(blockAt(t));
-    }
-    el.setPointerCapture(e.pointerId);
-    scrub(e);
-  };
-  el.onlostpointercapture = () => {
-    if (dragging < 0) return;
-    dragging = -1;
-    mark(marks);
-  };
-  el.onpointermove = (e) => {
-    if (el.hasPointerCapture(e.pointerId)) scrub(e);
-    else if (el === $("wave") && !playing) {
-      hover = e.offsetX >= gutter && e.offsetY > 21 ? cursor(e) : null;
-      timeline();
-    }
-  };
+// Keep the opposite edge fixed during resize. Dragging inside the window
+// preserves the grab offset, while a click outside centers it there.
+const strip = $("overview");
+let dragWindow;
+// Keep a usable pan target even when the true window is subpixel.
+function overviewEdges(width) {
+  const scale = width / data.duration,
+    size = Math.max(18, span * scale);
+  const x = clamp((left + span / 2) * scale - size / 2, 0, width - size);
+  return [x, x + size];
 }
-$("wave").onpointerleave = () => {
+function edgeAt(x) {
+  const [a, b] = overviewEdges(strip.clientWidth);
+  if (x >= a - 6 && x <= a + 4) return "left";
+  if (x <= b + 6 && x >= b - 4) return "right";
+  return null;
+}
+strip.onpointerdown = (e) => {
+  if (!blocks || e.button !== 0 || !e.isPrimary) return;
+  pause();
+  const edge = edgeAt(e.offsetX);
+  const t = (e.offsetX * data.duration) / strip.clientWidth;
+  const [a, b] = overviewEdges(strip.clientWidth);
+  if (!edge && (e.offsetX < a || e.offsetX > b))
+    left = clamp(t - span / 2, 0, data.duration - span);
+  dragWindow = { edge, x: e.offsetX, start: left, end: left + span };
+  strip.setPointerCapture(e.pointerId);
+  strip.style.cursor = edge ? "ew-resize" : "grabbing";
+  timeline();
+};
+strip.onpointermove = (e) => {
+  if (!blocks || !e.isPrimary) return;
+  if (!dragWindow) {
+    strip.style.cursor = edgeAt(e.offsetX) ? "ew-resize" : "grab";
+    return;
+  }
+  const { edge, x, start, end } = dragWindow;
+  const delta = ((e.offsetX - x) * data.duration) / strip.clientWidth;
+  const min = data.duration / 100000;
+  if (edge === "left") {
+    left = clamp(start + delta, 0, end - min);
+    span = end - left;
+  } else if (edge === "right") {
+    span = clamp(end + delta, start + min, data.duration) - start;
+  } else left = clamp(start + delta, 0, data.duration - span);
+  timeline();
+};
+strip.onlostpointercapture = () => {
+  dragWindow = null;
+  strip.style.cursor = "";
+};
+
+const wave = $("wave");
+function scrub(e) {
+  if (dragging >= 0) {
+    marks[dragging] = snap(cursor(e), e.altKey);
+    mark(marks);
+  } else select(clamp(cursor(e), 0, data.duration));
+}
+wave.onpointerdown = (e) => {
+  if (!blocks || e.button !== 0 || e.offsetX < gutter) return;
+  pause();
+  hover = rulerHover = null;
+  const t = cursor(e);
+  if (e.shiftKey) {
+    marks = [snap(t, e.altKey)];
+    dragging = 1;
+  } else if (marks.length === 1) dragging = 1;
+  else
+    dragging = marks.findIndex(
+      (p) => (Math.abs(p.ms - t) * (wave.clientWidth - gutter)) / span < 6,
+    );
+  if (dragging < 0 && e.offsetY < 21) return toggle(blockAt(t));
+  wave.setPointerCapture(e.pointerId);
+  scrub(e);
+};
+wave.onlostpointercapture = () => {
+  if (dragging < 0) return;
+  dragging = -1;
+  mark(marks);
+};
+wave.onpointermove = (e) => {
+  if (!blocks || playing) return;
+  if (wave.hasPointerCapture(e.pointerId)) return scrub(e);
+  rulerHover =
+    e.offsetX >= gutter && e.offsetY < 21 ? blockAt(cursor(e)) : null;
+  wave.style.cursor = rulerHover == null ? "" : "pointer";
+  hoverY = e.offsetY;
+  hover =
+    e.offsetX >= gutter && hoverY >= 22 && hoverY < wave.clientHeight - 24
+      ? cursor(e)
+      : null;
+  timeline();
+};
+wave.onpointerleave = () => {
+  rulerHover = null;
+  wave.style.cursor = "";
   hover = null;
   timeline();
 };
@@ -733,6 +1018,7 @@ $("trajectory").onclick = (e) => {
   }
 };
 window.onkeydown = (e) => {
+  if (e.key === "Escape" && $("actions").matches(":popover-open")) return;
   if (e.key === "Escape" && !form.hidden) {
     edit(false);
     $("edit").focus();
@@ -808,9 +1094,10 @@ $("check").onclick = () => {
 };
 function page(recon) {
   pause();
+  hover = rulerHover = null;
   if ($("timeline").hidden !== recon) annotate("", "");
-  $("timeline").hidden = recon;
-  $("recon").hidden = !recon;
+  $("transport").hidden = $("timeline").hidden = recon;
+  $("solver").hidden = $("recon").hidden = !recon;
   if (recon) send("refreshMethods");
   for (const tab of [$("sequence"), $("images")]) {
     const active = (tab.id === "images") === recon;
@@ -824,9 +1111,72 @@ $("images").onclick = () => page(true);
 // The solver registry describes only the parameters that apply to simulated data.
 const method = $("method");
 let options = {};
-let started,
-  resultImage,
-  acquired = false;
+const simulation = $("simulation");
+let started, replayImage, resultImage, acquired, running;
+function simulations() {
+  const items = { ...data.simulations };
+  for (const name of data.savedSimulations ?? []) items[name] = name;
+  return items;
+}
+function listSimulations(preferred = simulation.value) {
+  simulation.replaceChildren(
+    ...Object.entries(simulations()).map(
+      ([key, title]) => new Option(title, key),
+    ),
+  );
+  simulation.value = Object.hasOwn(simulations(), preferred)
+    ? preferred
+    : "geometric";
+}
+function blocked() {
+  if (stale) return "Replay the edited sequence before simulating.";
+  if (data.issues.length) return "Resolve sequence issues before simulating.";
+  if (!data.adc.length) return "Simulation requires ADC samples.";
+  return "";
+}
+function simulationControls() {
+  const cached = acquired === simulation.value;
+  const reason = blocked();
+  for (const field of [
+    simulation,
+    method,
+    $("editMethod"),
+    $("editSimulation"),
+    $("slice"),
+  ])
+    field.disabled = !!running;
+  $("simulate").disabled = !running && !!reason;
+  $("simulate").textContent = running
+    ? "Cancel"
+    : cached
+      ? "Reconstruct"
+      : "Simulate";
+  $("simulate").title = running
+    ? "Stop the Python worker"
+    : reason ||
+      (cached ? "Reconstruct cached k-space" : "Simulate and reconstruct");
+  $("recon").setAttribute("aria-busy", String(!!running));
+  const status = $("status");
+  if (running) {
+    status.textContent =
+      running.simulation === acquired
+        ? "Reconstructing…"
+        : "Simulating and reconstructing…";
+  } else {
+    status.textContent =
+      reason ||
+      (method.value === "snraware"
+        ? "SNRAware downloads weights on first use."
+        : simulation.value === "brainweb" && !cached
+          ? "Need data? Run MR1: Download BrainWeb Subject."
+          : resultImage
+            ? ""
+            : "2D preview · Select a simulation and click Simulate.");
+  }
+}
+simulation.onchange = simulationControls;
+$("editSimulation").onclick = () =>
+  send("editMethod", { simulation: simulation.value });
 function catalog() {
   const entries = { ...data.methods };
   for (const name of data.saved)
@@ -846,22 +1196,15 @@ function methods(preferred) {
 function configure(values = {}) {
   options = values;
   const entry = catalog()[method.value];
-  method.title = [entry.description, data.reco_hint].filter(Boolean).join(" ");
+  method.title = entry.name;
   $("editMethod").title = entry.custom
-    ? "Open " + method.value + " · Save edits before reconstructing"
-    : "Save these settings as an editable Python file";
-  if (!$("simulate").hidden && !$("simulate").disabled)
-    $("status").textContent =
-      method.value === "snraware"
-        ? "MRui downloads model weights on first use."
-        : "64 × 64 phantom · 2D · Single coil";
+    ? "Open " + method.value
+    : "Copy the built-in Python function with its default parameters";
+  simulationControls();
 }
 method.onchange = () => configure();
 $("editMethod").onclick = () => {
-  const values = {};
-  for (const [key, field] of Object.entries(catalog()[method.value].fields))
-    values[key] = options[key] ?? field.default;
-  send("editMethod", { method: method.value, options: values });
+  send("editMethod", { method: method.value, options });
 };
 // The displayed result owns its settings even if the next solver has been selected.
 function frameInfo(result, frame, includeImage = false) {
@@ -869,6 +1212,7 @@ function frameInfo(result, frame, includeImage = false) {
   if (!frames[frame])
     throw Error("Choose a frame from 0 to " + (frames.length - 1) + ".");
   return {
+    simulation: result.simulation,
     method: result.method,
     options: result.options,
     cached: result.cached,
@@ -888,23 +1232,19 @@ function showFrame(frame) {
     "Peak magnitude: " + resultImage.peaks[frame].toPrecision(5);
 }
 $("slice").onchange = () => showFrame($("slice").selectedIndex);
-$("repeat").onclick = $("simulate").onclick = () => {
-  simulate(undefined, { method: method.value, options });
+$("simulate").onclick = () => {
+  if (running) return send("cancelSimulation");
+  simulate(undefined, {
+    method: method.value,
+    options,
+    simulation: simulation.value,
+  });
 };
 function simulate(id, config) {
-  resultImage = null;
+  message("");
   started = performance.now();
-  $("solver").disabled = true;
-  $("repeat").hidden = true;
-  $("slice").hidden = true;
-  $("welcome").hidden = false;
-  $("simulate").hidden = true;
-  $("simulate").disabled = true;
-  $("recon").setAttribute("aria-busy", "true");
-  $("tiles").hidden = true;
-  $("status").textContent = acquired
-    ? "Reconstructing cached k-space…"
-    : "Simulating the phantom and reconstructing…";
+  running = config;
+  simulationControls();
   send("simulate", { id, ...config });
 }
 function edit(visible) {
@@ -929,9 +1269,12 @@ $("edit").onclick = () => {
 };
 $("cancel").onclick = () => edit(false);
 function probe(id) {
+  stateLayer = null;
+  stateVersion++;
+  clearTimeout(stateTimer);
   $("edit").setAttribute("aria-disabled", "true");
   trace = null;
-  $("values").textContent = "Computing…";
+  $("states").textContent = $("values").textContent = "Computing…";
   if (!stale) message("");
   draw();
   send("probe", { settings, id });
@@ -962,13 +1305,13 @@ function state() {
     source: b.sites.map(([file, line]) => ({ file, line: line + 1 })),
     block: selected,
     time_ms: time,
-    before_rf: beforeRF,
+    before_rf: beforeRF || (b.center != null && time < b.start + b.center),
     range_ms: [left, left + span],
     markers: marks,
     plane: ["xy", "xz", "yz"][$("plane").selectedIndex],
     note: $("note").textContent,
     reconstruction_method: method.value,
-    reconstruction_ready: !!resultImage,
+    simulation: simulation.value,
     reconstruction: !resultImage
       ? null
       : frameInfo(resultImage, $("slice").selectedIndex),
@@ -982,6 +1325,8 @@ function state() {
     issue_count: data.issues.length,
     system: data.system,
     settings,
+    inspector: inspector.value,
+    rf_layer: layerAt(time, beforeRF),
     spin: trace ? spinResult(sampleAt(trace)) : null,
   };
 }
@@ -1031,13 +1376,20 @@ let computation;
 function agent({ id, action, args }) {
   try {
     if (!blocks) throw Error("No sequence loaded.");
+    if (action === "simulations")
+      return send("reply", { id, result: { simulations: simulations() } });
     if (action === "methods")
       return send("reply", {
         id,
-        result: { methods: catalog(), hint: data.reco_hint },
+        result: { methods: catalog() },
       });
     if (stale && action !== "state")
       throw Error("Source changed or worker stopped. Play again.");
+    if (
+      ["probe", "measure", "states", "simulate"].includes(action) &&
+      (running || computation || $("edit").hasAttribute("aria-disabled"))
+    )
+      throw Error("Player busy. Try again shortly.");
     const { block, time: at, before, start, end, show } = args;
     if (block != null && (!Number.isInteger(block) || !blocks[block]))
       throw Error("Block out of range.");
@@ -1061,12 +1413,27 @@ function agent({ id, action, args }) {
           select(blocks[block].start + blocks[block].center, block, true);
         else jump(block);
         break;
+      case "states": {
+        if (!rfBlocks.length) throw Error("The sequence has no RF pulses.");
+        const layer =
+          block == null ? layerAt(time, beforeRF) : upper(rfBlocks, block);
+        if (show) {
+          page(false);
+          if (block != null) jump(block);
+          clearTimeout(stateTimer);
+          stateLayer = layer;
+          stateVersion++;
+          inspectorMode("states");
+        }
+        send("states", {
+          id,
+          layer,
+          settings,
+          version: show ? stateVersion : null,
+        });
+        return;
+      }
       case "measure": {
-        if (
-          $("recon").hasAttribute("aria-busy") ||
-          $("edit").hasAttribute("aria-disabled")
-        )
-          throw Error("Player busy. Try again shortly.");
         const { show, ...interval } = args;
         send("measure", { id, show, interval });
         return;
@@ -1098,15 +1465,9 @@ function agent({ id, action, args }) {
       }
       case "probe":
       case "simulate":
-        if (computation)
-          throw Error("The previous computation is still running.");
-        if (action === "simulate" && $("simulate").disabled)
-          throw Error($("status").textContent);
-        if (
-          action === "probe" &&
-          (!form.hidden || $("edit").hasAttribute("aria-disabled"))
-        )
-          throw Error("Spin probe is busy.");
+        if (action === "simulate" && blocked()) throw Error(blocked());
+        if (action === "probe" && !form.hidden)
+          throw Error("Finish editing probe settings first.");
         let config;
         if (action === "simulate") {
           const name = args.method ?? method.value;
@@ -1114,7 +1475,14 @@ function agent({ id, action, args }) {
           if (!Object.hasOwn(entries, name))
             throw Error("Unknown reconstruction. Use list_reconstructions.");
           const defaults = args.method == null ? options : {};
-          config = { method: name, options: { ...defaults, ...args.options } };
+          const preset = args.simulation ?? simulation.value;
+          if (!Object.hasOwn(simulations(), preset))
+            throw Error("Unknown simulation. Use list_simulations.");
+          config = {
+            simulation: preset,
+            method: name,
+            options: { ...defaults, ...args.options },
+          };
           if (
             Object.keys(config.options).some(
               (key) => !Object.hasOwn(entries[name].fields, key),
@@ -1122,13 +1490,22 @@ function agent({ id, action, args }) {
           )
             throw Error("Unknown solver parameter.");
         }
-        computation = { id, show, time, beforeRF, frame: args.frame };
+        computation = {
+          id,
+          show,
+          time,
+          beforeRF,
+          settings: args.settings,
+          frame: args.frame,
+          method: config?.method,
+        };
         if (!show) send(action, { id, settings: args.settings, ...config });
         else if (action === "simulate") {
           page(true);
           simulate(id, config);
         } else {
           page(false);
+          inspectorMode("spin");
           settings = args.settings;
           probe(id);
         }
@@ -1160,6 +1537,10 @@ window.onmessage = ({ data: m }) => {
     return;
   }
   if (m.kind === "saved" && blocks) {
+    data.savedSimulations = m.savedSimulations;
+    listSimulations(m.selectSimulation ?? simulation.value);
+    if (m.simulationChanged && acquired?.endsWith(".py")) acquired = null;
+    simulationControls();
     if (m.select || JSON.stringify(data.saved) !== JSON.stringify(m.saved)) {
       data.saved = m.saved;
       methods(m.select ?? method.value);
@@ -1167,7 +1548,18 @@ window.onmessage = ({ data: m }) => {
     }
     return;
   }
-  if (m.kind === "simulate" && !m.error) acquired = true;
+  if (m.kind === "simulate") {
+    if (m.error) {
+      const stage =
+        m.stage === "simulation"
+          ? "Simulation"
+          : (catalog()[running?.method ?? computation?.method]?.name ??
+            "Reconstruction");
+      m.error = stage + " · " + m.error;
+      if ("acquired" in m) acquired = m.acquired;
+    } else acquired = m.simulation;
+    simulationControls();
+  }
   if (m.kind === "agent") return agent(m);
   if (m.id && m.id === computation?.id) {
     const job = computation;
@@ -1176,7 +1568,7 @@ window.onmessage = ({ data: m }) => {
       if (m.error) throw Error(m.error);
       const result =
         m.kind === "probe"
-          ? spinResult(sampleAt(m.trace, job.time, job.beforeRF))
+          ? spinResult(sampleAt(m.trace, job.time, job.beforeRF, job.settings))
           : frameInfo(m, job.frame, true);
       m.frame = job.frame;
       send("reply", { id: m.id, result });
@@ -1195,14 +1587,37 @@ window.onmessage = ({ data: m }) => {
     overviewKey = null;
     if (blocks) select(time, selected, beforeRF);
   }
+  if (m.kind === "states") {
+    if (m.id) send("reply", { id: m.id, result: m.result, error: m.error });
+    if (m.version === stateVersion) {
+      if (m.error) $("states").textContent = m.error;
+      else renderStates(m.result);
+    }
+    return;
+  }
   if (m.kind === "restart") {
+    clearTimeout(stateTimer);
+    stateVersion++;
+    stateLayer = null;
     pause();
     computation = null;
     $("clear").click();
     annotate("", "");
     if (blocks) resume = { selected, left, span, time, beforeRF };
+    if (resultImage && !$("recon").hidden) {
+      replayImage = {
+        method: resultImage.method,
+        simulation: resultImage.simulation,
+        options: resultImage.options,
+        frame: $("slice").selectedIndex,
+      };
+    }
+    resultImage = null;
+    if (!m.sameFile || $("recon").hidden) replayImage = null;
     if (!m.sameFile) resume = null;
     if (!m.sameFile) {
+      inspector.value = "spin";
+      simulation.replaceChildren();
       method.replaceChildren();
       options = {};
       stops.clear();
@@ -1225,10 +1640,7 @@ window.onmessage = ({ data: m }) => {
     $("library").disabled = $("source").disabled = false;
 
     $("tiles").hidden = true;
-    $("welcome").hidden = false;
-    $("repeat").hidden = true;
-    $("simulate").hidden = false;
-    $("status").textContent = "64 × 64 phantom · 2D · Single coil";
+    running = null;
     document.querySelector("main").hidden = true;
     $("loading").hidden = false;
     $("loading").setAttribute("aria-busy", "true");
@@ -1238,11 +1650,15 @@ window.onmessage = ({ data: m }) => {
     return;
   }
   if (m.kind === "error") {
+    computation = null;
+    $("recon").removeAttribute("aria-busy");
+    running = null;
+    if (!trace) $("values").textContent = "Unavailable";
     if (blocks) {
       pause();
       stale = true;
       $("rerun").hidden = !!m.snapshot;
-      $("repeat").disabled = $("simulate").disabled = true;
+      simulationControls();
       $("edit").setAttribute("aria-disabled", "true");
       message(m.error);
       return;
@@ -1263,21 +1679,23 @@ window.onmessage = ({ data: m }) => {
     $("rerun").hidden = false;
     pause();
     message("Source changed · Showing the previous run");
-    $("source").disabled =
-      $("library").disabled =
-      $("repeat").disabled =
-      $("simulate").disabled =
-        true;
+    $("source").disabled = $("library").disabled = true;
+    if (blocks) simulationControls();
   }
   if (m.kind === "sequence") {
     data = m;
-    acquired = false;
+    acquired = null;
     resultImage = null;
-    $("solver").disabled = false;
+    running = null;
     $("slice").hidden = true;
-    $("simulate").textContent = "Simulate & reconstruct";
-    methods(method.value || m.defaultMethod);
+    listSimulations();
+
     blocks = m.blocks;
+    rfBlocks = blocks.flatMap((b, i) => (b.center == null ? [] : [i]));
+    inspector.options[1].disabled = !rfBlocks.length;
+    if (!rfBlocks.length) inspector.value = "spin";
+    $("spin").hidden = inspector.value === "states";
+    $("states").hidden = inspector.value !== "states";
     background = null;
     overviewKey = null;
     for (const b of blocks) if (b.shape != null) b.waves.RF = m.shapes[b.shape];
@@ -1292,7 +1710,7 @@ window.onmessage = ({ data: m }) => {
     $("loading").hidden = true;
     document.querySelector("main").hidden = false;
     $("block").max = blocks.length - 1;
-    $("total").textContent = "/ " + (blocks.length - 1);
+    $("block").title = "Block index (0–" + $("block").max + ")";
     $("summary").textContent =
       data.duration.toFixed(2) + " ms · " + blocks.length + " blocks";
     $("passed").title = "Checks passed · " + $("summary").textContent;
@@ -1302,11 +1720,7 @@ window.onmessage = ({ data: m }) => {
     $("check").hidden = !m.issues.length;
     $("check").textContent =
       m.issues.length + (m.issues.length === 1 ? " issue" : " issues");
-    $("simulate").disabled = stale || !!m.issues.length || !m.adc.length;
-    if ($("simulate").disabled)
-      $("status").textContent = m.issues.length
-        ? "Resolve sequence issues before simulating."
-        : "Simulation requires ADC samples.";
+    methods(method.value || m.defaultMethod);
     $("adc").disabled = !m.adc.length;
     $("rf").disabled = !blocks.some((b) => b.center != null);
     const start = blocks.findIndex((b) => b.center != null);
@@ -1331,13 +1745,27 @@ window.onmessage = ({ data: m }) => {
     } else jump(read >= 0 ? read : Math.max(0, start));
     edit(false);
     probe("loaded");
+    if (
+      m.agentPlay ||
+      (replayImage && !Object.hasOwn(catalog(), replayImage.method))
+    )
+      replayImage = null;
+    if (
+      replayImage &&
+      !blocked() &&
+      !$("recon").hidden &&
+      Object.hasOwn(simulations(), replayImage.simulation)
+    ) {
+      const { method, options, simulation } = replayImage;
+      simulate(undefined, { method, options, simulation });
+    }
   }
   if (m.kind === "probe") {
     $("edit").removeAttribute("aria-disabled");
     $("position").textContent =
       settings.xyz.join(", ") + " mm · " + settings.offset + " Hz";
     if (m.error) {
-      $("values").textContent = "Unavailable";
+      $("states").textContent = $("values").textContent = "Unavailable";
       message(m.error);
     } else {
       trace = m.trace;
@@ -1347,37 +1775,38 @@ window.onmessage = ({ data: m }) => {
     if (m.id === "loaded") send("reply", { id: m.id, result: state() });
   }
   if (m.kind === "simulate") {
-    $("recon").removeAttribute("aria-busy");
-    $("solver").disabled = false;
-    $("simulate").textContent = acquired
-      ? "Reconstruct"
-      : "Simulate & reconstruct";
-    $("simulate").hidden = false;
-    $("simulate").disabled = stale;
+    const frame = m.frame ?? replayImage?.frame ?? 0;
+    replayImage = null;
+    running = null;
     if (m.error) {
-      $("status").textContent = m.error;
+      simulationControls();
+      message(m.error);
       return;
     }
-    $("welcome").hidden = true;
-    $("repeat").hidden = false;
-    $("repeat").disabled = stale;
+    if (!stale) message("");
+    simulation.value = m.simulation;
+    $("reference").textContent =
+      "Reference · " + (simulations()[m.simulation] ?? m.simulation);
     $("tiles").hidden = false;
     // A rejected agent request must not change the next manual run.
     method.value = m.method;
-    configure(m.options);
     resultImage = m;
+    configure(m.options);
     $("slice").replaceChildren(
       ...m.frames.map(
         (_, i) => new Option(m.frame_labels[i] || "Frame " + (i + 1), i),
       ),
     );
     $("slice").hidden = m.frames.length === 1;
-    showFrame(m.frame ?? 0);
+    showFrame(m.frames[frame] ? frame : 0);
 
     for (const name of ["kspace", "phantom"])
       $(name).src = "data:image/png;base64," + m[name];
     $("shape").textContent =
-      (catalog()[m.method]?.name ?? m.method) +
+      [
+        catalog()[m.method]?.name ?? m.method,
+        ...Object.entries(m.options ?? {}).map(([k, v]) => k + "=" + v),
+      ].join(" · ") +
       " · " +
       m.shape.join(" × ") +
       " · " +
@@ -1385,11 +1814,10 @@ window.onmessage = ({ data: m }) => {
       " · " +
       ((performance.now() - started) / 1000).toFixed(1) +
       " s";
+    $("shape").title =
+      $("shape").textContent + " · Magnitudes normalized per frame";
   }
-  if (m.kind === "seek") {
-    page(false);
-    jump(m.index);
-  }
+  if (m.kind === "seek" && blocks && !$("timeline").hidden) jump(m.index);
 };
 // Store ratios so the split survives editor resizing. Each sash is also
 // operable with the arrow keys, Home/End and a double click to reset.
@@ -1432,6 +1860,7 @@ function sash(id, horizontal) {
     else panes.style.setProperty("--share", value + "%");
   }
   grip.onpointerdown = (e) => {
+    if (e.button !== 0) return;
     e.preventDefault();
     const start = e[axis],
       size = bounds();

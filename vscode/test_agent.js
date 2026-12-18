@@ -78,9 +78,28 @@ test("local adapter authenticates requests and removes the session on disconnect
     assert.equal(JSON.parse(await call(token, port)).result, "state");
     assert.throws(() => entry(__filename, [dir]));
     assert.throws(() => entry(path.join(__dirname, "player.py"), [dir]));
-    assert.equal(entry("agent.py", [dir]), fs.realpathSync(bridge.script));
+    assert.equal(entry("agent.py", [dir]), bridge.script);
+    if (process.platform !== "win32") {
+      const root = path.join(dir, "root");
+      const alias = path.join(dir, "alias");
+      fs.mkdirSync(root);
+      fs.symlinkSync(root, alias);
+      fs.writeFileSync(path.join(root, "demo.py"), "");
+      assert.equal(entry("demo.py", [alias]), path.join(alias, "demo.py"));
+      fs.symlinkSync(bridge.script, path.join(root, "outside.py"));
+      assert.throws(() => entry("outside.py", [alias]));
+    }
   } finally {
     bridge.dispose();
   }
   assert.equal(fs.existsSync(session), false);
+});
+
+test("Codex configuration preserves Windows interpreter and script paths", () => {
+  const python = String.raw`C:\Users\MR Lab\.venv\Scripts\python.exe`;
+  const agent = String.raw`C:\Users\MR Lab\agent.py`;
+  const { codex } = require("./bridge").instructions(python, [agent]);
+  const [, command, args] = codex.split("\n");
+  assert.equal(JSON.parse(command.slice("command = ".length)), python);
+  assert.deepEqual(JSON.parse(args.slice("args = ".length)), [agent]);
 });

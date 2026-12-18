@@ -32,10 +32,109 @@
             Reconstruction
           </button>
         </nav>
-        <span id="snapshot" hidden>Snapshot</span>
-        <span id="summary"></span>
-        <span id="passed">Checks passed</span>
-        <button id="check" title="Go to next issue" hidden></button>
+        <div
+          class="tools"
+          id="transport"
+          role="group"
+          aria-label="Playback and zoom"
+        >
+          <button
+            id="play"
+            class="icon"
+            aria-label="Play"
+            title="Play (Space)"
+            aria-pressed="false"
+          ></button>
+
+          <button
+            id="back"
+            class="icon"
+            title="Previous block (←)"
+            aria-label="Previous block"
+          ></button>
+          <input
+            type="number"
+            id="block"
+            min="0"
+            aria-label="Block index"
+            title="Block index (starts at 0)"
+          />
+          <button
+            id="next"
+            class="icon"
+            title="Next block (→)"
+            aria-label="Next block"
+          ></button>
+          <button id="rf" title="Next RF center (R) · Shift for previous">
+            RF
+          </button>
+          <button id="adc" title="Next ADC readout (A) · Shift for previous">
+            ADC
+          </button>
+          <output id="time" aria-live="off"></output>
+
+          <button
+            class="icon"
+            id="ruler"
+            title="Measure from the playhead (M) or Shift-drag a range. Hold Alt to disable snapping."
+            aria-label="Measure time"
+            aria-pressed="false"
+          ></button>
+          <button
+            id="fit"
+            class="icon"
+            title="Fit sequence (F)"
+            aria-label="Fit sequence"
+          ></button>
+          <button
+            id="more"
+            class="icon"
+            popovertarget="actions"
+            title="More sequence actions"
+            aria-label="More sequence actions"
+          ></button>
+          <div id="actions" popover>
+            <label
+              >Playback speed
+              <select
+                id="speed"
+                title="Playback speed. 1× crosses the visible time window in six seconds"
+                aria-label="Playback speed"
+              >
+                <option value="0.25">¼×</option>
+                <option value="1" selected>1×</option>
+                <option value="2">2×</option>
+                <option value="5">5×</option>
+              </select></label
+            >
+            <button id="in">Zoom in <kbd>+</kbd></button>
+            <button id="out">Zoom out <kbd>−</kbd></button>
+            <button id="stop"><span id="stopLabel"></span><kbd>B</kbd></button>
+            <button id="library" hidden>Go to definition</button>
+          </div>
+        </div>
+        <fieldset
+          id="solver"
+          class="tools"
+          aria-label="Reconstruction settings"
+          hidden
+        >
+          <select id="method" aria-label="Reconstruction method"></select>
+          <button
+            id="editMethod"
+            title="Create or open a reconstruction in the Python editor"
+          >
+            Edit<span> in Python</span>
+          </button>
+          <select id="slice" aria-label="Image frame" hidden></select>
+          <button id="simulate" class="primary">Simulate</button>
+        </fieldset>
+        <div id="checks">
+          <span id="snapshot" hidden>Snapshot</span>
+          <span id="summary"></span>
+          <span id="passed" role="img" aria-label="Checks passed"></span>
+          <button id="check" title="Go to next issue" hidden></button>
+        </div>
       </header>
       <div class="bar" id="annotation" hidden>
         <strong id="anchor"></strong><span id="note" role="status"></span>
@@ -57,90 +156,6 @@
       </div>
       <section id="timeline" role="tabpanel" aria-labelledby="sequence">
         <div>
-          <div
-            class="bar"
-            id="transport"
-            role="group"
-            aria-label="Playback and zoom"
-          >
-            <button
-              id="play"
-              class="icon"
-              aria-label="Play"
-              title="Play (Space)"
-              aria-pressed="false"
-            ></button>
-            <select
-              id="speed"
-              title="Playback speed. 1× crosses the visible time window in six seconds"
-              aria-label="Playback speed"
-            >
-              <option value="0.25">¼×</option>
-              <option value="1" selected>1×</option>
-              <option value="2">2×</option>
-              <option value="5">5×</option>
-            </select>
-            <span class="divider"></span>
-            <button
-              id="back"
-              class="icon"
-              title="Previous block (←)"
-              aria-label="Previous block"
-            ></button>
-            <label
-              >Block
-              <input type="number" id="block" min="0" aria-label="Block index"
-            /></label>
-            <span id="total"></span>
-            <button
-              id="next"
-              class="icon"
-              title="Next block (→)"
-              aria-label="Next block"
-            ></button>
-            <button
-              id="stop"
-              class="icon"
-              title="Toggle block breakpoint (B)"
-              aria-label="Toggle block breakpoint"
-            ></button>
-            <span class="divider"></span>
-            <button id="rf" title="Next RF center (R) · Shift for previous">
-              RF
-            </button>
-            <button id="adc" title="Next ADC readout (A) · Shift for previous">
-              ADC
-            </button>
-            <div id="zoom">
-              <output id="time" aria-live="off"></output>
-              <span class="divider"></span>
-              <button
-                class="icon"
-                id="ruler"
-                title="Measure from the playhead (M) or Shift-drag a range. Hold Alt to disable snapping."
-                aria-label="Measure time"
-                aria-pressed="false"
-              ></button>
-              <button
-                id="out"
-                class="icon"
-                title="Zoom out (−)"
-                aria-label="Zoom out"
-              ></button>
-              <button
-                id="in"
-                class="icon"
-                title="Zoom in (+)"
-                aria-label="Zoom in"
-              ></button>
-              <button
-                id="fit"
-                class="icon"
-                title="Fit sequence (F)"
-                aria-label="Fit sequence"
-              ></button>
-            </div>
-          </div>
           <div id="measurement" class="bar" hidden>
             <output id="a"></output><output id="b"></output>
             <button id="delta" title="Zoom to interval"></button>
@@ -161,8 +176,8 @@
         ></canvas>
         <canvas
           id="overview"
-          title="Drag to pan · Wheel on waveforms to zoom · Click the block ruler to break"
-          aria-label="Drag to navigate the entire sequence"
+          title="Drag either edge to zoom · Drag the middle to pan · Click outside to recenter"
+          aria-label="Drag the overview edges to zoom or the middle to pan"
         ></canvas>
         <div class="bar" id="details">
           <button
@@ -171,10 +186,7 @@
             hidden
           ></button
           ><output id="duration"></output><span id="events"></span
-          ><span id="labels"></span><button id="source"></button
-          ><button id="library" title="Open the block constructor">
-            Definition
-          </button>
+          ><span id="labels"></span><button id="source"></button>
         </div>
         <div class="panes">
           <div
@@ -210,7 +222,10 @@
           </article>
           <article>
             <div class="bar">
-              <h2>Spin probe</h2>
+              <select id="inspector" aria-label="Inspector">
+                <option value="spin">Spin probe</option>
+                <option value="states">PDG states</option>
+              </select>
               <button
                 id="edit"
                 aria-expanded="false"
@@ -220,6 +235,7 @@
                 <span id="position"></span>
               </button>
             </div>
+            <div id="states" hidden></div>
             <div id="spin">
               <canvas id="vector" aria-label="Magnetization vector"></canvas>
               <div id="values"></div>
@@ -282,28 +298,18 @@
         </div>
       </section>
       <section id="recon" role="tabpanel" aria-labelledby="images" hidden>
-        <div>
-          <fieldset id="solver">
-            <div class="bar">
-              <select id="method" aria-label="Reconstruction method"></select>
-              <button
-                id="editMethod"
-                title="Create or open a reconstruction in the Python editor"
-              >
-                Edit in Python
-              </button>
-              <select id="slice" aria-label="Image frame" hidden></select>
-              <button id="repeat" class="primary" hidden>Reconstruct</button>
-            </div>
-          </fieldset>
-        </div>
-        <div id="welcome">
-          <div id="status" role="status">
-            64 × 64 phantom · 2D · Single coil
+        <div id="simulationBar">
+          <div id="simulationTools">
+            <label for="simulation">Simulation</label>
+            <select id="simulation"></select>
+            <button
+              id="editSimulation"
+              title="Open an editable Python simulation"
+            >
+              Edit<span> in Python</span>
+            </button>
           </div>
-          <button class="primary" id="simulate">
-            Simulate &amp; reconstruct
-          </button>
+          <div id="status" role="status"></div>
         </div>
         <div id="tiles" hidden>
           <figure>
@@ -311,11 +317,11 @@
             <img id="image" alt="Reconstructed magnitude" />
           </figure>
           <figure>
-            <figcaption>Phantom · M₀</figcaption>
+            <figcaption id="reference"></figcaption>
             <img id="phantom" alt="Spin density" />
           </figure>
           <figure>
-            <figcaption>Signal · log magnitude</figcaption>
+            <figcaption>Signal · first frame · log RSS</figcaption>
             <img id="kspace" alt="Acquired signal" />
           </figure>
         </div>

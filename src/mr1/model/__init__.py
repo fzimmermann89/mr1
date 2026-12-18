@@ -5,6 +5,7 @@ from mr1.model.inflow import LongitudinalInput
 from mr1.model.noise import ReceiverNoise
 from mr1.model.phantom import Pool, SimPhantom, make_voxels
 from mr1.model.signal_model import PDGSignalModel, simulate, tissues_from_maps, tissues_from_voxels
+from mr1.model.spin import spin_trace
 
 __all__ = [
     'LongitudinalInput',
@@ -15,6 +16,7 @@ __all__ = [
     'ThroughPlaneFlow',
     'make_voxels',
     'simulate',
+    'spin_trace',
     'tissues_from_maps',
     'tissues_from_voxels',
 ]

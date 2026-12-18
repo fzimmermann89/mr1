@@ -152,6 +152,7 @@ class PDGSignalModel(
         voxel_volume: torch.Tensor | None = None,
         inflow: LongitudinalInput | None = None,
         flow: ThroughPlaneFlow | None = None,
+        motion: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     ) -> None:
         """Initialize the model.
 
@@ -210,6 +211,11 @@ class PDGSignalModel(
 
         flow
             Spins that flow along z through the field of view, see `mr1.model.flow`.
+        motion
+            Optional ``motion(times, positions)`` returning absolute positions in metres, shape
+            ``(times, voxels, 3)`` in z, y, x order. Times in seconds are relative to the first
+            RF center. Positions are the reference grid ``(voxels, 3)``. The tissue fields
+            travel with the voxels. Mutually exclusive with through-plane flow.
         """
         super().__init__()
         if rebuild not in ('layout', 'always', 'never'):
@@ -235,6 +241,9 @@ class PDGSignalModel(
         self.magnetization_units = magnetization_units
         self.voxel_volume = voxel_volume
         self.inflow = inflow
+        if flow is not None and motion is not None:
+            raise ValueError('Specify either flow or motion')
+        self.motion = motion
         self.flow = flow
         self.plan: ExecutionPlan | None = None
         """The execution plan, or None before the first call."""
@@ -382,6 +391,7 @@ class PDGSignalModel(
             self.magnetization_units,
             self.inflow is not None,
             self.flow is not None,
+            self.motion is not None,
         )
         return (events.event_counts, device, adc, grid, maps.get('diffusion_tensor') is not None, *settings)
 
@@ -568,7 +578,10 @@ class PDGSignalModel(
                 voxel_volume=self.voxel_volume,
                 inflow=self.inflow,
             )
-            return voxels, None
+            motion = self.motion
+            if motion is None:
+                return voxels, None
+            return voxels, lambda times: motion(times, voxels.pos)
         if self.transmit is not None or self.inflow is not None or self.diffusion_tensor is not None:
             raise ValueError('Flow does not support transmit maps, longitudinal input or tensor diffusion')
         if self.magnetization_units != 'voxel' or self.voxel_volume is not None:

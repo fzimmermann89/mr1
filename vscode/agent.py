@@ -33,7 +33,7 @@ def request(action: str, **args) -> dict:
 
 @mcp.tool()
 def play(file: str) -> dict:
-    """Open a saved workspace .seq or execute a trusted .py with user permissions. Paths can be workspace-relative."""
+    """Open a saved workspace .seq or execute a trusted .py with user permissions. Replay after editing any source."""
     return request('play', file=file)
 
 
@@ -121,6 +121,22 @@ def probe(
 
 
 @mcp.tool()
+def inspect_states(block: int | None = None, show: bool = True) -> dict:
+    """Inspect retained PDG coefficients at the latest RF center, or after the named block's RF.
+
+    Uses the probe tissue and position, not the reconstruction phantom. Returns F/Z amplitudes,
+    phases, k in xyz order, τ, measured flags and incoming RF edges. Layer 0 is equilibrium.
+    """
+    return request('states', block=block, show=show)
+
+
+@mcp.tool()
+def list_simulations() -> dict:
+    """List available simulation IDs and saved Python simulations."""
+    return request('simulations')
+
+
+@mcp.tool()
 def list_reconstructions() -> dict:
     """List available solver IDs and settings, including saved workspace Python reconstructions."""
     return request('methods')
@@ -133,15 +149,21 @@ def preview(result: dict) -> list:
 
 
 @mcp.tool()
-def reconstruct(show: bool = True, method: str | None = None, options: dict | None = None, frame: int = 0) -> list:
+def reconstruct(
+    show: bool = True,
+    method: str | None = None,
+    options: dict | None = None,
+    frame: int = 0,
+    simulation: str | None = None,
+) -> list:
     """Run a solver on shared k-space and return a zero-based frame. Omit method to use current settings.
 
-    See list_reconstructions for methods and options. Saved .py files execute trusted Python.
+    See list_simulations and list_reconstructions for available IDs and options. Saved .py files execute trusted Python.
     With show=False only the requested frame is returned. The player keeps its previous result.
     """
     if frame < 0:
         raise ValueError('Frame numbers start at zero.')
-    return preview(request('simulate', show=show, method=method, options=options, frame=frame))
+    return preview(request('simulate', show=show, method=method, options=options, frame=frame, simulation=simulation))
 
 
 @mcp.tool()

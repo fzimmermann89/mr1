@@ -36,16 +36,11 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) {
   src: url("./codicons.woff") format("woff");
 }
 .icon::before,
-#rf::after,
-#adc::after,
 #check::before,
 #passed::before,
 #edit::after,
-#library::before,
-#source::before,
 #alert::before,
-#rerun::before,
-#side::before {
+#rerun::before {
   font: 16px/1 Codicons;
   flex: none;
   speak: none;
@@ -61,24 +56,13 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) {
 #back::before {
   content: "\eab5";
 }
-#next::before,
-#rf::after,
-#adc::after {
+#next::before {
   content: "\eab6";
 }
-#stop::before {
-  content: "\eabc";
-  color: var(--vscode-debugIcon-breakpointDisabledForeground);
-}
-#stop[aria-pressed="true"]::before {
-  content: "\ea71";
-  color: var(--breakpoint);
-}
-#out::before {
-  content: "\eb82";
-}
-#in::before {
-  content: "\eb81";
+#more::before {
+  content: "•••";
+  font: 12px/1 sans-serif;
+  letter-spacing: 1px;
 }
 #fit::before {
   content: "\eb4c";
@@ -104,16 +88,6 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) {
 #edit::after {
   content: "\eb52";
 }
-#library::before {
-  content: "\eb14";
-}
-#source::before {
-  content: "\ea94";
-}
-#side::before {
-  content: "\ebcb";
-}
-
 * {
   box-sizing: border-box;
 }
@@ -136,7 +110,7 @@ main,
   flex-direction: column;
 }
 #loading,
-#welcome {
+#simulationBar {
   align-items: center;
   justify-content: center;
   gap: 12px;
@@ -265,16 +239,14 @@ header,
   white-space: nowrap;
 }
 header {
-  height: 35px;
   flex: none;
-  gap: 12px;
+  gap: 0 10px;
   font-size: 12px;
 }
 nav {
   display: flex;
   gap: 18px;
-  height: 100%;
-  margin-right: auto;
+  height: 34px;
 }
 nav button {
   height: 100%;
@@ -294,8 +266,6 @@ nav button:enabled:hover {
   background: none;
   color: var(--vscode-panelTitle-activeForeground);
 }
-#passed,
-#total,
 #labels,
 #sample,
 #summary,
@@ -331,36 +301,72 @@ nav button:enabled:hover {
       1fr
     );
 }
+#timeline {
+  grid-template-columns: minmax(0, 1fr);
+}
+#checks,
+.tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+#checks {
+  margin-left: auto;
+}
+.tools {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  margin: 0;
+  border: 0;
+  border-left: 1px solid var(--edge);
+  padding: 0 0 0 10px;
+}
 #transport {
   gap: 3px;
-  padding: 0 7px;
-  font-size: 12px;
 }
 #block {
   width: 46px;
   text-align: center;
 }
-#rf,
-#adc {
-  gap: 0;
-  padding: 0 1px 0 5px;
-}
-#rf::after,
-#adc::after {
-  font-size: 13px;
-}
-#zoom {
-  display: flex;
-  align-items: center;
-  gap: inherit;
+#time {
   margin-left: auto;
+  padding-inline: 5px;
 }
-.divider {
-  width: 1px;
-  height: 16px;
-  background: var(--edge);
-  margin: 0 4px;
-  flex: none;
+#more {
+  anchor-name: --more;
+}
+#actions {
+  position-anchor: --more;
+  inset: 64px 6px auto auto;
+  top: anchor(bottom);
+  right: max(4px, anchor(right));
+  margin: 3px 0 0;
+  padding: 4px;
+  min-width: 190px;
+  border: 1px solid var(--vscode-menu-border, var(--edge));
+  border-radius: 5px;
+  background: var(--vscode-menu-background, var(--bg));
+  color: var(--vscode-menu-foreground, var(--vscode-foreground));
+  box-shadow: 0 3px 10px var(--vscode-widget-shadow);
+}
+#actions label,
+#actions button {
+  display: flex;
+  width: 100%;
+  justify-content: space-between;
+  align-items: center;
+  height: 26px;
+  padding-inline: 8px;
+}
+#actions button:enabled:hover,
+#actions button:focus-visible {
+  background: var(--vscode-menu-selectionBackground);
+  color: var(--vscode-menu-selectionForeground);
+}
+#actions kbd {
+  font: inherit;
+  opacity: 0.8;
 }
 canvas {
   display: block;
@@ -384,19 +390,23 @@ canvas {
   gap: 8px;
   min-height: 30px;
 }
+#source,
 #details #events {
   color: inherit;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+#source {
+  display: block;
+  text-align: left;
+}
 #source,
 #plane,
 #edit,
-#repeat {
+#simulate {
   margin-left: auto;
 }
 #source,
-#library,
 #edit {
   min-width: 0;
   color: var(--vscode-textLink-foreground);
@@ -490,16 +500,29 @@ form input {
   background: var(--vscode-button-secondaryHoverBackground);
 }
 #recon {
-  grid-template-rows: auto minmax(0, 1fr);
-}
-#recon .bar {
-  min-height: 36px;
-}
-#welcome {
   display: flex;
   flex-direction: column;
 }
+#simulationBar {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+}
+#simulationBar:has(+ #tiles:not([hidden])) {
+  flex: none;
+  flex-direction: row;
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--edge);
+  font-size: 12px;
+}
+#status:empty {
+  display: none;
+}
 #tiles {
+  flex: 1;
   display: grid;
   grid-template-columns: 1fr 1fr;
   grid-template-rows: minmax(0, 2fr) minmax(0, 1fr);
@@ -554,15 +577,11 @@ img {
     gap: 1px;
     padding: 0 4px;
   }
-  .divider {
-    margin: 0 2px;
-  }
   .bar {
     gap: 4px;
     padding-inline: 6px;
   }
-  #labels,
-  #recon .bar span {
+  #labels {
     display: none;
   }
   #values {
@@ -581,27 +600,30 @@ img {
   }
 }
 @media (max-width: 600px) {
-  #total,
-  #summary {
-    display: none;
-  }
-  #zoom {
-    flex-basis: 100%;
-    justify-content: flex-end;
-  }
-  #time {
-    margin-right: auto;
-  }
-  #transport {
-    padding-block: 3px;
-    flex-wrap: wrap;
-  }
-  #library {
-    font-size: 0;
-    gap: 0;
-  }
   #edit {
     font-size: 11px;
+  }
+}
+@media (max-width: 410px) {
+  #transport {
+    gap: 0;
+    padding: 0 2px;
+  }
+  #rf,
+  #adc,
+  #time {
+    padding-inline: 2px;
+  }
+  #time {
+    font-size: 11px;
+  }
+}
+@media (max-width: 350px) {
+  #transport button.icon {
+    width: 21px;
+  }
+  #block {
+    width: 34px;
   }
 }
 @media (max-width: 490px) {
@@ -624,9 +646,8 @@ img {
       auto minmax(215px, var(--upper, 0.72fr))
       23px auto minmax(285px, 1fr);
   }
-  #transport {
-    padding-block: 3px;
-    row-gap: 3px;
+  #summary {
+    display: none;
   }
   .panes {
     min-height: 285px;
@@ -634,20 +655,11 @@ img {
   #details {
     flex-wrap: wrap;
   }
-  #recon .bar {
-    flex-wrap: wrap;
-    padding-block: 5px;
-  }
   header {
-    gap: 6px;
-    padding: 0 6px;
+    column-gap: 4px;
   }
   nav {
     gap: 8px;
-  }
-  #passed {
-    font-size: 0;
-    gap: 0;
   }
 }
 
@@ -745,7 +757,6 @@ img {
 }
 #measurement {
   font-size: 12px;
-  flex-wrap: wrap;
   column-gap: 12px;
   min-height: 28px;
 }
@@ -756,10 +767,15 @@ img {
   font-family: var(--vscode-editor-font-family);
   color: var(--vscode-textLink-foreground);
 }
+#moments {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 #clear {
   margin-left: auto;
 }
 @media (max-width: 570px) {
+  #measurement:has(#delta:not([hidden])) :is(#a, #b),
   #frequency {
     display: none;
   }
@@ -788,21 +804,128 @@ img {
 #unpin::before {
   content: "\ea76";
 }
-#solver {
+#method,
+#slice {
   min-width: 0;
-  margin: 0;
-  padding: 0;
-  border: 0;
-}
-#solver .bar {
-  flex-wrap: wrap;
-  padding-block: 5px;
 }
 #method {
-  max-width: min(230px, 100%);
-  min-width: 0;
-  flex: 0 1 auto;
+  width: min(190px, 42%);
+}
+#slice {
+  max-width: 110px;
 }
 #editMethod {
+  display: block;
   color: var(--vscode-textLink-foreground);
+}
+#solver #simulate {
+  padding-inline: 8px;
+  font-size: inherit;
+}
+@media (min-width: 720px) and (max-width: 999px) {
+  #summary {
+    display: none;
+  }
+}
+@media (max-width: 719px) {
+  header {
+    flex-wrap: wrap;
+    padding: 0;
+  }
+  nav {
+    padding-left: 8px;
+  }
+  #checks {
+    padding-right: 8px;
+  }
+  .tools {
+    flex: 0 0 100%;
+    order: 1;
+    border-left: 0;
+    border-top: 1px solid var(--edge);
+    padding: 0 6px;
+  }
+}
+@media (max-width: 490px), (min-width: 720px) and (max-width: 819px) {
+  #editMethod span,
+  #editSimulation span {
+    display: none;
+  }
+  #solver {
+    gap: 3px;
+  }
+  #slice {
+    max-width: 76px;
+  }
+}
+#simulationTools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+#simulation,
+#inspector {
+  min-width: 0;
+  font-size: 12px;
+}
+#editSimulation,
+#states button {
+  color: var(--vscode-textLink-foreground);
+}
+header:has(#images[aria-selected="true"]) #passed {
+  visibility: hidden;
+}
+#shape,
+figcaption {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#states {
+  overflow: auto;
+  padding: 6px 10px;
+  font: 11px/1.8 var(--vscode-editor-font-family);
+  color: var(--muted);
+}
+#states summary {
+  display: grid;
+  grid-template-columns: 48px minmax(32px, 1fr) 108px;
+  align-items: center;
+  text-align: right;
+  cursor: pointer;
+  gap: 6px;
+  white-space: pre;
+}
+#states meter {
+  width: 100%;
+  height: 13px;
+}
+#states meter::-webkit-meter-bar {
+  background: var(--grid);
+  border: 0;
+}
+#states meter::-webkit-meter-optimum-value {
+  background: var(--y);
+}
+#states .ADC meter::-webkit-meter-optimum-value {
+  background: var(--adc);
+}
+#states details[open],
+#states summary:hover {
+  background: var(--vscode-list-hoverBackground);
+}
+#states details div {
+  padding: 3px 6px;
+}
+#checks,
+#summary {
+  min-width: 0;
+}
+#summary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#checks > :not(#summary) {
+  flex: none;
 }
