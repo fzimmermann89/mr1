@@ -1,0 +1,134 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'vscode/**'
+      - 'rust/**'
+      - 'Cargo.*'
+      - 'pyproject.toml'
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      number: ${{ steps.version.outputs.number }}
+    steps:
+      - id: version
+        run: |
+          version="0.5.$GITHUB_RUN_NUMBER"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then version="${GITHUB_REF_NAME#v}"; fi
+          echo "number=$version" >> "$GITHUB_OUTPUT"
+
+  wheels:
+    needs: version
+    env:
+      VERSION: ${{ needs.version.outputs.number }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Set distribution version
+        shell: bash
+        run: sed -i.bak "s/^dynamic = .*/version = \"$VERSION\"/" pyproject.toml
+      # PyO3's abi3-py310 feature covers all supported CPython versions.
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --release --locked --out dist
+          manylinux: auto
+      - name: Load the installed native module
+        shell: bash
+        run: |
+          python -m pip install --no-deps dist/*.whl
+          python -c "import sys, sysconfig; sys.path.insert(0, sysconfig.get_path('platlib') + '/mr1/pdg'); import _core"
+      - name: Check Windows dependencies
+        if: runner.os == 'Windows'
+        run: |
+          python -m pip install --dry-run --only-binary=:all: --find-links dist "mrone[ai]==$env:VERSION"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: wheel-${{ matrix.os }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  extension:
+    needs: [version, wheels]
+    env:
+      VERSION: ${{ needs.version.outputs.number }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: wheel-*
+          merge-multiple: true
+          path: vscode/wheels
+      - name: Package VSIX
+        working-directory: vscode
+        run: |
+          node --test test_agent.js
+          npm version "$VERSION" --no-git-tag-version --allow-same-version
+          npx --yes @vscode/vsce@4.1.1 package --no-dependencies --out mr1-player.vsix
+      - uses: actions/upload-artifact@v6
+        with:
+          name: mr1-player
+          path: vscode/mr1-player.vsix
+          if-no-files-found: error
+
+  github:
+    if: github.ref == 'refs/heads/main'
+    needs: [version, extension]
+    env:
+      VERSION: ${{ needs.version.outputs.number }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          merge-multiple: true
+          path: dist
+      - name: Release wheels and player
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "main-$VERSION" dist/* --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "MR1 $VERSION" --generate-notes --latest
+
+  pypi:
+    if: github.ref_type == 'tag'
+    needs: extension
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: wheel-*
+          merge-multiple: true
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true

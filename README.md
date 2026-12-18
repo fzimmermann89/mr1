@@ -6,14 +6,24 @@ and returns k-space tensors or [mr2](https://github.com/fzimmermann89/mr2) data 
 
 ## Installation
 
-Install from the repository root with a Rust toolchain available to build the phase graph extension.
+Install the latest tagged release with `python -m pip install mrone`. Import it as `mr1`.
 
-```bash
-uv pip install -e .
-```
+For VS Code, [download the player](https://github.com/fzimmermann89/mr1/releases/latest/download/mr1-player.vsix)
+and run **Extensions: Install from VSIX…**. The first play offers to install the matching Python
+package, including MCP support. On Windows, create an environment in the project folder with
+`py -3.12 -m venv .venv` and select it with **Python: Select Interpreter**.
 
-Use `uv pip install -e '.[pypulseq]'` to import pypulseq objects or
-`uv pip install -e '.[dev]'` for tests, notebooks and linters.
+[GitHub releases](https://github.com/fzimmermann89/mr1/releases) include compiled wheels for
+Windows x64, Linux x64 and ARM64, and macOS on Apple silicon. For CUDA, install the
+[PyTorch build](https://pytorch.org/get-started/locally/) for your GPU first.
+
+To build from source, install Rust and run `uv pip install -e '.[dev]'` in the repository root.
+Use the `pypulseq` extra to import pypulseq objects.
+
+## Install with a coding agent
+
+Ask Codex or Claude Code to follow the [agent installation guide](docs/agent-install.md)
+to set up Python, the VS Code player and MCP on Windows, Linux or macOS.
 
 ## Differentiate a radial FLASH acquisition
 
