@@ -154,3 +154,7 @@ def epi2d_se(
         ReadoutOversamplingFactor=oversampling,
     )
     return seq
+
+
+if __name__ == '__main__':
+    seq = epi2d_se()

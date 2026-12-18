@@ -75,3 +75,7 @@ def t1rho_se_single_line(
         TSL=list(spin_lock_times),
     )
     return seq
+
+
+if __name__ == '__main__':
+    seq = t1rho_se_single_line(n_readout=64, n_phase_encoding=64)

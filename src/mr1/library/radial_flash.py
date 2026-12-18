@@ -90,3 +90,12 @@ def radial_flash(
         ReadoutOversamplingFactor=oversampling,
     )
     return seq
+
+
+if __name__ == '__main__':
+    seq = radial_flash(
+        flip_angle=12,
+        n_readout=64,
+        n_spokes=64,
+        n_dummy_excitations=0,
+    )

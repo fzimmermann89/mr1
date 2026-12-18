@@ -165,3 +165,11 @@ def grpe_flash_dixon(
         ReadoutOversamplingFactor=oversampling,
     )
     return seq
+
+
+if __name__ == '__main__':
+    seq = grpe_flash_dixon(
+        n_readout=64,
+        n_rpe_points=32,
+        n_rpe_spokes=4,
+    )

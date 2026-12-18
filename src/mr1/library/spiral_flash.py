@@ -94,3 +94,11 @@ def spiral_flash(
         TR=to_float(min_tr + te_delay + tr_delay),
     )
     return seq
+
+
+if __name__ == '__main__':
+    seq = spiral_flash(
+        n_readout=64,
+        n_spiral_arms=32,
+        n_dummy_excitations=0,
+    )

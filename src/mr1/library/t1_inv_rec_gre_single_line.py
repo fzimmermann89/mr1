@@ -88,3 +88,7 @@ def t1_inv_rec_gre_single_line(
         TI=list(inversion_times),
     )
     return seq
+
+
+if __name__ == '__main__':
+    seq = t1_inv_rec_gre_single_line(n_readout=64, n_phase_encoding=64)

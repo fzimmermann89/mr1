@@ -130,3 +130,7 @@ def t2star_multi_echo_flash(
         ReadoutOversamplingFactor=oversampling,
     )
     return seq
+
+
+if __name__ == '__main__':
+    seq = t2star_multi_echo_flash(n_readout=64)

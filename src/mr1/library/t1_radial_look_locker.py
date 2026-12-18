@@ -83,3 +83,7 @@ def t1_radial_look_locker(
         ReadoutOversamplingFactor=oversampling,
     )
     return seq
+
+
+if __name__ == '__main__':
+    seq = t1_radial_look_locker(n_readout=64, n_spokes=64)
