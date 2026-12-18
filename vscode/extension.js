@@ -75,6 +75,91 @@ function activate(context) {
   let connection;
   const setup = window.createOutputChannel("MR1 AI");
 
+  // Only release VSIXs contain wheels. Ask once per interpreter before changing it.
+  const wheels = path.join(__dirname, "wheels");
+  const version = context.extension.packageJSON.version;
+  const checked = new Set();
+
+  async function ensurePackage(python, explicit = false) {
+    if (!existsSync(wheels)) {
+      if (explicit)
+        window.showInformationMessage(
+          "Install MR1 from your source checkout. Release VSIXs include wheels.",
+        );
+      return true;
+    }
+    if (!explicit && checked.has(python)) return true;
+    try {
+      if (!explicit) {
+        const { stdout } = await promisify(execFile)(
+          python,
+          [
+            "-c",
+            "from importlib.metadata import distributions; print(next((d.version for d in distributions() if d.name == 'mrone'), 'missing'))",
+          ],
+          { windowsHide: true },
+        );
+        const installed = stdout.trim();
+        if (installed === version) {
+          checked.add(python);
+          return true;
+        }
+        const choice = await window.showInformationMessage(
+          `MR1 Python package: ${installed}. Install mrone[ai] ${version} into ${python}?`,
+          "Install",
+          "Use current environment",
+        );
+        if (!choice) return false;
+        if (choice !== "Install") {
+          checked.add(python);
+          return true;
+        }
+      }
+      log.clear();
+      log.appendLine("Installing mrone[ai] " + version + " into " + python);
+      const args = [
+        "-m",
+        "pip",
+        "install",
+        "--quiet",
+        "--find-links",
+        wheels,
+        "--only-binary=mrone",
+        `mrone[ai]==${version}`,
+        "mrtwo>=0.261213",
+      ];
+      await window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: "Installing MR1 " + version + "…",
+        },
+        () => promisify(execFile)(python, args, { windowsHide: true }),
+      );
+      checked.add(python);
+      const download = "Download BrainWeb subject";
+      window
+        .showInformationMessage(
+          "Installed MR1 " +
+            version +
+            " into " +
+            python +
+            ". Optional BrainWeb phantom (up to 630 MB on disk).",
+          download,
+        )
+        .then((choice) => {
+          if (choice === download) downloadBrainweb(python);
+        });
+      return true;
+    } catch (error) {
+      log.appendLine(error.message);
+      log.show(true);
+      window.showErrorMessage(
+        "Check Python: Select Interpreter. See MR1 output for details.",
+      );
+      return false;
+    }
+  }
+
   // Run separately so a slow or unavailable data server never blocks Play.
   let brainwebDownload;
   function downloadBrainweb(python) {
@@ -159,6 +244,7 @@ function activate(context) {
     const root = workspace.workspaceFolders[0].uri;
     try {
       const python = await interpreter(root);
+      if (!(await ensurePackage(python))) return;
       const { command, args } = await window.withProgress(
         {
           location: vscode.ProgressLocation.Notification,
@@ -233,6 +319,12 @@ function activate(context) {
       current?.send({ kind: "action", action }),
     );
   context.subscriptions.push(
+    vscode.commands.registerCommand("mr1.install", async () => {
+      const uri =
+        window.activeTextEditor?.document.uri ??
+        workspace.workspaceFolders?.[0]?.uri;
+      await ensurePackage(await interpreter(uri), true);
+    }),
     vscode.commands.registerCommand("mr1.downloadBrainweb", async () => {
       const uri =
         current?.doc?.uri ??
@@ -328,6 +420,7 @@ function activate(context) {
     const python = await interpreter(
       doc?.uri ?? workspace.workspaceFolders?.[0]?.uri,
     );
+    if (!snapshot && !(await ensurePackage(python))) return;
     if (id !== request) {
       if (snapshot) rmSync(snapshot.dir, { recursive: true, force: true });
       return;

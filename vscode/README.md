@@ -6,8 +6,8 @@ Play a Python sequence or Pulseq file beside the editor. The Python process runs
 
 ## Try it
 
-1. Download the `mr1-player` artifact from a [Build VS Code extension](https://github.com/fzimmermann89/mr1/actions/workflows/vscode.yml) run, unzip it and run **Extensions: Install from VSIX…** in VS Code. For development, open this folder in VS Code and press F5.
-2. Select a Python environment with this checkout of MR1 installed. Alternatively set `mr1.python` to the interpreter path.
+1. [Download mr1-player.vsix](https://github.com/fzimmermann89/mr1/releases/latest/download/mr1-player.vsix) and run **Extensions: Install from VSIX…** in VS Code.
+2. Select your environment with **Python: Select Interpreter** or set `mr1.python`. On Windows, create one with `py -3.12 -m venv .venv`. The first play offers to install the bundled `mrone[ai]` wheel and fetch dependencies with pip. To install later, run **MR1: Install Matching Python Package**.
 3. Run **MR1: Open Radial Example**, save the script as a Python file and press **Ctrl+Alt+Enter** (macOS **Cmd+Option+Enter**). The pulse icon runs the same command.
 
 **Play saves and executes the current Python file with your account's permissions. Only run trusted files.** Define an `mr1.seq.Sequence` named `seq` or `sequence` at module scope. The script runs as `__main__` in its own directory. Imported modules come from disk. Save helper files before playing. A `.seq` file opens directly.
@@ -31,7 +31,7 @@ Replay keeps PyTorch and MR2 loaded. Close the player for a fresh interpreter. B
 
 Choose a [simulation](simulations/) and reconstruction method, then click **Simulate**. Change the method and click **Reconstruct** to reuse k-space. Replay, changing the simulation or editing its Python files triggers a fresh acquisition.
 
-Choose a geometric phantom, uniform disc, line pairs, diffusion, flow, translation or B₀/B₁ variation. For BrainWeb, run **MR1: Download BrainWeb Subject**. This caches one subject on the workspace host (up to 630 MB on disk) and reuses existing MR2 data. **Edit in Python** beside the simulation saves a copy in `.mr1/simulations/` (configurable via `mr1.simulationFolder`). Define `simulate(seq)` returning MR2 KData and a 2D reference tensor.
+Choose a geometric phantom, uniform disc, line pairs, diffusion, flow, translation or B₀/B₁ variation. For BrainWeb, choose **Download BrainWeb subject** after the Python package installs or run **MR1: Download BrainWeb Subject** later. This caches one subject on the workspace host (up to 630 MB on disk) and reuses existing MR2 data. **Edit in Python** beside the simulation saves a copy in `.mr1/simulations/` (configurable via `mr1.simulationFolder`). Define `simulate(seq)` returning MR2 KData and a 2D reference tensor.
 
 **Edit in Python** beside the reconstruction opens a saved file or copies the built-in function with its default parameters.
 
@@ -59,7 +59,7 @@ The built-ins use a single coil and run on CUDA when available, otherwise CPU. T
 
 Run **MR1: Connect AI** in a trusted folder. Choose **Set up Codex** to add MR1 to the project's `.codex/config.toml`, or **Copy Claude command** and run it in the project terminal. Restart the client after setup. Run **Connect AI** again when you reopen VS Code.
 
-The client and player must run on the same host. The adapter uses `mcp>=1.12,<2` in the selected Python environment or falls back to `uv`. Keep machine-specific paths local. **Only connect a trusted agent.** It can run saved workspace scripts with your permissions. **MR1: Disconnect AI** stops new requests.
+The client and player must run on the same host. The adapter uses `mrone[ai]` in the selected Python environment or falls back to `uv`. Keep machine-specific paths local. **Only connect a trusted agent.** It can run saved workspace scripts with your permissions. **MR1: Disconnect AI** stops new requests.
 
 Try asking *“Play radial.py, measure the first two RF centers, then show me the fifth readout and explain what I should check.”*
 

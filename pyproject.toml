@@ -3,7 +3,7 @@ requires = ["maturin>=1.7,<2"]
 build-backend = "maturin"
 
 [project]
-name = "mr1"
+name = "mrone"
 description = "Fast, differentiable MR simulation with phase distribution graphs, built on mr2."
 readme = "README.md"
 license = "BSD-3-Clause"
@@ -27,10 +27,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+ai = ["mcp>=1.12,<2"]
 pypulseq = ["pypulseq>=1.5"]  # Sequence.from_pypulseq
 tests = ["pytest", "pytest-cov", "pre-commit", "pypulseq>=1.5"]  # pypulseq as a reference
 notebooks = ["ipykernel", "matplotlib", "jupytext"]
-dev = ["mr1[tests, notebooks]", "maturin>=1.7,<2", "ruff", "ty"]
+dev = ["mrone[tests, notebooks]", "maturin>=1.7,<2", "ruff", "ty"]
 
 [tool.maturin]
 python-source = "src"

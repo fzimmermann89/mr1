@@ -32,6 +32,11 @@
   "contributes": {
     "commands": [
       {
+        "command": "mr1.install",
+        "title": "Install Matching Python Package",
+        "category": "MR1"
+      },
+      {
         "command": "mr1.play",
         "title": "Play Sequence",
         "category": "MR1",

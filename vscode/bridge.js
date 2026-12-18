@@ -103,7 +103,7 @@ async function launcher(python) {
     }
   }
   throw Error(
-    `Could not start MR1 MCP. Install mcp>=1.12,<2 in the selected Python environment (${python}) or install uv.`,
+    `Could not start MR1 MCP. Install mrone[ai] in the selected Python environment (${python}) or install uv.`,
   );
 }
 
